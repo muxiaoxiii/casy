@@ -201,6 +201,24 @@ pub async fn add_inbox_item(
         )?;
 
         if let Some((owned, _)) = captured_file { let _ = owned.keep(); }
+        // UPDATE_PLAN 0.2.0 Phase 2：收件箱项也接入事实抽取与建议生成。此前只有归卷后
+        // 的 case_file 会走这条链（后台 OCR 完成后触发），用户粘贴法院短信的主路径反而
+        // 永远产生不了开庭建议。只处理有正文的文本类来源；文件类等归卷 + OCR 完成后由
+        // 后台触发。失败不阻断入库——内容已保存，可在卷宗页手动重抽。
+        if !text.trim().is_empty() {
+            let facts = crate::commands::document_facts::extract_facts(&text);
+            match crate::commands::document_facts::upsert_facts(&conn, "inbox_item", &id, &facts) {
+                Ok(()) if !facts.hearings.is_empty() => {
+                    if let Err(error) =
+                        crate::commands::intake_proposals::generate_proposals(&conn, "inbox_item", &id)
+                    {
+                        log::warn!("生成待确认建议失败 ({id}): {error}");
+                    }
+                }
+                Ok(()) => {}
+                Err(error) => log::warn!("写入收件箱事实失败 ({id}): {error}"),
+            }
+        }
         Ok(id)
     })
     .await
