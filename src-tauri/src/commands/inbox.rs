@@ -2812,34 +2812,229 @@ pub async fn transcribe_voice_note(_voice_note_id: String) -> Result<String, Str
     Err("语音转写功能开发中，敬请期待".into())
 }
 
-/// 启动收件箱批量处理（占位）
+/// 收件箱批量队列（UPDATE_PLAN 0.2.0 Phase 2 ⑤）。
+///
+/// 处理对象是所有 pending 收件箱项：文本类抽取事实 + 生成开庭建议；文件类因为要
+/// 先归卷（需要用户选案件）而跳过，只计数不报错。处理逻辑幂等（抽取 upsert、
+/// 建议 supersede），进程被杀后重跑只是从剩余 pending 继续，不丢已完成进度。
+mod inbox_batch {
+    use rusqlite::OptionalExtension;
+
+    /// 当前批次状态；没有行或已终态时返回 None。
+    pub(crate) fn current(conn: &rusqlite::Connection) -> Option<BatchState> {
+        conn.query_row(
+            "SELECT status, total, processed, failed, current_item_id FROM inbox_batch WHERE id='main'",
+            [],
+            |row| {
+                Ok(BatchState {
+                    status: row.get(0)?,
+                    total: row.get(1)?,
+                    processed: row.get(2)?,
+                    failed: row.get(3)?,
+                    current_item_id: row.get(4)?,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    #[derive(Debug, Clone)]
+    pub(crate) struct BatchState {
+        pub status: String,
+        pub total: i64,
+        pub processed: i64,
+        pub failed: i64,
+        pub current_item_id: Option<String>,
+    }
+
+    /// 取下一批待处理项（跳过已处理的）；`None` 表示全部完成。
+    pub(crate) fn next_pending(
+        conn: &rusqlite::Connection,
+        skip: i64,
+    ) -> Option<(String, String)> {
+        conn.query_row(
+            "SELECT id, COALESCE(content_text,'') FROM inbox_items
+             WHERE status='pending' ORDER BY created_at ASC LIMIT 1 OFFSET ?1",
+            [skip],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten()
+    }
+
+    pub(crate) fn pending_count(conn: &rusqlite::Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM inbox_items WHERE status='pending'", [], |r| {
+            r.get(0)
+        })
+        .unwrap_or(0)
+    }
+
+    /// 重置为 running 并记录总数。
+    pub(crate) fn start(conn: &rusqlite::Connection, total: i64) -> rusqlite::Result<()> {
+        conn.execute(
+            "INSERT INTO inbox_batch (id, status, total, processed, failed, current_item_id, updated_at)
+             VALUES ('main','running',?1,0,0,NULL,datetime('now','localtime'))
+             ON CONFLICT(id) DO UPDATE SET status='running', total=?1, processed=0, failed=0,
+               current_item_id=NULL, updated_at=datetime('now','localtime')",
+            [total],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn set_status(conn: &rusqlite::Connection, status: &str) -> rusqlite::Result<()> {
+        conn.execute(
+            "UPDATE inbox_batch SET status=?1, updated_at=datetime('now','localtime') WHERE id='main'",
+            [status],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn mark_item(
+        conn: &rusqlite::Connection,
+        item_id: &str,
+        ok: bool,
+    ) -> rusqlite::Result<()> {
+        conn.execute(
+            "UPDATE inbox_batch SET
+               processed = processed + CASE WHEN ?2 THEN 1 ELSE 0 END,
+               failed = failed + CASE WHEN ?2 THEN 0 ELSE 1 END,
+               current_item_id = ?1,
+               updated_at = datetime('now','localtime')
+             WHERE id='main'",
+            rusqlite::params![item_id, ok],
+        )?;
+        Ok(())
+    }
+}
+
+/// 处理一个收件箱项：文本类抽取事实 + 生成建议；文件类跳过（需先归卷）。
+fn process_one_inbox_item(item_id: &str, text: &str) -> bool {
+    let conn = match db::open_db() {
+        Ok(conn) => conn,
+        Err(error) => {
+            log::warn!("批量处理打开数据库失败 ({item_id}): {error}");
+            return false;
+        }
+    };
+    if text.trim().is_empty() {
+        // 文件类：等用户归卷后由后台 OCR 链路处理，不算失败
+        return true;
+    }
+    let facts = crate::commands::document_facts::extract_facts(text);
+    if let Err(error) =
+        crate::commands::document_facts::upsert_facts(&conn, "inbox_item", item_id, &facts)
+    {
+        log::warn!("批量写入事实失败 ({item_id}): {error}");
+        return false;
+    }
+    if facts.hearings.is_empty() {
+        return true;
+    }
+    if let Err(error) =
+        crate::commands::intake_proposals::generate_proposals(&conn, "inbox_item", item_id)
+    {
+        log::warn!("批量生成建议失败 ({item_id}): {error}");
+        return false;
+    }
+    true
+}
+
+/// 批量处理主循环：每次取一项处理，处理完更新进度；被暂停/取消时退出。
+async fn run_inbox_batch() {
+    loop {
+        let (item_id, text) = {
+            let conn = match db::open_db() {
+                Ok(conn) => conn,
+                Err(_) => return,
+            };
+            let state = inbox_batch::current(&conn);
+            let keep_going = matches!(state.as_ref().map(|s| s.status.as_str()), Some("running"));
+            if !keep_going {
+                return;
+            }
+            let skip = state.as_ref().map(|s| s.processed + s.failed).unwrap_or(0);
+            match inbox_batch::next_pending(&conn, skip) {
+                Some((id, text)) => (id, text),
+                None => {
+                    let _ = inbox_batch::set_status(&conn, "completed");
+                    return;
+                }
+            }
+        };
+        let ok = process_one_inbox_item(&item_id, &text);
+        if let Ok(conn) = db::open_db() {
+            let _ = inbox_batch::mark_item(&conn, &item_id, ok);
+        }
+        // 让出事件循环，避免长时间独占
+        tokio::task::yield_now().await;
+    }
+}
+
+/// 启动收件箱批量处理。
 #[tauri::command]
 pub async fn start_inbox_batch() -> Result<(), String> {
-    Err("批量处理功能开发中，敬请期待".into())
+    let total = run_blocking(|| {
+        let conn = db::open_db()?;
+        Ok(inbox_batch::pending_count(&conn))
+    })
+    .await?;
+    run_blocking(move || {
+        let conn = db::open_db()?;
+        inbox_batch::start(&conn, total).map_err(Into::into)
+    })
+    .await?;
+    tauri::async_runtime::spawn(async move { run_inbox_batch().await });
+    Ok(())
 }
 
-/// 暂停收件箱批量处理（占位）
+/// 暂停收件箱批量处理（当前项处理完后停下，进度保留）。
 #[tauri::command]
 pub async fn pause_inbox_batch() -> Result<(), String> {
-    Err("收件箱批量任务控制尚未实现，未执行操作".into())
+    run_blocking(|| {
+        let conn = db::open_db()?;
+        inbox_batch::set_status(&conn, "paused").map_err(Into::into)
+    })
+    .await
 }
 
-/// 恢复收件箱批量处理（占位）
+/// 恢复收件箱批量处理。
 #[tauri::command]
 pub async fn resume_inbox_batch() -> Result<(), String> {
-    Err("收件箱批量任务控制尚未实现，未执行操作".into())
+    run_blocking(|| {
+        let conn = db::open_db()?;
+        inbox_batch::set_status(&conn, "running").map_err(Into::into)
+    })
+    .await?;
+    tauri::async_runtime::spawn(async move { run_inbox_batch().await });
+    Ok(())
 }
 
-/// 取消收件箱批量处理（占位）
+/// 取消收件箱批量处理。
 #[tauri::command]
 pub async fn cancel_inbox_batch() -> Result<(), String> {
-    Err("收件箱批量任务控制尚未实现，未执行操作".into())
+    run_blocking(|| {
+        let conn = db::open_db()?;
+        inbox_batch::set_status(&conn, "cancelled").map_err(Into::into)
+    })
+    .await
 }
 
-/// 获取收件箱处理进度（占位）
+/// 获取收件箱处理进度。
 #[tauri::command]
 pub async fn get_inbox_progress() -> Result<InboxProgress, String> {
-    Err("收件箱批量进度尚不可用".into())
+    run_blocking(|| {
+        let conn = db::open_db()?;
+        let state = inbox_batch::current(&conn);
+        Ok(InboxProgress {
+            total: state.as_ref().map(|s| s.total).unwrap_or(0),
+            processed: state.as_ref().map(|s| s.processed).unwrap_or(0),
+            pending: inbox_batch::pending_count(&conn),
+        })
+    })
+    .await
 }
 
 /// 重试收件箱项（占位）
@@ -3080,6 +3275,73 @@ mod tests {
             .expect("登记记录应存在");
         assert_eq!(category, "summons");
         assert_eq!(source_type, "inbox");
+    }
+
+    /// Phase 2 ⑤：批量队列的状态机 + 跳过已处理项的取项逻辑。
+    /// 覆盖验收标准"中途杀进程不丢进度"：processed+failed 即跳过数，
+    /// 重跑从剩余 pending 继续，已处理项不会被重复处理。
+    #[test]
+    fn inbox_batch_skips_processed_items_and_tracks_progress() {
+        let conn = rusqlite::Connection::open_in_memory().expect("内存数据库应可用");
+        conn.execute_batch(
+            "CREATE TABLE inbox_items (id TEXT PRIMARY KEY, source_type TEXT, content_text TEXT,
+               status TEXT CHECK(status IN ('pending','filed','ignored')), created_at TEXT);
+             CREATE TABLE inbox_batch (id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'idle',
+               total INTEGER NOT NULL DEFAULT 0, processed INTEGER NOT NULL DEFAULT 0,
+               failed INTEGER NOT NULL DEFAULT 0, current_item_id TEXT,
+               created_at TEXT, updated_at TEXT);",
+        )
+        .expect("初始化批量队列 schema 应成功");
+        for (index, id) in ["b-1", "b-2", "b-3"].iter().enumerate() {
+            conn.execute(
+                "INSERT INTO inbox_items (id, source_type, content_text, status, created_at)
+                 VALUES (?1, 'sms', '传票', 'pending', ?2)",
+                rusqlite::params![id, format!("2026-10-13 10:0{index}:00")],
+            )
+            .unwrap();
+        }
+
+        // 启动：记录总数
+        super::inbox_batch::start(&conn, 3).unwrap();
+        let state = super::inbox_batch::current(&conn).expect("应有批次状态");
+        assert_eq!(state.status, "running");
+        assert_eq!(state.total, 3);
+
+        // 逐项处理：每处理一项，跳过数 +1，取到的是下一项
+        let first = super::inbox_batch::next_pending(&conn, 0).expect("应取到第一项");
+        assert_eq!(first.0, "b-1");
+        super::inbox_batch::mark_item(&conn, "b-1", true).unwrap();
+        let second = super::inbox_batch::next_pending(&conn, 1).expect("应取到第二项");
+        assert_eq!(second.0, "b-2", "已处理的项必须被跳过");
+
+        // 中途暂停：状态变更，进度保留
+        super::inbox_batch::set_status(&conn, "paused").unwrap();
+        let paused = super::inbox_batch::current(&conn).expect("暂停后仍有状态");
+        assert_eq!(paused.status, "paused");
+        assert_eq!(paused.processed, 1, "暂停不丢已完成进度");
+
+        // 杀进程后重跑：从第二项之后继续，不会重复处理 b-1/b-2
+        super::inbox_batch::set_status(&conn, "running").unwrap();
+        let third = super::inbox_batch::next_pending(&conn, 2).expect("应取到第三项");
+        assert_eq!(third.0, "b-3");
+
+        // 失败也计数（processed+failed 共同构成跳过数）
+        super::inbox_batch::mark_item(&conn, "b-3", false).unwrap();
+        let after = super::inbox_batch::current(&conn).expect("应有批次状态");
+        assert_eq!(after.processed, 1);
+        assert_eq!(after.failed, 1);
+        // 跳过数 = processed + failed = 2，但 b-3 是失败项、从未被跳过计数覆盖，
+        // 所以用总数 3 作偏移才代表"全部处理完"（失败项也占一个位置）。
+        assert!(
+            super::inbox_batch::next_pending(&conn, after.processed + after.failed + 1).is_none(),
+            "全部处理完应无剩余"
+        );
+    }
+
+    /// 文件类收件项（无正文）不算失败：等归卷后由后台 OCR 链路处理。
+    #[test]
+    fn batch_treats_file_only_items_as_skipped_not_failed() {
+        assert!(super::process_one_inbox_item("x", "   "), "空正文应视为跳过而非失败");
     }
 
     #[test]

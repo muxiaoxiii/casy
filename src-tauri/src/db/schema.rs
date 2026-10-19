@@ -2,7 +2,7 @@ use rusqlite::{params, Connection};
 
 /// 当前 Schema 版本号
 #[allow(dead_code)]
-pub const CURRENT_SCHEMA_VERSION: i64 = 50;
+pub const CURRENT_SCHEMA_VERSION: i64 = 51;
 
 /// 完整数据库 Schema（含所有 CHECK 约束、索引、触发器、FTS 表）
 pub const SCHEMA_SQL: &str = r#"
@@ -727,6 +727,7 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("48", MIGRATION_V48_SQL),
     ("49", MIGRATION_V49_SQL),
     ("50", MIGRATION_V50_SQL),
+    ("51", MIGRATION_V51_SQL),
 ];
 
 
@@ -4911,6 +4912,23 @@ CREATE TABLE IF NOT EXISTS schedule_change_log (
 );
 CREATE INDEX IF NOT EXISTS idx_schedule_change_log_entity ON schedule_change_log(entity_type, entity_id, created_at DESC);
 "#;
+
+// UPDATE_PLAN 0.2.0 Phase 2 ⑤：收件箱批量队列。单行状态机（idle/running/paused/
+// completed/cancelled）+ 已处理计数；处理逻辑幂等（抽取 upsert、建议 supersede），
+// 所以进程被杀后重跑只是从剩余 pending 项继续，不丢已完成的进度。
+const MIGRATION_V51_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS inbox_batch (
+  id TEXT PRIMARY KEY,
+  status TEXT NOT NULL DEFAULT 'idle',
+  total INTEGER NOT NULL DEFAULT 0,
+  processed INTEGER NOT NULL DEFAULT 0,
+  failed INTEGER NOT NULL DEFAULT 0,
+  current_item_id TEXT,
+  created_at TEXT DEFAULT (datetime('now','localtime')),
+  updated_at TEXT DEFAULT (datetime('now','localtime'))
+);
+"#;
+
 
 
 
