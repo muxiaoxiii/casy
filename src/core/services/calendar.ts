@@ -1,7 +1,7 @@
 import { Service } from '../plugin/types'
 import { tauriCallSafe } from '../tauriBridge'
 import type { CalendarEvent, DashboardStats } from '../../types'
-import type { TaskPlanInput, CalendarEventRow, CalendarSyncReport, DeadlineResult, DeadlineWarning } from '../../types/bindings'
+import type { TaskPlanInput, CalendarEventRow, CalendarSyncReport, DeadlineResult, DeadlineWarning, MaterializeDeadlineInput, MaterializeDeadlineResult, ScheduleOverviewItem } from '../../types/bindings'
 import type { CommandMap } from '../../types/commandMap'
 import type { CalendarEventInput, HolidayCalendarPayload } from '../../types/ipc'
 
@@ -70,6 +70,22 @@ export class CalendarService extends Service {
 
   async deadlineWarnings(): Promise<{ ok: boolean; data?: DeadlineResult[]; error?: string }> {
     return tauriCallSafe('get_deadline_warnings', {})
+  }
+
+  /** Phase 3 ④ 日程总览：案件期限/庭审/独立日程/任务四类合并时间轴，支持案件/法庭/阶段筛选。 */
+  async scheduleOverview(params: {
+    startDate: string
+    endDate: string
+    caseIds?: string[] | null
+    courts?: string[] | null
+    stages?: string[] | null
+  }): Promise<{ ok: boolean; data?: ScheduleOverviewItem[]; error?: string }> {
+    return tauriCallSafe('get_schedule_overview', params)
+  }
+
+  /** Phase 3 ⑤ 期限引擎结果一键转正为正式 case_deadlines（幂等去重）。 */
+  async materializeDeadline(data: MaterializeDeadlineInput): Promise<{ ok: boolean; data?: MaterializeDeadlineResult; error?: string }> {
+    return this.mutation('deadline', tauriCallSafe('materialize_deadline_result', { data }))
   }
 
   /** 中国法定节假日与调休工作日（内置数据 + 收件箱确认导入）。 */

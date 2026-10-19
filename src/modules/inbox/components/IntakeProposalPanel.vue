@@ -7,6 +7,7 @@
  *
  * C1 冲突（同案已有开庭且日期不同）渲染三选一：
  *   两个开庭都建立 / 改期（旧排期标记改期并留痕）/ 都不是开庭（类型误判）。
+ * C2 同日撞期（开庭/期限/任务堆在同一天）渲染"仍要建立 / 不建立"。
  * 无案件时先让用户选归卷案件（uncertain_case）。
  */
 import { ref, computed, onMounted } from 'vue'
@@ -20,7 +21,7 @@ const loading = ref(false)
 const busy = ref(false)
 const rejectReason = ref('')
 const rejectingId = ref('')
-const assignCaseId = ref('')
+const assignCaseIds = ref({})
 
 const pending = computed(() => proposals.value.filter((p) => p.status === 'pending'))
 
@@ -34,15 +35,18 @@ const filters = [
   { value: 'conflict', label: '有冲突' },
   { value: 'ready', label: '可直接确认' },
 ]
+const CONFLICT_KINDS = ['same_case_hearing_date', 'same_day_collision']
+const isConflict = (p) => CONFLICT_KINDS.includes(conflictKind(p))
+
 const filterCounts = computed(() => ({
   all: pending.value.length,
   unassigned: pending.value.filter((p) => conflictKind(p) === 'uncertain_case').length,
-  conflict: pending.value.filter((p) => conflictKind(p) === 'same_case_hearing_date').length,
+  conflict: pending.value.filter(isConflict).length,
   ready: pending.value.filter((p) => !conflictKind(p)).length,
 }))
 const filteredPending = computed(() => {
   if (filter.value === 'unassigned') return pending.value.filter((p) => conflictKind(p) === 'uncertain_case')
-  if (filter.value === 'conflict') return pending.value.filter((p) => conflictKind(p) === 'same_case_hearing_date')
+  if (filter.value === 'conflict') return pending.value.filter(isConflict)
   if (filter.value === 'ready') return pending.value.filter((p) => !conflictKind(p))
   return pending.value
 })
@@ -56,6 +60,7 @@ function evidenceLine(p) {
   const parts = [docTypeLabel(ev.docType)]
   if (ev.caseNo) parts.push(ev.caseNo)
   if (ev.court) parts.push(ev.court)
+  if (ev.legalBasis) parts.push(ev.legalBasis)
   return parts.filter(Boolean).join(' · ')
 }
 
@@ -64,8 +69,29 @@ function pageText(p) {
   return ev.page ? `第 ${ev.page} 页` : '页码未定位'
 }
 
-function dateText(p) {
+function isDeadline(p) {
+  return p.kind === 'create_deadline'
+}
+
+function actionLabel(p) {
+  return isDeadline(p) ? '建议建立期限' : '建议建立开庭'
+}
+
+function confirmLabel(p) {
+  return isDeadline(p) ? '建立期限' : '建立开庭'
+}
+
+function targetText(p) {
+  if (isDeadline(p)) {
+    const name = p.payload?.deadlineName || '法定期限'
+    const due = String(p.payload?.dueDate || '').slice(0, 10)
+    return due ? `${name} · ${due}` : name
+  }
   return String(p.payload?.hearingDate || '').slice(0, 16)
+}
+
+function entityLabel(type) {
+  return ({ hearing: '开庭', deadline: '期限', task: '任务' }[type]) || type
 }
 
 async function load() {
@@ -87,7 +113,13 @@ async function confirm(p, option, extra = {}) {
   const result = await casyContext.files.confirmProposal(p.id, resolution)
   busy.value = false
   if (!result.ok) { ElMessage.error(result.error || '确认失败'); return }
-  ElMessage.success(option === 'reschedule' ? '已登记改期，旧排期已标记' : '已建立开庭排期')
+  if (option === 'reschedule') {
+    ElMessage.success('已登记改期，旧排期已标记')
+  } else if (option === 'not_hearing' || option === 'not_deadline') {
+    ElMessage.success('已记录，不建立')
+  } else {
+    ElMessage.success(isDeadline(p) ? '已建立法定期限' : '已建立开庭排期')
+  }
   await load()
 }
 
@@ -110,7 +142,7 @@ async function reschedule(p) {
 
 /** uncertain_case：先选归卷案件 */
 async function assignCase(p) {
-  const id = assignCaseId.value
+  const id = assignCaseIds.value[p.id]
   if (!id) { ElMessage.warning('请先选择归卷案件'); return }
   await confirm(p, 'assign_case', { caseId: id })
 }
@@ -135,7 +167,7 @@ onMounted(() => { void load(); void loadCases() })
       <div class="ui-row" style="gap: 8px">
         <el-icon :size="16" color="var(--c-warning)"><WarningFilled /></el-icon>
         <strong>待确认建议 · {{ pending.length }}</strong>
-        <span class="proposal-sub">抽取出的开庭事实不会自动建日程，请你确认</span>
+        <span class="proposal-sub">抽取出的开庭/期限事实不会自动建日程，请你确认</span>
       </div>
       <el-button text size="small" :loading="loading" @click="load">刷新</el-button>
     </header>
@@ -156,7 +188,7 @@ onMounted(() => { void load(); void loadCases() })
 
     <article v-for="p in filteredPending" :key="p.id" class="proposal-card">
       <div class="proposal-card-head ui-row ui-row--between ui-row--wrap">
-        <span class="proposal-action">建议建立开庭：<strong>{{ dateText(p) }}</strong></span>
+        <span class="proposal-action">{{ actionLabel(p) }}：<strong>{{ targetText(p) }}</strong></span>
         <span class="proposal-conf">{{ Math.round((p.confidence || 0) * 100) }}%</span>
       </div>
       <p class="proposal-evidence">依据：{{ evidenceLine(p) }} · {{ pageText(p) }}</p>
@@ -177,11 +209,26 @@ onMounted(() => { void load(); void loadCases() })
         </div>
       </div>
 
+      <!-- C2：同日多实体撞期（开庭/期限/任务） -->
+      <div v-else-if="p.conflict && p.conflict.kind === 'same_day_collision'" class="proposal-conflict">
+        <p class="conflict-title">同一天已有其他硬时间点：</p>
+        <ul class="conflict-existing">
+          <li v-for="item in p.conflict.existing" :key="item.id">
+            {{ entityLabel(item.entityType) }} · {{ String(item.date || '').slice(0, 16) }}<template v-if="item.name"> · {{ item.name }}</template><template v-if="item.legalBasis"> · {{ item.legalBasis }}</template>
+          </li>
+        </ul>
+        <p class="conflict-question">仍要建立吗？</p>
+        <div class="conflict-actions ui-row ui-row--wrap">
+          <el-button size="small" type="primary" :loading="busy" @click="confirm(p, 'confirm')">仍要建立</el-button>
+          <el-button size="small" text :loading="busy" @click="confirm(p, isDeadline(p) ? 'not_deadline' : 'not_hearing')">不建立</el-button>
+        </div>
+      </div>
+
       <!-- C4：归属未定 -->
       <div v-else-if="p.conflict && p.conflict.kind === 'uncertain_case'" class="proposal-conflict">
         <p class="conflict-title">未能匹配到案件，请选择归卷案件：</p>
         <div class="conflict-actions ui-row ui-row--wrap">
-          <el-select v-model="assignCaseId" size="small" filterable clearable placeholder="选择案件" style="width: 220px">
+          <el-select v-model="assignCaseIds[p.id]" size="small" filterable clearable placeholder="选择案件" style="width: 220px">
             <el-option v-for="c in cases" :key="c.id" :value="c.id" :label="c.caseNo ? `${c.caseName} · ${c.caseNo}` : c.caseName" />
           </el-select>
           <el-button size="small" type="primary" :loading="busy" @click="assignCase(p)">确认并建立</el-button>
@@ -190,7 +237,7 @@ onMounted(() => { void load(); void loadCases() })
 
       <!-- 无冲突：直接确认 -->
       <div v-else class="conflict-actions ui-row ui-row--wrap">
-        <el-button size="small" type="primary" :loading="busy" @click="confirm(p, 'confirm')">建立开庭</el-button>
+        <el-button size="small" type="primary" :loading="busy" @click="confirm(p, 'confirm')">{{ confirmLabel(p) }}</el-button>
       </div>
 
       <footer class="proposal-foot ui-row ui-row--between">

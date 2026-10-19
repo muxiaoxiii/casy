@@ -52,6 +52,9 @@ import type {
   DiffLineDto,
   DeadlineResult,
   DeadlineWarning,
+  MaterializeDeadlineInput,
+  MaterializeDeadlineResult,
+  ScheduleOverviewItem,
   Draft,
   DraftVersion,
   ExportResponse,
@@ -298,6 +301,7 @@ export type CommandMap = {
   get_reminder_log: Cmd<{ limit?: number }, ReminderLogEntry[]>
   get_deadline_warnings: Cmd<{}, DeadlineResult[]>
   get_deadline_warnings_with_levels: Cmd<{}, DeadlineWarning[]>
+  materialize_deadline_result: Cmd<{ data: MaterializeDeadlineInput }, MaterializeDeadlineResult>
   test_reminder: Cmd<{ channels: string[]; message?: string | null }, ReminderLogEntry[]>
   start_reminder_engine: Cmd<{ intervalSecs?: number | null }, void>
   reminder_recompute_now: Cmd<{}, number>
@@ -510,6 +514,7 @@ export type CommandMap = {
 
   // ── 日历域 ──
   get_calendar_events: Cmd<{ year: number; month: number; monthCount?: number }, CalendarEvent[]>
+  get_schedule_overview: Cmd<{ startDate: string; endDate: string; caseIds?: string[] | null; courts?: string[] | null; stages?: string[] | null }, ScheduleOverviewItem[]>
   list_calendar_events: Cmd<{ startDate: string; endDate: string }, CalendarEventRow[]>
   create_calendar_event: Cmd<{ data: CalendarEventInput }, CalendarEventRow>
   update_calendar_event: Cmd<{ id: string; data: CalendarEventInput }, void>

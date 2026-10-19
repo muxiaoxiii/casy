@@ -161,10 +161,12 @@ fn detect_c1(
             }))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    // 同日同学期不算冲突（同一次开庭的不同来源）
+    // 同日（按日期前缀）同学期不算冲突：同一次开庭的不同来源（可能是同一排期
+    // 的二次送达/重复抽取）不应触发"改期"三选项。同日不同时刻的多开庭归 C2。
+    let proposed_day = proposed_date.get(..10).unwrap_or(proposed_date);
     let conflicts = existing
         .iter()
-        .any(|item| item["date"].as_str().unwrap_or("").starts_with(proposed_date));
+        .any(|item| item["date"].as_str().unwrap_or("").starts_with(proposed_day));
     if conflicts {
         return Ok(None);
     }
@@ -176,6 +178,102 @@ fn detect_c1(
         existing,
         proposed: serde_json::json!({ "date": proposed_date }),
         options: c1_options(),
+    }))
+}
+
+/// C2：同日多实体（开庭/期限截止/任务到期落在同一天）。
+///
+/// 与 C1 的分工：C1 管"同案开庭日期不同"（是不是改期），C2 管"同一天堆了多个
+/// 硬时间点"（排期风险，不主张谁改期）。已取消/已开过的开庭、已完成的任务与
+/// 期限都不计入。完全同时刻的同一条开庭只是同一次开庭的不同来源，不重复报警；
+/// 同日不同时刻的多开庭属于 C2。
+fn detect_c2_same_day(
+    conn: &rusqlite::Connection,
+    case_id: &str,
+    proposed_date: &str,
+    proposed_kind: &str,
+) -> anyhow::Result<Option<ConflictCase>> {
+    let day = proposed_date.get(..10).unwrap_or(proposed_date);
+    let mut items: Vec<serde_json::Value> = Vec::new();
+
+    // 开庭（未取消、未开过）。同日多开庭属于 C2；但"完全同时刻"的同一条开庭
+    // 只是同一次开庭的不同来源（二次送达/重复抽取），不重复报警。
+    let mut hearings = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, hearing_name, hearing_date, venue, court FROM hearings
+             WHERE case_id = ?1 AND lifecycle_status = 'scheduled'
+               AND substr(hearing_date,1,10) = ?2
+             ORDER BY hearing_date ASC LIMIT 20",
+        )?;
+        for row in stmt.query_map(rusqlite::params![case_id, day], |row| {
+            Ok(serde_json::json!({
+                "entityType": "hearing",
+                "id": row.get::<_, String>(0)?,
+                "name": row.get::<_, Option<String>>(1)?.unwrap_or_else(|| "开庭".into()),
+                "date": row.get::<_, String>(2)?,
+                "venue": row.get::<_, Option<String>>(3)?,
+                "court": row.get::<_, Option<String>>(4)?,
+            }))
+        })? {
+            let item = row?;
+            if proposed_kind == "hearing" && item["date"].as_str() == Some(proposed_date) {
+                continue;
+            }
+            hearings.push(item);
+        }
+    }
+    items.extend(hearings);
+
+    // 法定期限（未完成）
+    let mut stmt = conn.prepare(
+        "SELECT id, deadline_name, due_date, legal_basis FROM case_deadlines
+         WHERE case_id = ?1 AND completed = 0 AND substr(due_date,1,10) = ?2
+         ORDER BY due_date ASC LIMIT 20",
+    )?;
+    for row in stmt.query_map(rusqlite::params![case_id, day], |row| {
+        Ok(serde_json::json!({
+            "entityType": "deadline",
+            "id": row.get::<_, String>(0)?,
+            "name": row.get::<_, String>(1)?,
+            "date": row.get::<_, String>(2)?,
+            "legalBasis": row.get::<_, Option<String>>(3)?,
+        }))
+    })? {
+        items.push(row?);
+    }
+
+    // 任务到期（未完成、未删除）
+    let mut stmt = conn.prepare(
+        "SELECT id, task_name, COALESCE(NULLIF(due_date,''),deadline) FROM tasks
+         WHERE case_id = ?1 AND completed = 0 AND deleted_at IS NULL
+           AND substr(COALESCE(NULLIF(due_date,''),deadline),1,10) = ?2
+         ORDER BY COALESCE(NULLIF(due_date,''),deadline) ASC LIMIT 20",
+    )?;
+    for row in stmt.query_map(rusqlite::params![case_id, day], |row| {
+        Ok(serde_json::json!({
+            "entityType": "task",
+            "id": row.get::<_, String>(0)?,
+            "name": row.get::<_, String>(1)?,
+            "date": row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+        }))
+    })? {
+        items.push(row?);
+    }
+
+    if items.is_empty() {
+        return Ok(None);
+    }
+    let proposed = serde_json::json!({ "date": day, "kind": proposed_kind });
+    let reject_value = if proposed_kind == "hearing" { "not_hearing" } else { "not_deadline" };
+    Ok(Some(ConflictCase {
+        kind: "same_day_collision".into(),
+        existing: items,
+        proposed,
+        options: vec![
+            ConflictOption { value: "confirm".into(), label: "仍要建立（同一天多个时间点）".into(), writes: true },
+            ConflictOption { value: reject_value.into(), label: "不建立（重新核对日期）".into(), writes: false },
+        ],
     }))
 }
 
@@ -248,7 +346,14 @@ pub fn generate_proposals(
             Some(duplicate)
         } else {
             match &case_id {
-                Some(case_id) => detect_c1(conn, case_id, &hearing.date)?,
+                Some(case_id) => {
+                    // C1 优先：同案开庭日期不同（是不是改期）比同日堆叠更关键。
+                    // C1 未命中（含"同日同学期"）时才看 C2 同日多实体。
+                    match detect_c1(conn, case_id, &hearing.date)? {
+                        Some(conflict) => Some(conflict),
+                        None => detect_c2_same_day(conn, case_id, &hearing.date, "hearing")?,
+                    }
+                }
                 // 没有案件 → C4 归属未定：建议照常生成，但 payload 不带 case_id，
                 // 确认时由用户选择归入哪个案件
                 None => Some(ConflictCase {
@@ -281,7 +386,7 @@ pub fn generate_proposals(
         })];
         let conflict_json = conflict
             .as_ref()
-            .map(|c| serde_json::to_string(c))
+            .map(serde_json::to_string)
             .transpose()?;
         conn.execute(
             "INSERT INTO intake_proposals
@@ -319,7 +424,7 @@ pub fn generate_proposals(
         let due = deadline.due_date.clone().unwrap_or_default();
         let confidence = 0.85;
         let conflict = match &case_id {
-            Some(_) => None,
+            Some(case_id) => detect_c2_same_day(conn, case_id, &due, "deadline")?,
             None => Some(ConflictCase {
                 kind: "uncertain_case".into(),
                 existing: Vec::new(),
@@ -351,7 +456,7 @@ pub fn generate_proposals(
         })];
         let conflict_json = conflict
             .as_ref()
-            .map(|c| serde_json::to_string(c))
+            .map(serde_json::to_string)
             .transpose()?;
         conn.execute(
             "INSERT INTO intake_proposals
@@ -422,7 +527,8 @@ pub fn list_proposals(conn: &rusqlite::Connection, status: Option<&str>) -> anyh
 ///
 /// `resolution` 至少含 `option`（冲突选项值）；C1 选 `reschedule` 时还需
 /// `supersedeHearingId`。确认后写 hearings + calendar_events +
-/// schedule_change_log，全部带证据指针。
+/// schedule_change_log，全部带证据指针；`create_deadline` 则写 `case_deadlines`
+/// （含 `court_order_ref` 指向依据文书）并留痕。
 pub fn confirm_proposal(
     conn: &mut rusqlite::Connection,
     id: &str,
@@ -445,7 +551,26 @@ pub fn confirm_proposal(
         .to_string();
 
     let mut hearing_id: Option<String> = None;
-    if proposal.kind == "create_hearing" {
+    if proposal.kind == "create_deadline" {
+        match option.as_str() {
+            // C2 同日撞期选择"不建立"：只留痕，不写任何期限
+            "not_deadline" | "not_hearing" => {}
+            // 无冲突直接确认 / C4 指定归卷案件 / C2 仍要建立
+            _ => {
+                let case_id = resolution
+                    .get("caseId")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| proposal.payload["caseId"].as_str())
+                    .ok_or_else(|| anyhow::anyhow!("请先选择归卷案件"))?
+                    .to_string();
+                let (deadline_id, created) = insert_deadline_from_proposal(&tx, &proposal, &case_id)?;
+                if created {
+                    write_change_log(&tx, "deadline", &deadline_id, "created", None,
+                        Some(&proposal.payload.to_string()), None, &proposal)?;
+                }
+            }
+        }
+    } else if proposal.kind == "create_hearing" {
         match option.as_str() {
             // 都不是开庭：只留痕，不建任何日程
             "not_hearing" => {}
@@ -501,6 +626,71 @@ pub fn confirm_proposal(
     Ok(updated)
 }
 
+/// 从建议 payload 插入 case_deadlines 行（Phase 3 ①②：期限建议确认后落库）。
+///
+/// 返回 `(id, created)`：同案件 + 同名称 + 同截止日已存在时 `created = false`，
+/// 不重复插入——"预估审限"与"手动期限"同意图不重复是验收口径。
+fn insert_deadline_from_proposal(
+    tx: &rusqlite::Transaction<'_>,
+    proposal: &IntakeProposal,
+    case_id: &str,
+) -> anyhow::Result<(String, bool)> {
+    let payload = &proposal.payload;
+    let due = payload["dueDate"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("建议缺少期限截止日"))?;
+    anyhow::ensure!(
+        due.len() == 10 && chrono::NaiveDate::parse_from_str(due, "%Y-%m-%d").is_ok(),
+        "期限截止日格式应为 YYYY-MM-DD"
+    );
+    let name = payload["deadlineName"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("建议缺少期限名称"))?;
+    crate::db::cases::get_case(tx, case_id)?;
+
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT id FROM case_deadlines
+             WHERE case_id = ?1 AND deadline_name = ?2 AND due_date = ?3 LIMIT 1",
+            rusqlite::params![case_id, name, due],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(id) = existing {
+        return Ok((id, false));
+    }
+
+    let legal_basis = payload["legalBasis"].as_str().map(str::trim).filter(|value| !value.is_empty());
+    // 有法条依据的文书抽取期限落 statutory；纯人工兜底才落 manual。
+    let source = if legal_basis.is_some() { "statutory" } else { "manual" };
+    let id = crate::db::new_id();
+    let now = crate::db::now_local();
+    tx.execute(
+        "INSERT INTO case_deadlines
+           (id, case_id, deadline_name, trigger_date, due_date, deadline_source,
+            legal_basis, court_order_ref, notes, completed, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?10)",
+        rusqlite::params![
+            id,
+            case_id,
+            name,
+            payload["triggerDate"].as_str(),
+            due,
+            source,
+            legal_basis,
+            // 依据文书：建议来自哪份文书/收件箱项，就指向它
+            Some(proposal.ref_id.as_str()),
+            Some(format!("来源：{} 建议 {}", proposal.ref_type, proposal.id)),
+            now,
+        ],
+    )?;
+    Ok((id, true))
+}
+
 /// 从建议 payload 插入 hearings 行（复用 create_case_hearing 的字段口径）。
 fn insert_hearing_from_proposal(
     tx: &rusqlite::Transaction<'_>,
@@ -529,6 +719,7 @@ fn insert_hearing_from_proposal(
 }
 
 /// 写日程变更留痕（带证据指针：哪份文书、哪个建议）。
+#[allow(clippy::too_many_arguments)]
 fn write_change_log(
     tx: &rusqlite::Transaction<'_>,
     entity_type: &str,
@@ -579,7 +770,7 @@ pub fn reject_proposal(
 pub async fn generate_intake_proposals(ref_type: String, ref_id: String) -> Result<Vec<IntakeProposal>, String> {
     super::run_blocking(move || {
         let conn = crate::db::open_db()?;
-        generate_proposals(&conn, &ref_type, &ref_id).map_err(Into::into)
+        generate_proposals(&conn, &ref_type, &ref_id)
     })
     .await
 }
@@ -589,7 +780,7 @@ pub async fn generate_intake_proposals(ref_type: String, ref_id: String) -> Resu
 pub async fn list_intake_proposals(status: Option<String>) -> Result<Vec<IntakeProposal>, String> {
     super::run_blocking(move || {
         let conn = crate::db::open_db()?;
-        list_proposals(&conn, status.as_deref()).map_err(Into::into)
+        list_proposals(&conn, status.as_deref())
     })
     .await
 }
@@ -600,7 +791,7 @@ pub async fn list_intake_proposals(status: Option<String>) -> Result<Vec<IntakeP
 pub async fn confirm_intake_proposal(id: String, resolution: serde_json::Value) -> Result<IntakeProposal, String> {
     super::run_blocking(move || {
         let mut conn = crate::db::open_db()?;
-        confirm_proposal(&mut conn, &id, &resolution).map_err(Into::into)
+        confirm_proposal(&mut conn, &id, &resolution)
     })
     .await
 }
@@ -610,7 +801,7 @@ pub async fn confirm_intake_proposal(id: String, resolution: serde_json::Value) 
 pub async fn reject_intake_proposal(id: String, reason: Option<String>) -> Result<(), String> {
     super::run_blocking(move || {
         let conn = crate::db::open_db()?;
-        reject_proposal(&conn, &id, reason.as_deref()).map_err(Into::into)
+        reject_proposal(&conn, &id, reason.as_deref())
     })
     .await
 }
@@ -958,5 +1149,187 @@ mod tests {
         let proposals = generate_proposals(&conn, "inbox_item", "item-1").unwrap();
         let conflict = proposals[0].conflict.as_ref().expect("无案件应触发 C4");
         assert_eq!(conflict.kind, "uncertain_case", "收件箱项走 C4，不走 C3");
+    }
+
+    /// Phase 3 ③ C2：同日不同时刻的另一个开庭算同日多开庭，报 C2 撞期；
+    /// 完全同时刻的同一条开庭才是"同一次开庭的不同来源"，不报警。
+    #[test]
+    fn same_day_different_time_hearing_raises_same_day_collision() {
+        let conn = conn();
+        seed(&conn);
+        conn.execute(
+            "INSERT INTO hearings (id, case_id, hearing_record, hearing_name, hearing_date, lifecycle_status)
+             VALUES ('h-same-day','case-1','第一次开庭','第一次开庭','2026-10-26 09:00','scheduled')",
+            [],
+        )
+        .unwrap();
+        facts_with_hearing(&conn, "2026-10-26 14:00");
+
+        let proposals = generate_proposals(&conn, "case_file", "file-1").unwrap();
+        let conflict = proposals[0].conflict.as_ref().expect("同日不同时刻开庭应触发 C2");
+        assert_eq!(conflict.kind, "same_day_collision");
+        assert_eq!(conflict.existing[0]["entityType"], "hearing");
+    }
+
+    /// Phase 3 ③ C2：期限截止日与既有开庭同日也算撞期（跨实体类型）。
+    #[test]
+    fn deadline_due_on_hearing_day_raises_same_day_collision() {
+        let conn = conn();
+        seed(&conn);
+        conn.execute(
+            "INSERT INTO hearings (id, case_id, hearing_record, hearing_name, hearing_date, lifecycle_status)
+             VALUES ('h-day','case-1','第一次开庭','第一次开庭','2026-11-05 09:00','scheduled')",
+            [],
+        )
+        .unwrap();
+        facts_with_deadline_only(&conn, "2026-11-05", "举证期限", "民诉法第 65 条");
+
+        let proposals = generate_proposals(&conn, "case_file", "file-1").unwrap();
+        let conflict = proposals[0].conflict.as_ref().expect("期限与开庭同日应触发 C2");
+        assert_eq!(conflict.kind, "same_day_collision");
+        assert_eq!(conflict.existing[0]["entityType"], "hearing");
+    }
+
+    /// Phase 3 ③ C2：已开过/已取消的开庭不构成同日撞期。
+    #[test]
+    fn closed_hearings_do_not_raise_same_day_collision() {
+        let conn = conn();
+        seed(&conn);
+        conn.execute(
+            "INSERT INTO hearings (id, case_id, hearing_record, hearing_name, hearing_date, lifecycle_status)
+             VALUES ('h-held','case-1','第一次开庭','第一次开庭','2026-10-26 09:00','held')",
+            [],
+        )
+        .unwrap();
+        facts_with_hearing(&conn, "2026-10-26 14:00");
+
+        let proposals = generate_proposals(&conn, "case_file", "file-1").unwrap();
+        assert!(
+            proposals[0].conflict.is_none(),
+            "已开过的开庭不应再触发撞期"
+        );
+    }
+
+    /// Phase 3 ③ C2：同一天只有任务到期也算撞期（任务也是硬时间点）。
+    #[test]
+    fn task_due_same_day_raises_collision() {
+        let conn = conn();
+        seed(&conn);
+        conn.execute(
+            "INSERT INTO tasks (id, case_id, task_name, due_date, completed, deleted_at, created_date)
+             VALUES ('t-1','case-1','提交证据清单','2026-10-26',0,NULL,datetime('now','localtime'))",
+            [],
+        )
+        .unwrap();
+        facts_with_hearing(&conn, "2026-10-26 14:00");
+
+        let proposals = generate_proposals(&conn, "case_file", "file-1").unwrap();
+        let conflict = proposals[0].conflict.as_ref().expect("任务同日应触发 C2");
+        assert_eq!(conflict.kind, "same_day_collision");
+        assert_eq!(conflict.existing[0]["entityType"], "task");
+    }
+
+    /// Phase 3 ①② 验收链：文书里的举证期限 → create_deadline 建议 → 确认后
+    /// 落 `case_deadlines`（不是任务），且 `court_order_ref` 指向依据文书。
+    #[test]
+    fn confirming_deadline_proposal_writes_case_deadlines() {
+        let mut conn = conn();
+        seed(&conn);
+        facts_with_deadline_only(&conn, "2026-11-05", "举证期限", "民诉法第 65 条");
+
+        let proposals = generate_proposals(&conn, "case_file", "file-1").unwrap();
+        let proposal = proposals
+            .iter()
+            .find(|p| p.kind == "create_deadline")
+            .expect("应生成期限建议");
+        let updated = confirm_proposal(&mut conn, &proposal.id, &serde_json::json!({ "option": "confirm" }))
+            .unwrap();
+        assert_eq!(updated.status, "confirmed");
+
+        let (case_id, name, due, source, basis, order_ref): (String, String, String, String, String, Option<String>) = conn
+            .query_row(
+                "SELECT case_id, deadline_name, due_date, deadline_source, legal_basis, court_order_ref
+                 FROM case_deadlines WHERE case_id='case-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .unwrap();
+        assert_eq!(case_id, "case-1");
+        assert_eq!(name, "举证期限");
+        assert_eq!(due, "2026-11-05");
+        assert_eq!(source, "statutory", "有法条依据的文书抽取期限应落 statutory");
+        assert_eq!(basis, "民诉法第 65 条");
+        assert_eq!(order_ref.as_deref(), Some("file-1"), "court_order_ref 应指向依据文书");
+
+        let tasks: i64 = conn
+            .query_row("SELECT count(*) FROM tasks WHERE case_id='case-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tasks, 0, "确认期限不应再降级建任务");
+    }
+
+    /// Phase 3 ③ C2：期限与开庭同日撞期时，用户选"不建立"则不写任何期限。
+    #[test]
+    fn same_day_deadline_conflict_can_be_declined() {
+        let mut conn = conn();
+        seed(&conn);
+        conn.execute(
+            "INSERT INTO hearings (id, case_id, hearing_record, hearing_name, hearing_date, lifecycle_status)
+             VALUES ('h-day','case-1','第一次开庭','第一次开庭','2026-11-05 09:00','scheduled')",
+            [],
+        )
+        .unwrap();
+        facts_with_deadline_only(&conn, "2026-11-05", "举证期限", "民诉法第 65 条");
+
+        let proposals = generate_proposals(&conn, "case_file", "file-1").unwrap();
+        let conflict = proposals[0].conflict.as_ref().expect("期限与开庭同日应触发 C2");
+        assert_eq!(conflict.kind, "same_day_collision");
+        assert_eq!(conflict.options[1].value, "not_deadline", "期限建议的拒绝选项应语义化");
+
+        let updated = confirm_proposal(&mut conn, &proposals[0].id, &serde_json::json!({ "option": "not_deadline" }))
+            .unwrap();
+        assert_eq!(updated.status, "confirmed", "不建立也要留痕");
+        let deadlines: i64 = conn
+            .query_row("SELECT count(*) FROM case_deadlines WHERE case_id='case-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(deadlines, 0, "选不建立时不应写期限");
+    }
+
+    /// Phase 3 验收链末端：确认落的期限应阻止期限引擎重复转正
+    /// （"预估审限"与"手动/文书期限"同视图不重复）。
+    #[test]
+    fn confirmed_deadline_blocks_engine_duplicate() {
+        let mut conn = conn();
+        seed(&conn);
+        facts_with_deadline_only(&conn, "2026-11-05", "举证期限", "民诉法第 65 条");
+        let proposals = generate_proposals(&conn, "case_file", "file-1").unwrap();
+        let proposal = proposals
+            .iter()
+            .find(|p| p.kind == "create_deadline")
+            .expect("应生成期限建议");
+        confirm_proposal(&mut conn, &proposal.id, &serde_json::json!({ "option": "confirm" })).unwrap();
+
+        let result = crate::commands::deadline_materialize::materialize_engine_deadline(
+            &conn,
+            &crate::commands::deadline_materialize::MaterializeDeadlineInput {
+                case_id: "case-1".into(),
+                rule_id: None,
+                rule_name: "举证期限".into(),
+                due_date: "2026-11-05".into(),
+                legal_basis: Some("民诉法第 65 条".into()),
+                deadline_source: "recommended".into(),
+            },
+        )
+        .unwrap();
+        assert!(result.already_existed, "同名称同截止日的既有期限应阻止引擎重复转正");
+        assert_eq!(result.deadline_source, "statutory", "应返回既有期限的来源");
+
+        let count: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM case_deadlines WHERE case_id='case-1' AND deadline_name='举证期限' AND due_date='2026-11-05'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "同视图只应有一条期限");
     }
 }

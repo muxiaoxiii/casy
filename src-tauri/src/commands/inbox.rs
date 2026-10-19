@@ -2823,7 +2823,7 @@ mod inbox_batch {
     /// 当前批次状态；没有行或已终态时返回 None。
     pub(crate) fn current(conn: &rusqlite::Connection) -> Option<BatchState> {
         conn.query_row(
-            "SELECT status, total, processed, failed, current_item_id FROM inbox_batch WHERE id='main'",
+            "SELECT status, total, processed, failed FROM inbox_batch WHERE id='main'",
             [],
             |row| {
                 Ok(BatchState {
@@ -2831,7 +2831,6 @@ mod inbox_batch {
                     total: row.get(1)?,
                     processed: row.get(2)?,
                     failed: row.get(3)?,
-                    current_item_id: row.get(4)?,
                 })
             },
         )
@@ -2846,7 +2845,6 @@ mod inbox_batch {
         pub total: i64,
         pub processed: i64,
         pub failed: i64,
-        pub current_item_id: Option<String>,
     }
 
     /// 取下一批待处理项（跳过已处理的）；`None` 表示全部完成。

@@ -133,6 +133,7 @@ fn normalize_period_name(name: &str) -> String {
 /// 中文法律文本两种语序都常见，各用一个正则覆盖：
 ///   1. 关键词在前：「上诉期为十五日」「答辩期三十日」
 ///   2. 数字在前  ：「十五日内提起上诉」「三十日内申请再审」
+///
 /// 基准日取全文**最后一个** `X年X月X日`（判决/裁定的日期在文末）。
 fn extract_deadlines(text: &str, doc_type: &str, sections: &[(usize, usize, u32)]) -> Vec<DeadlineFact> {
     if doc_type != "judgment" && doc_type != "ruling" {

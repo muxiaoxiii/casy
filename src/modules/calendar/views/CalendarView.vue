@@ -6,6 +6,8 @@ import PersonalDaysDialog from '../components/PersonalDaysDialog.vue'
 import YearHeatmap from '../components/YearHeatmap.vue'
 import CalendarComposer from '../components/CalendarComposer.vue'
 import TimeGrid from '../components/TimeGrid.vue'
+import ScheduleOverviewPanel from '../components/ScheduleOverviewPanel.vue'
+import DeadlineEnginePanel from '../components/DeadlineEnginePanel.vue'
 import EmptyState from '../../../shared/components/EmptyState.vue'
 import DeadlineChip from '../../../shared/ui/DeadlineChip.vue'
 import SkeletonCard from '../../../shared/components/SkeletonCard.vue'
@@ -124,6 +126,9 @@ const deadlinePanelLoading = ref(false)
 const deadlinePanelError = ref('')
 const deadlinePanelItems = ref([])
 const deadlineLevelFilter = ref('')
+/** Phase 3 ④ 日程总览 / ⑤ 引擎期限转正 */
+const showScheduleOverview = ref(false)
+const showDeadlineEngine = ref(false)
 
 const LEVEL_ORDER = ['R1', 'R2', 'R3', 'R4', 'review']
 const LEVEL_LABELS = { R1: '立即行动', R2: '临近', R3: '等待', R4: '完成', review: '待核对' }
@@ -1139,6 +1144,8 @@ async function scheduleTaskBlock(event, date, hour) {
           <el-icon><AlarmClock /></el-icon>
           期限预警<span v-if="deadlineLevelCounts.R1"> · {{ deadlineLevelCounts.R1 }}</span>
         </el-button>
+        <el-button size="small" @click="showScheduleOverview = true">日程总览</el-button>
+        <el-button size="small" @click="showDeadlineEngine = true">引擎期限转正</el-button>
         <!-- 快速输入条 -->
         <CalendarComposer :date="formatDate(currentDate)" :cases="cases" @created="onCalendarCreated" />
 
@@ -1160,6 +1167,8 @@ async function scheduleTaskBlock(event, date, hour) {
 
     <div class="calendar-holiday-legend ui-row ui-row--wrap"><span>实色：法定休 / 班</span><span>虚线：个人自休 / 自班（可与法定安排并存）</span><el-button @click="showPersonalDays = true">添加休息日</el-button></div>
     <PersonalDaysDialog v-model="showPersonalDays" :date="formatDate(currentDate)" @saved="loadHolidays" />
+    <ScheduleOverviewPanel v-model="showScheduleOverview" :cases="cases" :date="formatDate(currentDate)" />
+    <DeadlineEnginePanel v-model="showDeadlineEngine" @materialized="loadData" />
 
     <div v-if="activeView === 'forecast'" class="forecast-mode-switch" aria-label="排期展示方式">
       <button type="button" :aria-pressed="forecastMode === 'list'" @click="forecastMode = 'list'">负荷列表</button>

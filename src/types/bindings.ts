@@ -379,6 +379,10 @@ export type LinkDto = { id: string; sourceType: string; sourceId: string; target
  */
 export type MappingEntry = { feishuFieldName: string; feishuFieldType: number; localColumn: string; syncDirection: string; isFormula: boolean; isLink: boolean }
 
+export type MaterializeDeadlineInput = { caseId: string; ruleId?: string | null; ruleName: string; dueDate: string; legalBasis?: string | null; deadlineSource: string }
+
+export type MaterializeDeadlineResult = { id: string; alreadyExisted: boolean; deadlineSource: string; caseId: string; dueDate: string }
+
 /**
  * 待确认写记录
  */
@@ -478,6 +482,8 @@ export type RenderResponse = { html: string; text: string; usedFields: { [key: s
  * R-06：重试结果。reused=true 表示同一文件同一哈希已有完成结果，直接复用而未重跑。
  */
 export type RetryJobOutcome = { reused: boolean; jobId: string }
+
+export type ScheduleOverviewItem = { id: string; entityType: string; entityId: string; date: string; startTime?: string | null; endTime?: string | null; allDay: boolean; title: string; caseId: string | null; caseName: string; court: string | null; venue: string | null; stage: string; status: string; completed: boolean; source: string; legalBasis: string | null; daysLeft: number | null }
 
 /**
  * Schema 比较结果

@@ -9,6 +9,8 @@ pub mod editor_recovery;
 pub mod caldav;
 pub mod calendar;
 pub mod calendar_events;
+pub mod deadline_materialize;
+pub mod schedule_overview;
 pub mod task_plans;
 mod personal_availability;
 pub mod cases;
@@ -280,6 +282,8 @@ pub fn build_handler() -> impl Fn(tauri::ipc::Invoke) -> bool {
         tasks::search_tasks,
         tasks::generate_hearing_prep_tasks,
         calendar::get_calendar_events,
+        schedule_overview::get_schedule_overview,
+        deadline_materialize::materialize_deadline_result,
         calendar_events::list_calendar_events,
         calendar_events::create_calendar_event,
         calendar_events::update_calendar_event,
