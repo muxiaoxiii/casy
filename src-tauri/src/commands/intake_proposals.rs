@@ -199,7 +199,19 @@ pub fn generate_proposals(
 ) -> anyhow::Result<Vec<IntakeProposal>> {
     let facts = super::document_facts::read_facts_row(conn, ref_type, ref_id)
         .map_err(|_| anyhow::anyhow!("尚未抽取事实，请先 extract_document_facts"))?;
-    if facts.hearings.is_empty() {
+    // Phase 3 ②：开庭与期限事实都生成建议。只有能算出日子（due_date 非空）的期限
+    // 才生成——"判决送达之日起十五日"这类相对期间没有基准日，建不出日程。
+    let deadlines: Vec<&super::document_facts::DeadlineFact> = facts
+        .deadlines
+        .iter()
+        .filter(|deadline| {
+            deadline
+                .due_date
+                .as_deref()
+                .is_some_and(|date| !date.trim().is_empty())
+        })
+        .collect();
+    if facts.hearings.is_empty() && deadlines.is_empty() {
         return Ok(Vec::new());
     }
     let case_id = resolve_case_id(conn, ref_type, ref_id)?;
@@ -293,6 +305,76 @@ pub fn generate_proposals(
             payload,
             evidence,
             confidence: hearing.confidence,
+            conflict,
+            status: "pending".into(),
+            resolution: None,
+            created_at: crate::db::now_local(),
+            resolved_at: None,
+        });
+    }
+    // Phase 3 ②：期限事实（举证期限/上诉期/答辩期）生成 create_deadline 建议。
+    // 与开庭共用同一套冲突/留痕机制：无案件走 C4，有案件则直接生成
+    // （同日撞期由 Phase 3 ③ 的 C2 统一处理）。
+    for deadline in &deadlines {
+        let due = deadline.due_date.clone().unwrap_or_default();
+        let confidence = 0.85;
+        let conflict = match &case_id {
+            Some(_) => None,
+            None => Some(ConflictCase {
+                kind: "uncertain_case".into(),
+                existing: Vec::new(),
+                proposed: serde_json::json!({ "date": due }),
+                options: vec![ConflictOption {
+                    value: "assign_case".into(),
+                    label: "选择归卷案件".into(),
+                    writes: true,
+                }],
+            }),
+        };
+        let id = crate::db::new_id();
+        let payload = serde_json::json!({
+            "caseId": case_id,
+            "deadlineName": deadline.name,
+            "dueDate": due,
+            "triggerDate": serde_json::Value::Null,
+            "legalBasis": deadline.legal_basis,
+        });
+        let evidence = vec![serde_json::json!({
+            "docType": facts.doc_type,
+            "caseNo": facts.case_no,
+            "court": facts.court,
+            "deadlineName": deadline.name,
+            "date": due,
+            "legalBasis": deadline.legal_basis,
+            "page": deadline.page,
+            "confidence": confidence,
+        })];
+        let conflict_json = conflict
+            .as_ref()
+            .map(|c| serde_json::to_string(c))
+            .transpose()?;
+        conn.execute(
+            "INSERT INTO intake_proposals
+               (id, ref_type, ref_id, kind, payload_json, evidence_json, confidence, conflict_json, status, created_at)
+             VALUES (?1, ?2, ?3, 'create_deadline', ?4, ?5, ?6, ?7, 'pending', datetime('now','localtime'))",
+            rusqlite::params![
+                id,
+                ref_type,
+                ref_id,
+                serde_json::to_string(&payload)?,
+                serde_json::to_string(&evidence)?,
+                confidence,
+                conflict_json,
+            ],
+        )?;
+        out.push(IntakeProposal {
+            id,
+            ref_type: ref_type.to_string(),
+            ref_id: ref_id.to_string(),
+            kind: "create_deadline".into(),
+            payload,
+            evidence,
+            confidence,
             conflict,
             status: "pending".into(),
             resolution: None,
@@ -567,6 +649,72 @@ mod tests {
             [],
         )
         .unwrap();
+    }
+
+    /// 只有期限事实（无开庭）的文书：应生成 create_deadline 建议。
+    fn facts_with_deadline_only(conn: &rusqlite::Connection, due: &str, name: &str, basis: &str) {
+        conn.execute(
+            "INSERT INTO document_facts (id, ref_type, ref_id, doc_type, case_no, hearings_json, deadlines_json, overall_confidence, extractor_version)
+             VALUES ('f1','case_file','file-1','judgment','（2026）鲁02民初664号','[]',?1,0.95,'facts-1')",
+            rusqlite::params![serde_json::to_string(&vec![serde_json::json!({
+                "name": name, "dueDate": due, "legalBasis": basis, "page": 3
+            })]).unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO case_files (id, case_id, file_name, file_path, file_size, category) VALUES ('file-1','case-1','判决书.pdf','/tmp/x.pdf',10,'received')",
+            [],
+        )
+        .unwrap();
+    }
+
+    /// Phase 3 ②：能算出日子的期限事实生成 create_deadline 建议，且带页码出处。
+    #[test]
+    fn deadline_facts_generate_create_deadline_proposals() {
+        let conn = conn();
+        seed(&conn);
+        facts_with_deadline_only(&conn, "2026-01-25", "上诉期", "民诉法第 171 条");
+        let proposals = generate_proposals(&conn, "case_file", "file-1").unwrap();
+        assert_eq!(proposals.len(), 1, "只应生成一条期限建议");
+        let p = &proposals[0];
+        assert_eq!(p.kind, "create_deadline");
+        assert_eq!(p.payload["deadlineName"], "上诉期");
+        assert_eq!(p.payload["dueDate"], "2026-01-25");
+        assert_eq!(p.payload["legalBasis"], "民诉法第 171 条");
+        // 证据带页码与法条依据
+        assert_eq!(p.evidence[0]["page"], 3);
+        assert_eq!(p.evidence[0]["legalBasis"], "民诉法第 171 条");
+        // 有案件 → 无冲突
+        assert!(p.conflict.is_none());
+    }
+
+    /// 没有基准日的相对期间（"送达之日起十五日"）建不出日程，不生成建议。
+    #[test]
+    fn relative_deadline_without_due_date_generates_nothing() {
+        let conn = conn();
+        seed(&conn);
+        facts_with_deadline_only(&conn, "", "上诉期", "民诉法第 171 条");
+        let proposals = generate_proposals(&conn, "case_file", "file-1").unwrap();
+        assert!(proposals.is_empty(), "算不出日子的期限不应生成建议");
+    }
+
+    /// 开庭 + 期限同时存在时，两类建议都生成。
+    #[test]
+    fn hearings_and_deadlines_both_generate_proposals() {
+        let conn = conn();
+        seed(&conn);
+        facts_with_hearing(&conn, "2026-10-26 14:00");
+        conn.execute(
+            "UPDATE document_facts SET deadlines_json=?1 WHERE id='f1'",
+            rusqlite::params![serde_json::to_string(&vec![serde_json::json!({
+                "name": "举证期限", "dueDate": "2026-11-05", "legalBasis": "民诉法第 65 条", "page": 2
+            })]).unwrap()],
+        )
+        .unwrap();
+        let proposals = generate_proposals(&conn, "case_file", "file-1").unwrap();
+        let kinds: Vec<&str> = proposals.iter().map(|p| p.kind.as_str()).collect();
+        assert!(kinds.contains(&"create_hearing"), "应有开庭建议: {kinds:?}");
+        assert!(kinds.contains(&"create_deadline"), "应有期限建议: {kinds:?}");
     }
 
     #[test]
