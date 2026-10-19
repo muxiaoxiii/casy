@@ -15,6 +15,11 @@ use specta::Type;
 /// 低于该置信度的建议只进待确认，不参与任何自动路径。
 pub const AUTO_CONFIRM_THRESHOLD: f64 = 0.95;
 
+/// C5：开庭事实的抽取置信度低于该值时判定"文书类型存疑"。
+/// parse 规则库对传票/口审通知书给 0.90、判决 0.88、其余 0.80–0.85、
+/// 未命中任何规则仅 0.30——0.85 一刀切掉最弱的匹配与完全没命中的情况。
+pub const DOUBTFUL_TYPE_THRESHOLD: f64 = 0.85;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Type, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct IntakeProposal {
@@ -144,20 +149,38 @@ pub fn generate_proposals(
 
     let mut out = Vec::new();
     for hearing in &facts.hearings {
-        let conflict = match &case_id {
-            Some(case_id) => detect_c1(conn, case_id, &hearing.date)?,
-            // 没有案件 → C4 归属未定：建议照常生成，但 payload 不带 case_id，
-            // 确认时由用户选择归入哪个案件
-            None => Some(ConflictCase {
-                kind: "uncertain_case".into(),
+        // C5 文书类型存疑：开庭事实来自低置信度抽取（parse 规则库对非传票/非口审
+        // 通知书只给 0.80 或更低，未命中任何规则时仅 0.30）时，先让用户确认这真的是
+        // 开庭，再决定建不建日程。铁律：存疑只进待确认，绝不自动建。
+        let conflict = if hearing.confidence < DOUBTFUL_TYPE_THRESHOLD {
+            Some(ConflictCase {
+                kind: "doubtful_doc_type".into(),
                 existing: Vec::new(),
-                proposed: serde_json::json!({ "date": hearing.date }),
-                options: vec![ConflictOption {
-                    value: "assign_case".into(),
-                    label: "选择归卷案件".into(),
-                    writes: true,
-                }],
-            }),
+                proposed: serde_json::json!({
+                    "docType": facts.doc_type,
+                    "date": hearing.date,
+                }),
+                options: vec![
+                    ConflictOption { value: "confirm".into(), label: "确实是开庭，建立排期".into(), writes: true },
+                    ConflictOption { value: "not_hearing".into(), label: "不是开庭（日期看错了）".into(), writes: false },
+                ],
+            })
+        } else {
+            match &case_id {
+                Some(case_id) => detect_c1(conn, case_id, &hearing.date)?,
+                // 没有案件 → C4 归属未定：建议照常生成，但 payload 不带 case_id，
+                // 确认时由用户选择归入哪个案件
+                None => Some(ConflictCase {
+                    kind: "uncertain_case".into(),
+                    existing: Vec::new(),
+                    proposed: serde_json::json!({ "date": hearing.date }),
+                    options: vec![ConflictOption {
+                        value: "assign_case".into(),
+                        label: "选择归卷案件".into(),
+                        writes: true,
+                    }],
+                }),
+            }
         };
         let id = crate::db::new_id();
         let payload = serde_json::json!({
@@ -588,5 +611,65 @@ mod tests {
         assert_eq!(pending.len(), 1, "重跑后只应有一条 pending");
         let superseded = list_proposals(&conn, Some("superseded")).unwrap();
         assert_eq!(superseded.len(), 1);
+    }
+
+    /// C5：低置信度开庭事实（parse 未命中传票/口审规则，仅 0.30）必须停下来问类型。
+    #[test]
+    fn low_confidence_hearing_requires_type_confirmation() {
+        let conn = conn();
+        seed(&conn);
+        conn.execute(
+            "INSERT INTO document_facts (id, ref_type, ref_id, doc_type, case_no, hearings_json, overall_confidence, extractor_version)
+             VALUES ('f1','case_file','file-1','other','（2026）鲁02民初664号',?1,0.30,'facts-1')",
+            rusqlite::params![serde_json::to_string(&vec![serde_json::json!({
+                "date": "2026-10-26 14:00", "venue": "第五法庭", "page": 2, "confidence": 0.30
+            })]).unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO case_files (id, case_id, file_name, file_path, file_size, category) VALUES ('file-1','case-1','传票.pdf','/tmp/x.pdf',10,'summons')",
+            [],
+        )
+        .unwrap();
+
+        let proposals = generate_proposals(&conn, "case_file", "file-1").unwrap();
+        let conflict = proposals[0].conflict.as_ref().expect("低置信度必须触发 C5");
+        assert_eq!(conflict.kind, "doubtful_doc_type");
+        assert_eq!(conflict.options.len(), 2, "确认是开庭 / 不是开庭");
+        assert_eq!(conflict.options[0].value, "confirm");
+        assert_eq!(conflict.options[1].value, "not_hearing");
+    }
+
+    /// C5 优先于 C1：日期冲突 + 低置信度同时存在时，先问类型（类型没定，谈不改期）。
+    #[test]
+    fn doubtful_type_takes_precedence_over_date_conflict() {
+        let conn = conn();
+        seed(&conn);
+        conn.execute(
+            "INSERT INTO hearings (id, case_id, hearing_record, hearing_name, hearing_date, lifecycle_status)
+             VALUES ('h-old','case-1','第一次开庭','第一次开庭','2026-10-20 09:00','scheduled')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO document_facts (id, ref_type, ref_id, doc_type, case_no, hearings_json, overall_confidence, extractor_version)
+             VALUES ('f1','case_file','file-1','other','（2026）鲁02民初664号',?1,0.30,'facts-1')",
+            rusqlite::params![serde_json::to_string(&vec![serde_json::json!({
+                "date": "2026-11-05 14:00", "venue": "第五法庭", "page": 2, "confidence": 0.30
+            })]).unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO case_files (id, case_id, file_name, file_path, file_size, category) VALUES ('file-1','case-1','传票.pdf','/tmp/x.pdf',10,'summons')",
+            [],
+        )
+        .unwrap();
+
+        let proposals = generate_proposals(&conn, "case_file", "file-1").unwrap();
+        assert_eq!(
+            proposals[0].conflict.as_ref().map(|c| c.kind.as_str()),
+            Some("doubtful_doc_type"),
+            "低置信度时应先问类型，而不是直接问改期"
+        );
     }
 }
