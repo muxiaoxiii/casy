@@ -75,6 +75,70 @@ pub fn c1_options() -> Vec<ConflictOption> {
 }
 
 /// C1：同案已有开庭且日期与建议不同。
+/// C3 重复材料：同一案件下已存在相同 sha256 的卷宗文件。
+///
+/// 只对 case_file 生效（inbox_item 没有落盘的 sha256）。sha256 在 OCR 完成后才
+/// 写入 case_files，所以抓不到时静默跳过——不阻塞建议生成。
+fn detect_c3_duplicate(
+    conn: &rusqlite::Connection,
+    ref_type: &str,
+    ref_id: &str,
+    case_id: Option<&str>,
+) -> anyhow::Result<Option<ConflictCase>> {
+    if ref_type != "case_file" {
+        return Ok(None);
+    }
+    let Some(case_id) = case_id else {
+        return Ok(None);
+    };
+    let sha256: Option<String> = conn
+        .query_row(
+            "SELECT source_sha256 FROM case_files WHERE id=?1 AND deleted_at IS NULL",
+            [ref_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .filter(|value| !value.is_empty());
+    let Some(sha256) = sha256 else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT id, file_name, created_at FROM case_files
+         WHERE case_id=?1 AND source_sha256=?2 AND id<>?3 AND deleted_at IS NULL
+         ORDER BY created_at ASC LIMIT 20",
+    )?;
+    let existing: Vec<serde_json::Value> = stmt
+        .query_map(rusqlite::params![case_id, sha256, ref_id], |row| {
+            Ok(serde_json::json!({
+                "id": row.get::<_, String>(0)?,
+                "name": row.get::<_, String>(1)?,
+                "createdAt": row.get::<_, Option<String>>(2)?,
+            }))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if existing.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ConflictCase {
+        kind: "duplicate_document".into(),
+        existing,
+        proposed: serde_json::json!({ "sha256": sha256 }),
+        options: vec![
+            ConflictOption {
+                value: "confirm".into(),
+                label: "仍要建立（同一份文书另行处理）".into(),
+                writes: true,
+            },
+            ConflictOption {
+                value: "skip".into(),
+                label: "跳过：关联到已有文件".into(),
+                writes: false,
+            },
+        ],
+    }))
+}
+
 fn detect_c1(
     conn: &rusqlite::Connection,
     case_id: &str,
@@ -165,6 +229,11 @@ pub fn generate_proposals(
                     ConflictOption { value: "not_hearing".into(), label: "不是开庭（日期看错了）".into(), writes: false },
                 ],
             })
+        } else if let Some(duplicate) = detect_c3_duplicate(conn, ref_type, ref_id, case_id.as_deref())? {
+            // C3 重复材料：同一案件下已存在相同 sha256 的卷宗文件（同一份文书被
+            // 重复送达/重复归档）。优先级低于 C5（类型没定谈不上判重）、高于 C1
+            // （重复材料不会产生"两个开庭"的问题）。
+            Some(duplicate)
         } else {
             match &case_id {
                 Some(case_id) => detect_c1(conn, case_id, &hearing.date)?,
@@ -671,5 +740,75 @@ mod tests {
             Some("doubtful_doc_type"),
             "低置信度时应先问类型，而不是直接问改期"
         );
+    }
+
+    /// C3 判重：同一案件下已有相同 sha256 的卷宗文件 → 提示重复材料。
+    #[test]
+    fn duplicate_sha256_in_same_case_flags_duplicate_document() {
+        let conn = conn();
+        seed(&conn);
+        conn.execute(
+            "INSERT INTO case_files (id, case_id, file_name, file_path, file_size, category, source_sha256)
+             VALUES ('file-0','case-1','传票-旧.pdf','/tmp/x0.pdf',10,'summons','sha-dup')",
+            [],
+        )
+        .unwrap();
+        facts_with_hearing(&conn, "2026-10-26 14:00");
+        conn.execute("UPDATE case_files SET source_sha256='sha-dup' WHERE id='file-1'", [])
+            .unwrap();
+
+        let proposals = generate_proposals(&conn, "case_file", "file-1").unwrap();
+        let conflict = proposals[0].conflict.as_ref().expect("相同 sha256 必须触发 C3");
+        assert_eq!(conflict.kind, "duplicate_document");
+        assert_eq!(conflict.existing.len(), 1, "应列出已存在的同内容文件");
+        assert_eq!(conflict.existing[0]["name"], "传票-旧.pdf");
+        assert_eq!(conflict.options.len(), 2, "仍要建立 / 跳过关联");
+        assert_eq!(conflict.options[1].value, "skip");
+    }
+
+    /// C3 不误伤：sha256 不同时不判重。
+    #[test]
+    fn different_sha256_is_not_a_duplicate() {
+        let conn = conn();
+        seed(&conn);
+        conn.execute(
+            "INSERT INTO case_files (id, case_id, file_name, file_path, file_size, category, source_sha256)
+             VALUES ('file-0','case-1','判决书.pdf','/tmp/x0.pdf',10,'received','sha-other')",
+            [],
+        )
+        .unwrap();
+        facts_with_hearing(&conn, "2026-10-26 14:00");
+        conn.execute("UPDATE case_files SET source_sha256='sha-new' WHERE id='file-1'", [])
+            .unwrap();
+
+        let proposals = generate_proposals(&conn, "case_file", "file-1").unwrap();
+        assert!(
+            proposals[0].conflict.is_none(),
+            "sha256 不同不应判重（且无日期冲突、置信度正常）"
+        );
+    }
+
+    /// C3 只认 case_file：收件箱项没有落盘 sha256，不应判重。
+    #[test]
+    fn inbox_items_never_trigger_duplicate_detection() {
+        let conn = conn();
+        seed(&conn);
+        conn.execute(
+            "INSERT INTO inbox_items (id, source_type, content_text, status) VALUES ('item-1','sms','传票','pending')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO document_facts (id, ref_type, ref_id, doc_type, case_no, hearings_json, overall_confidence, extractor_version)
+             VALUES ('f1','inbox_item','item-1','summons','（2026）鲁02民初664号',?1,0.95,'facts-1')",
+            rusqlite::params![serde_json::to_string(&vec![serde_json::json!({
+                "date": "2026-10-26 14:00", "venue": "第五法庭", "page": 2, "confidence": 0.95
+            })]).unwrap()],
+        )
+        .unwrap();
+
+        let proposals = generate_proposals(&conn, "inbox_item", "item-1").unwrap();
+        let conflict = proposals[0].conflict.as_ref().expect("无案件应触发 C4");
+        assert_eq!(conflict.kind, "uncertain_case", "收件箱项走 C4，不走 C3");
     }
 }
