@@ -24,6 +24,29 @@ const assignCaseId = ref('')
 
 const pending = computed(() => proposals.value.filter((p) => p.status === 'pending'))
 
+// Phase 2 ②：按冲突类型分列——待定归属 / 有冲突 / 可直接确认。
+// 对应验收标准"冲突/判重/待定归属分列"，让用户能先集中处理某一类。
+const filter = ref('all')
+const conflictKind = (p) => p.conflict?.kind || ''
+const filters = [
+  { value: 'all', label: '全部' },
+  { value: 'unassigned', label: '待定归属' },
+  { value: 'conflict', label: '有冲突' },
+  { value: 'ready', label: '可直接确认' },
+]
+const filterCounts = computed(() => ({
+  all: pending.value.length,
+  unassigned: pending.value.filter((p) => conflictKind(p) === 'uncertain_case').length,
+  conflict: pending.value.filter((p) => conflictKind(p) === 'same_case_hearing_date').length,
+  ready: pending.value.filter((p) => !conflictKind(p)).length,
+}))
+const filteredPending = computed(() => {
+  if (filter.value === 'unassigned') return pending.value.filter((p) => conflictKind(p) === 'uncertain_case')
+  if (filter.value === 'conflict') return pending.value.filter((p) => conflictKind(p) === 'same_case_hearing_date')
+  if (filter.value === 'ready') return pending.value.filter((p) => !conflictKind(p))
+  return pending.value
+})
+
 function docTypeLabel(type) {
   return ({ summons: '传票', hearing_notice: '口审通知书', judgment: '判决书', ruling: '裁定书' }[type]) || type || '文书'
 }
@@ -117,7 +140,21 @@ onMounted(() => { void load(); void loadCases() })
       <el-button text size="small" :loading="loading" @click="load">刷新</el-button>
     </header>
 
-    <article v-for="p in pending" :key="p.id" class="proposal-card">
+    <nav v-if="pending.length > 1" class="proposal-filters" aria-label="按类型筛选建议">
+      <button
+        v-for="f in filters"
+        :key="f.value"
+        type="button"
+        class="filter-chip"
+        :class="{ active: filter === f.value }"
+        :aria-pressed="filter === f.value"
+        @click="filter = f.value"
+      >
+        {{ f.label }}<span>{{ filterCounts[f.value] }}</span>
+      </button>
+    </nav>
+
+    <article v-for="p in filteredPending" :key="p.id" class="proposal-card">
       <div class="proposal-card-head ui-row ui-row--between ui-row--wrap">
         <span class="proposal-action">建议建立开庭：<strong>{{ dateText(p) }}</strong></span>
         <span class="proposal-conf">{{ Math.round((p.confidence || 0) * 100) }}%</span>
@@ -170,6 +207,10 @@ onMounted(() => { void load(); void loadCases() })
 <style scoped>
 .proposal-panel { margin-bottom: 16px; border: 1px solid var(--c-warning); border-radius: 8px; background: var(--c-bg-card); overflow: hidden; }
 .proposal-head { padding: 10px 14px; background: var(--c-warning-light); }
+.proposal-filters { display: flex; flex-wrap: wrap; gap: 6px; padding: 8px 14px; border-bottom: 1px solid var(--c-border-light); }
+.filter-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; font-size: 12px; border: 1px solid var(--c-border); border-radius: 12px; background: var(--c-bg-card); color: var(--c-text-secondary); cursor: pointer; }
+.filter-chip.active { border-color: var(--c-primary); color: var(--c-primary); font-weight: 600; }
+.filter-chip span { font-size: 11px; opacity: 0.75; }
 .proposal-sub { font-size: 12px; color: var(--c-text-secondary); }
 .proposal-card { padding: 12px 14px; border-top: 1px solid var(--c-border-light); }
 .proposal-card-head { gap: 8px; }
