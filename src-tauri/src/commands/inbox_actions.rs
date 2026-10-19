@@ -43,7 +43,7 @@ pub(super) fn confirm(
     payload.as_object_mut().unwrap().remove("proposalToken");
     payload["caseId"] = json!(case_id);
     let result = match action {
-        "create_task" | "create_deadline" | "set_reminder" => {
+        "create_task" | "set_reminder" => {
             let due = field("dueDate").or_else(|| field("remindAt"));
             payload["taskName"] = json!(field("taskName").or_else(|| field("name")).unwrap_or_else(|| content.clone()));
             payload["description"] = json!(field("description").unwrap_or_else(|| content.clone()));
@@ -54,6 +54,48 @@ pub(super) fn confirm(
             payload["inboxSourceId"] = json!(item_id);
             let task = super::tasks::create_task_in_transaction(&tx, payload)?;
             json!({"success":true,"action":"task_created","task":task})
+        }
+        "create_deadline" => {
+            // Phase 3 ①：法定期限落到 case_deadlines（此前降级成建任务，
+            // 导致期限与任务两套入口分裂、期限引擎算出的结果无处落）。
+            // 有案件才是期限；没有案件仍按任务落地（避免静默丢失用户输入）。
+            let due = field("dueDate").or_else(|| field("remindAt"))
+                .ok_or_else(|| anyhow::anyhow!("请选择期限截止日"))?;
+            let name = field("deadlineName").or_else(|| field("taskName")).or_else(|| field("name"))
+                .unwrap_or_else(|| content.clone());
+            // 有案件才落 case_deadlines；没有案件仍按任务落地，避免静默丢失用户输入。
+            if let Some(cid) = case_id {
+                let deadline_id = db::new_id();
+                let now = db::now_local();
+                tx.execute(
+                    "INSERT INTO case_deadlines
+                       (id, case_id, deadline_name, trigger_date, due_date, deadline_source, legal_basis, court_order_ref, notes, completed, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'manual', ?6, ?7, ?8, 0, ?9, ?9)",
+                    rusqlite::params![
+                        deadline_id,
+                        cid,
+                        name,
+                        field("triggerDate"),
+                        due,
+                        field("legalBasis"),
+                        // 依据文书：收件箱项自身（短信/粘贴原文即凭据）
+                        Some(item_id),
+                        field("notes").or_else(|| Some(content.clone())),
+                        now,
+                    ],
+                )?;
+                json!({"success":true,"action":"deadline_created","deadlineId":deadline_id,"dueDate":due,"caseId":cid})
+            } else {
+                payload["taskName"] = json!(name);
+                payload["description"] = json!(field("description").unwrap_or_else(|| content.clone()));
+                payload["taskType"] = json!("deadline");
+                payload["dueDate"] = json!(due);
+                payload["startDate"] = json!(due);
+                payload["startBucket"] = json!("anytime");
+                payload["inboxSourceId"] = json!(item_id);
+                let task = super::tasks::create_task_in_transaction(&tx, payload)?;
+                json!({"success":true,"action":"task_created","task":task})
+            }
         }
         "create_event" => {
             let date = field("eventDate").or_else(|| field("dueDate"))
