@@ -824,7 +824,7 @@ fn split_table_crossings(regions: &mut Vec<Region>, tables: &[table::Table], ima
 
 #[cfg(feature = "models")]
 fn enhance_page_regions(
-    regions: &mut Vec<Region>,
+    regions: &mut [Region],
     pdf_doc: &mut Option<Document>,
     page_number: u32,
     image_w: f32,
@@ -857,7 +857,7 @@ fn enhance_page_regions(
 
 #[cfg(feature = "models")]
 fn enhance_regions_with_native_stream(
-    regions: &mut Vec<Region>,
+    regions: &mut [Region],
     image_w: f32,
     image_h: f32,
     page_size: (f32, f32),
@@ -976,16 +976,15 @@ fn enhance_regions_with_native_stream(
                 || ('\u{3130}'..='\u{318f}').contains(&c)
         });
 
-        let should_adopt = if has_hangul {
-            true
-        } else if r.confidence.unwrap_or(1.0) < 0.85 || r.text.trim().is_empty() {
-            true
-        } else {
-            let r_chars: std::collections::HashSet<_> = r.text.chars().filter(|c| !c.is_whitespace()).collect();
-            let n_chars: std::collections::HashSet<_> = native_line.chars().filter(|c| !c.is_whitespace()).collect();
-            let common = r_chars.intersection(&n_chars).count();
-            common > 0 || r_chars.is_empty()
-        };
+        let should_adopt = has_hangul
+            || r.confidence.unwrap_or(1.0) < 0.85
+            || r.text.trim().is_empty()
+            || {
+                let r_chars: std::collections::HashSet<_> = r.text.chars().filter(|c| !c.is_whitespace()).collect();
+                let n_chars: std::collections::HashSet<_> = native_line.chars().filter(|c| !c.is_whitespace()).collect();
+                let common = r_chars.intersection(&n_chars).count();
+                common > 0 || r_chars.is_empty()
+            };
 
         if should_adopt {
             r.text = native_line.to_string();

@@ -99,6 +99,7 @@ pub fn save(root: &Path, manifest: &Manifest) -> Result<()> {
 }
 
 /// Carry verified artifacts to a new revision without expanding them into its IPC payload.
+#[allow(dead_code)]
 pub fn copy_to(source: &Path, destination: &Path, manifest: &Manifest) -> Result<()> {
     for id in manifest.assets.keys() {
         let bytes = read(source, manifest, id)?;

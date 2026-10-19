@@ -441,6 +441,7 @@ fn overlap(a: [f32; 4], b: [f32; 4]) -> f32 {
 pub fn markdown(regions: &[Region], tables: &mut [Table], unresolved: usize) -> String {
     markdown_with_visuals(regions, tables, unresolved, &[])
 }
+#[allow(dead_code)]
 pub fn markdown_with_visuals(
     regions: &[Region],
     tables: &mut [Table],
@@ -630,7 +631,7 @@ mod tests {
             bbox: [20.0, 20.0, 60.0, 40.0],
             confidence: Some(0.9), word_boxes: None,
         };
-        assert_eq!(markdown(&[r.clone()], &mut [], 0), r.text);
+        assert_eq!(markdown(std::slice::from_ref(&r), &mut [], 0), r.text);
         assert!(markdown(&[r], &mut [], 1).contains("表格结构待核对"));
     }
     #[test]

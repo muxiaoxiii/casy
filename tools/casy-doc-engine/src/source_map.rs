@@ -55,6 +55,7 @@ pub fn tagged_region(index: usize, text: &str) -> String {
     )
 }
 /// Update only a uniquely identified source fragment; preserve table topology and other cells.
+#[allow(dead_code)]
 pub fn corrected_markdown(markdown: &str, index: usize, old: &str, new: &str) -> Option<String> {
     let tag = tagged_region(index, old);
     (markdown.match_indices(&tag).count() == 1)
@@ -180,6 +181,7 @@ impl<W: std::io::Write> SourceMapBuilder<W> {
     }
 }
 
+#[allow(dead_code)]
 pub fn write_to(pages: &[Page], source_sha256: &str, writer: impl std::io::Write) -> std::io::Result<SourceMap> {
     let mut builder = SourceMapBuilder::new(source_sha256, writer);
     for p in pages.iter() {

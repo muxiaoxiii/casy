@@ -41,13 +41,9 @@ impl LineOrientationClassifier {
         let wh_ratio = w as f32 / h as f32;
         let max_wh_ratio = (IMG_W as f32 / IMG_H as f32).max(wh_ratio);
         let img_w = (IMG_H as f32 * max_wh_ratio) as u32;
-        let resized_w = if (IMG_H as f32 * wh_ratio).ceil() > img_w as f32 {
-            img_w
-        } else {
-            (IMG_H as f32 * wh_ratio).ceil() as u32
-        }
-        .min(IMG_W)
-        .max(1);
+        let resized_w = (IMG_H as f32 * wh_ratio)
+            .ceil()
+            .clamp(1.0, img_w.min(IMG_W) as f32) as u32;
         let resized = image::imageops::resize(line, resized_w, IMG_H, image::imageops::FilterType::Triangle);
         let mut tensor = vec![0.0f32; (3 * IMG_H * IMG_W) as usize];
         let plane = (IMG_H * IMG_W) as usize;
