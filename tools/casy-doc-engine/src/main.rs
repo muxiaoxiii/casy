@@ -6,6 +6,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 mod source_map;
 mod assets;
+pub mod pdf_gate;
 #[cfg(feature = "models")]
 mod orientation;
 #[cfg(feature = "models")]
@@ -53,6 +54,10 @@ struct ProcessRequest {
     /// 并在 stderr 记日志——版面能力曾因隐式位置解析而静默丢失。
     #[serde(default)]
     pub layout_model_path: Option<String>,
+    /// PDF 前置分类闸门模式：auto（默认）/ off。auto 时文字型页跳过 OCR，
+    /// 改用 PDF 文本层构建区域；off 时全部走 OCR。env `CASY_PDF_GATE` 兜底。
+    #[serde(default)]
+    pub pdf_gate: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +100,12 @@ struct PageTiming {
     ocr_ms: u64,
     layout_ms: u64,
     total_ms: u64,
+    /// 分类闸门判定耗时（auto 关闭时为 0）。
+    #[serde(default)]
+    gate_ms: u64,
+    /// 本页区域来自 PDF 文本层（未跑识别）。
+    #[serde(default)]
+    native_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -438,6 +449,123 @@ fn model_dictionary(dir: &Path) -> Result<String> {
     }
 }
 
+/// 识别模型集合。懒加载：闸门放行的页不初始化，纯文字文档不加载识别模型。
+#[cfg(feature = "models")]
+struct OcrModels {
+    coordinate: oar_ocr::prelude::OAROCR,
+    line_orientation: Option<orientation::LineOrientationClassifier>,
+    korean_recognizer: oar_ocr::predictors::TextRecognitionPredictor,
+}
+
+/// 识别模型初始化（坐标/识别、韩文候选、180° 行方向分类）。
+/// 只在第一个真正需要识别的页调用；模型缺失是硬错误（与闸门无关）。
+#[cfg(feature = "models")]
+fn init_ocr_models(request: &ProcessRequest, temp: &Path) -> Result<OcrModels> {
+    use oar_ocr::prelude::*;
+    let coord_dir = Path::new(
+        request
+            .coordinate_model_dir
+            .as_deref()
+            .ok_or_else(|| anyhow!("MODEL_MISSING: coordinate model"))?,
+    );
+    let det = coord_dir.join("det.onnx");
+    let rec = coord_dir.join("rec.onnx");
+    let dict = coord_dir.join("dict.txt");
+    for path in [&det, &rec] {
+        if !path.is_file() {
+            return Err(anyhow!("MODEL_MISSING: {}", path.display()));
+        }
+    }
+    let threads = std::env::var("CASY_OCR_THREADS").ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| (1..=8).contains(value))
+        .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get().min(4)).unwrap_or(2));
+    oar_ocr::core::OrtGlobalThreadPoolOptions::new()
+        .with_intra_threads(threads)
+        .with_inter_threads(1)
+        .with_spin_control(false)
+        .commit()?;
+    // 文本行方向分类（180°）模型：env 优先，其次 <model_root>/cls/。
+    // oar_ocr 自带适配器与本模型规格不匹配（预测接近随机），故用 orientation.rs
+    // 按 PaddleOCR 官方预处理（BGR、/255、(x-0.5)/0.5、3x48x192）自行实现。
+    let orientation_model = env_path("CASY_TEXT_LINE_ORIENTATION_MODEL").or_else(|| {
+        let candidate = coord_dir.parent()?.join("cls/ch_ppocr_mobile_v2.0_cls_infer.onnx");
+        candidate.is_file().then_some(candidate)
+    });
+    let mut line_orientation = None;
+    if let Some(model) = &orientation_model {
+        match orientation::LineOrientationClassifier::new(model) {
+            Ok(classifier) => {
+                log_line(&format!("line orientation (180) classifier enabled: {}", model.display()));
+                line_orientation = Some(classifier);
+            }
+            Err(error) => log_line(&format!("line orientation classifier disabled: {error}")),
+        }
+    }
+    let mut builder = OAROCRBuilder::new(&det, &rec, &dict)
+        .character_dict_content(model_dictionary(coord_dir)?)
+        // 词级框：实测对吞吐无影响（10 页 warm 2432.6 vs 2437.6 ms/页），
+        // 峰值 RSS +140MB——默认开启，来源定位细化到词级。
+        .return_word_box(true)
+        // Single-line inference avoids expensive padded medium-model CPU batches.
+        .region_batch_size(1);
+    if let Some(model) = &orientation_model {
+        builder = builder.with_text_line_orientation_classification(model.clone());
+        log_line(&format!("text-line orientation (180°) classification enabled: {}", model.display()));
+    }
+    let coordinate = builder.build()?;
+    let korean_dir = env_path("CASY_KOREAN_MODEL_DIR").or_else(|| {
+        let candidate = coord_dir.parent()?.join("korean-ppocrv5-mobile");
+        candidate.is_dir().then_some(candidate)
+    }).ok_or_else(|| anyhow!("MODEL_MISSING: Korean recognition model"))?;
+    let korean_model = korean_dir.join("rec.onnx");
+    let korean_config = korean_dir.join("rec.yml");
+    for path in [&korean_model, &korean_config] {
+        if !path.is_file() {
+            return Err(anyhow!("MODEL_MISSING: {}", path.display()));
+        }
+    }
+    let korean_dict = temp.join("korean-dict.txt");
+    std::fs::write(&korean_dict, model_dictionary(&korean_dir)?)?;
+    let korean_recognizer = oar_ocr::predictors::TextRecognitionPredictor::builder()
+        .score_threshold(0.0)
+        .dict_path(&korean_dict)
+        .build(&korean_model)?;
+    Ok(OcrModels { coordinate, line_orientation, korean_recognizer })
+}
+
+/// 版面模型初始化（尽力而为）：请求显式路径 > env > 引擎自身位置推断。
+/// 缺失只降级阅读序/表格/图表路由，与识别模型是否存在无关。
+#[cfg(feature = "models")]
+fn init_layout_predictor(request: &ProcessRequest) -> Option<oar_ocr::predictors::LayoutDetectionPredictor> {
+    let layout_path = request
+        .layout_model_path
+        .as_ref()
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| env_path("CASY_LAYOUT_MODEL"))
+        .or_else(|| {
+            let candidate = engine_root()?.join("models/layout/pp-doclayout_plus-l.onnx");
+            candidate.is_file().then_some(candidate)
+        });
+    match layout_path {
+        Some(path) => match oar_ocr::predictors::LayoutDetectionPredictor::builder()
+            .model_name("pp_doclayout_plus_l")
+            .build(path)
+        {
+            Ok(predictor) => Some(predictor),
+            Err(error) => {
+                log_line(&format!("layout model failed to load: {error}"));
+                None
+            }
+        },
+        None => {
+            log_line("layout model not found; reading order, table structure and seal/formula routing are disabled");
+            None
+        }
+    }
+}
+
 #[cfg(feature = "models")]
 #[allow(clippy::too_many_arguments)]
 fn recognize(
@@ -451,110 +579,29 @@ fn recognize(
     resume_from: u32,
     ir: &mut PageIrWriter,
 ) -> Result<u32> {
-    use oar_ocr::prelude::*;
     let mut pdf_doc = if !direct_image { Document::from_file(source).ok() } else { None };
-    let mut coordinate = None;
-    let mut korean_recognizer = None;
+    let mut ocr_models: Option<OcrModels> = None;
     let mut layout_predictor = None;
-    #[cfg(feature = "models")]
-    let mut line_orientation: Option<orientation::LineOrientationClassifier> = None;
     let mut timings = Vec::new();
+    // 前置分类闸门（auto）：文字型页跳过 OCR；文本层质量不足、旋转页、检测失败
+    // 一律回退 OCR——闸门只跳过识别，不改变产物形态。
+    let mut gate = if direct_image
+        || matches!(pdf_gate::GateMode::resolve(request.pdf_gate.as_deref()), pdf_gate::GateMode::Off)
+    {
+        None
+    } else {
+        pdf_gate::DocumentGate::detect(source)
+    };
     // Keep only one rendered page and its model inputs alive at a time.
     for page_number in 1..=total {
         // R-06 断点续算：已落盘的页不重新识别（模型与渲染初始化仍按需进行）。
         if page_number <= resume_from {
             continue;
         }
-        // The visible raster is authoritative, including PDFs with deceptive text layers.
-        if coordinate.is_none() {
-            let coord_dir = Path::new(
-                request
-                    .coordinate_model_dir
-                    .as_deref()
-                    .ok_or_else(|| anyhow!("MODEL_MISSING: coordinate model"))?,
-            );
-            let det = coord_dir.join("det.onnx");
-            let rec = coord_dir.join("rec.onnx");
-            let dict = coord_dir.join("dict.txt");
-            for path in [&det, &rec] {
-                if !path.is_file() {
-                    return Err(anyhow!("MODEL_MISSING: {}", path.display()));
-                }
-            }
-            let threads = std::env::var("CASY_OCR_THREADS").ok()
-                .and_then(|value| value.parse::<usize>().ok())
-                .filter(|value| (1..=8).contains(value))
-                .unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get().min(4)).unwrap_or(2));
-            oar_ocr::core::OrtGlobalThreadPoolOptions::new()
-                .with_intra_threads(threads)
-                .with_inter_threads(1)
-                .with_spin_control(false)
-                .commit()?;
-            // 文本行方向分类（180°）模型：env 优先，其次 <model_root>/cls/。
-            // oar_ocr 自带适配器与本模型规格不匹配（预测接近随机），故用 orientation.rs
-            // 按 PaddleOCR 官方预处理（BGR、/255、(x-0.5)/0.5、3x48x192）自行实现。
-            let orientation_model = env_path("CASY_TEXT_LINE_ORIENTATION_MODEL").or_else(|| {
-                let candidate = coord_dir.parent()?.join("cls/ch_ppocr_mobile_v2.0_cls_infer.onnx");
-                candidate.is_file().then_some(candidate)
-            });
-            if let Some(model) = &orientation_model {
-                match orientation::LineOrientationClassifier::new(model) {
-                    Ok(classifier) => {
-                        log_line(&format!("line orientation (180) classifier enabled: {}", model.display()));
-                        line_orientation = Some(classifier);
-                    }
-                    Err(error) => log_line(&format!("line orientation classifier disabled: {error}")),
-                }
-            }
-            let mut builder = OAROCRBuilder::new(&det, &rec, &dict)
-                .character_dict_content(model_dictionary(coord_dir)?)
-                // 词级框：实测对吞吐无影响（10 页 warm 2432.6 vs 2437.6 ms/页），
-                // 峰值 RSS +140MB——默认开启，来源定位细化到词级。
-                .return_word_box(true)
-                // Single-line inference avoids expensive padded medium-model CPU batches.
-                .region_batch_size(1);
-            if let Some(model) = &orientation_model {
-                builder = builder.with_text_line_orientation_classification(model.clone());
-                log_line(&format!("text-line orientation (180°) classification enabled: {}", model.display()));
-            }
-            coordinate = Some(builder.build()?);
-            let korean_dir = env_path("CASY_KOREAN_MODEL_DIR").or_else(|| {
-                let candidate = coord_dir.parent()?.join("korean-ppocrv5-mobile");
-                candidate.is_dir().then_some(candidate)
-            }).ok_or_else(|| anyhow!("MODEL_MISSING: Korean recognition model"))?;
-            let korean_model = korean_dir.join("rec.onnx");
-            let korean_config = korean_dir.join("rec.yml");
-            for path in [&korean_model, &korean_config] {
-                if !path.is_file() {
-                    return Err(anyhow!("MODEL_MISSING: {}", path.display()));
-                }
-            }
-            let korean_dict = temp.join("korean-dict.txt");
-            std::fs::write(&korean_dict, model_dictionary(&korean_dir)?)?;
-            korean_recognizer = Some(
-                oar_ocr::predictors::TextRecognitionPredictor::builder()
-                    .score_threshold(0.0)
-                    .dict_path(&korean_dict)
-                    .build(&korean_model)?,
-            );
-            // 版面模型：请求显式路径 > env > 引擎自身位置推断。
-            let layout_path = request
-                .layout_model_path
-                .as_ref()
-                .map(std::path::PathBuf::from)
-                .filter(|p| p.is_file())
-                .or_else(|| env_path("CASY_LAYOUT_MODEL"))
-                .or_else(|| {
-                    let candidate = engine_root()?.join("models/layout/pp-doclayout_plus-l.onnx");
-                    candidate.is_file().then_some(candidate)
-                });
-            if let Some(path) = layout_path {
-                layout_predictor = Some(oar_ocr::predictors::LayoutDetectionPredictor::builder()
-                    .model_name("pp_doclayout_plus_l")
-                    .build(path)?);
-            } else {
-                log_line("layout model not found; reading order, table structure and seal/formula routing are disabled");
-            }
+        // 版面模型与识别模型解耦初始化：闸门放行的页只跑版面，纯文字文档不再
+        // 加载识别模型。版面模型尽力而为——缺失仅降级阅读序/表格/图表路由。
+        if layout_predictor.is_none() {
+            layout_predictor = init_layout_predictor(request);
         }
         write_progress(request, "rendering", page_number - 1, total, pipeline_started, None)?;
         let page_started = std::time::Instant::now();
@@ -564,63 +611,102 @@ fn recognize(
         let render_ms = start.elapsed().as_millis();
         write_progress(request, "recognizing", page_number - 1, total, pipeline_started, None)?;
         let ocr_start = std::time::Instant::now();
-        let (ocr, orientation_degrees) = recognize_page_with_orientation_fallback(
-            coordinate.as_ref().unwrap(),
-            image.clone(),
-            page_number,
-            line_orientation.as_mut(),
-        )?;
-        let mut regions = Vec::new();
-        let mut recognition_boxes = Vec::new();
-        for region in ocr.text_regions {
-            if let Some((text, confidence)) = region.text_with_confidence() {
-                let xs: Vec<_> = region.bounding_box.points.iter().map(|p| p.x).collect();
-                let ys: Vec<_> = region.bounding_box.points.iter().map(|p| p.y).collect();
-                if xs.is_empty() || ys.is_empty() {
-                    continue;
+        let gate_started = std::time::Instant::now();
+        // 闸门放行 → PDF 文本层建区域；质量不足/旋转页/检测失败 → 回退 OCR。
+        let mut native_only = false;
+        let mut regions: Vec<Region> = Vec::new();
+        let mut orientation_degrees = None;
+        if gate.as_mut().is_some_and(|gate| gate.skip_ocr(page_number)) {
+            let native = pdf_doc.as_mut().and_then(|doc| {
+                let size = doc.page(page_number).and_then(|page| page.size()).ok()?;
+                let raw_text = doc.extract_text(page_number).ok()?;
+                let runs = doc.extract_text_runs(page_number).ok()?;
+                Some(pdf_gate::native_page_regions(
+                    &raw_text,
+                    &runs,
+                    size,
+                    image.width() as f32,
+                    image.height() as f32,
+                ))
+            });
+            match native {
+                Some(native) if !native.is_empty() => {
+                    regions = native;
+                    native_only = true;
+                    gate.as_mut().unwrap().record_native();
                 }
-                let mut bbox = [
-                    xs.iter().copied().fold(f32::INFINITY, f32::min),
-                    ys.iter().copied().fold(f32::INFINITY, f32::min),
-                    xs.iter().copied().fold(f32::NEG_INFINITY, f32::max),
-                    ys.iter().copied().fold(f32::NEG_INFINITY, f32::max),
-                ];
-                bbox[0] = bbox[0].clamp(0.0, image.width() as f32);
-                bbox[2] = bbox[2].clamp(bbox[0], image.width() as f32);
-                bbox[1] = bbox[1].clamp(0.0, image.height() as f32);
-                bbox[3] = bbox[3].clamp(bbox[1], image.height() as f32);
-                let word_boxes = region.word_boxes.as_ref().filter(|w| !w.is_empty()).map(|boxes| {
-                    boxes
-                        .iter()
-                        .map(|box_| {
-                            let xs: Vec<_> = box_.points.iter().map(|p| p.x).collect();
-                            let ys: Vec<_> = box_.points.iter().map(|p| p.y).collect();
-                            [
-                                xs.iter().copied().fold(f32::INFINITY, f32::min).clamp(0.0, image.width() as f32),
-                                ys.iter().copied().fold(f32::INFINITY, f32::min).clamp(0.0, image.height() as f32),
-                                xs.iter().copied().fold(f32::NEG_INFINITY, f32::max).clamp(0.0, image.width() as f32),
-                                ys.iter().copied().fold(f32::NEG_INFINITY, f32::max).clamp(0.0, image.height() as f32),
-                            ]
-                        })
-                        .collect()
-                });
-                regions.push(Region {
-                    text: text.into(),
-                    bbox,
-                    confidence: Some(confidence),
-                    word_boxes,
-                });
-                recognition_boxes.push(region.bounding_box.clone());
+                _ => {
+                    log_line(&format!("page {page_number}: 闸门放行但文本层不可用，回退 OCR"));
+                    gate.as_mut().unwrap().record_fallback();
+                }
             }
         }
-        enhance_regions_with_korean(
-            &mut regions,
-            &recognition_boxes,
-            &image,
-            korean_recognizer.as_ref().ok_or_else(|| anyhow!("MODEL_MISSING: Korean recognition model"))?,
-        )?;
+        let gate_ms = gate_started.elapsed().as_millis() as u64;
+        let mut recognition_boxes = Vec::new();
+        if !native_only {
+            // 识别模型懒加载：闸门放行的页不初始化，纯文字文档不加载识别模型。
+            if ocr_models.is_none() {
+                ocr_models = Some(init_ocr_models(request, temp)?);
+            }
+            let OcrModels { coordinate, line_orientation, korean_recognizer } =
+                ocr_models.as_mut().unwrap();
+            let (ocr, orientation) = recognize_page_with_orientation_fallback(
+                coordinate,
+                image.clone(),
+                page_number,
+                line_orientation.as_mut(),
+            )?;
+            orientation_degrees = orientation;
+            for region in ocr.text_regions {
+                if let Some((text, confidence)) = region.text_with_confidence() {
+                    let xs: Vec<_> = region.bounding_box.points.iter().map(|p| p.x).collect();
+                    let ys: Vec<_> = region.bounding_box.points.iter().map(|p| p.y).collect();
+                    if xs.is_empty() || ys.is_empty() {
+                        continue;
+                    }
+                    let mut bbox = [
+                        xs.iter().copied().fold(f32::INFINITY, f32::min),
+                        ys.iter().copied().fold(f32::INFINITY, f32::min),
+                        xs.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+                        ys.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+                    ];
+                    bbox[0] = bbox[0].clamp(0.0, image.width() as f32);
+                    bbox[2] = bbox[2].clamp(bbox[0], image.width() as f32);
+                    bbox[1] = bbox[1].clamp(0.0, image.height() as f32);
+                    bbox[3] = bbox[3].clamp(bbox[1], image.height() as f32);
+                    let word_boxes = region.word_boxes.as_ref().filter(|w| !w.is_empty()).map(|boxes| {
+                        boxes
+                            .iter()
+                            .map(|box_| {
+                                let xs: Vec<_> = box_.points.iter().map(|p| p.x).collect();
+                                let ys: Vec<_> = box_.points.iter().map(|p| p.y).collect();
+                                [
+                                    xs.iter().copied().fold(f32::INFINITY, f32::min).clamp(0.0, image.width() as f32),
+                                    ys.iter().copied().fold(f32::INFINITY, f32::min).clamp(0.0, image.height() as f32),
+                                    xs.iter().copied().fold(f32::NEG_INFINITY, f32::max).clamp(0.0, image.width() as f32),
+                                    ys.iter().copied().fold(f32::NEG_INFINITY, f32::max).clamp(0.0, image.height() as f32),
+                                ]
+                            })
+                            .collect()
+                    });
+                    regions.push(Region {
+                        text: text.into(),
+                        bbox,
+                        confidence: Some(confidence),
+                        word_boxes,
+                    });
+                    recognition_boxes.push(region.bounding_box.clone());
+                }
+            }
+            enhance_regions_with_korean(
+                &mut regions,
+                &recognition_boxes,
+                &image,
+                korean_recognizer,
+            )?;
+            std::fs::write(Path::new(&request.output_dir).join(format!("page-{page_number}.ocr-lines.json")), serde_json::to_vec_pretty(&regions)?)?;
+        }
         let ocr_ms = ocr_start.elapsed().as_millis();
-        std::fs::write(Path::new(&request.output_dir).join(format!("page-{page_number}.ocr-lines.json")), serde_json::to_vec_pretty(&regions)?)?;
         let layout_start = std::time::Instant::now();
         write_progress(request, "analyzing_layout", page_number - 1, total, pipeline_started, None)?;
         let mut tables = Vec::new();
@@ -643,11 +729,20 @@ fn recognize(
                     if let Some(v) = visual::Visual::capture(&image, bbox, &element.element_type)? { visuals.push(v); }
                 }
                 visual::deduplicate(&mut visuals);
-                split_table_crossings(&mut regions, &tables, &image, coordinate.as_ref().unwrap())?;
+                // 原生文本页也能拆跨格行；识别模型未加载（纯文字文档）时跳过——
+                // 文本层坐标精确，跨格风险本就低于 OCR 路径。
+                if let Some(models) = ocr_models.as_ref() {
+                    split_table_crossings(&mut regions, &tables, &image, &models.coordinate)?;
+                }
                 layout_elements = Some(elements.clone());
             }
         }
-        let native_enhanced = enhance_page_regions(&mut regions, &mut pdf_doc, page_number, image.width() as f32, image.height() as f32);
+        // 闸门放行的页区域已来自文本层，无需（也不能）再用 OCR 区域做增强。
+        let native_enhanced = if native_only {
+            true
+        } else {
+            enhance_page_regions(&mut regions, &mut pdf_doc, page_number, image.width() as f32, image.height() as f32)
+        };
         let mut blocks = Vec::new();
         if let Some(elements) = &layout_elements {
             layout::order_regions(&mut regions, elements, image.width() as f32, image.height() as f32);
@@ -680,6 +775,8 @@ fn recognize(
             ocr_ms: ocr_ms as u64,
             layout_ms,
             total_ms: page_started.elapsed().as_millis() as u64,
+            gate_ms,
+            native_only,
         };
         // R-02：识别一页即落盘一页，内存中不累积页面集合。
         ir.push(&Page {
@@ -699,6 +796,9 @@ fn recognize(
         timings.push(serde_json::json!({"page":page_number,"renderMs":page_timing.render_ms,"ocrMs":page_timing.ocr_ms,"layoutMs":page_timing.layout_ms,"totalMs":page_timing.total_ms}));
         std::fs::write(Path::new(&request.output_dir).join("timings.json"), serde_json::to_vec(&timings)?)?;
         write_progress(request, "recognizing", page_number, total, pipeline_started, Some(&page_timing))?;
+    }
+    if let Some(gate) = &gate {
+        write_json_file(&Path::new(&request.output_dir).join("gate.json"), &gate.summary(total))?;
     }
     Ok(ir.count)
 }
@@ -869,17 +969,8 @@ fn enhance_regions_with_native_stream(
         return false;
     }
 
-    // 1. Anti-tamper & CMap corruption checks:
-    if raw_text.contains('\0') {
-        return false;
-    }
-    let total_chars = raw_text.chars().count().max(1);
-    let replacement_count = raw_text.chars().filter(|c| *c == '\u{fffd}').count();
-    if replacement_count as f32 / total_chars as f32 > 0.01 {
-        return false;
-    }
-    let pua_count = raw_text.chars().filter(|c| ('\u{e000}'..='\u{f8ff}').contains(c)).count();
-    if pua_count as f32 / total_chars as f32 > 0.02 {
+    // 1. Anti-tamper & CMap corruption checks（与闸门同源，单一事实源在 pdf_gate）:
+    if !pdf_gate::native_text_is_trustworthy(raw_text) {
         return false;
     }
 
@@ -2060,6 +2151,7 @@ mod tests {
             markdown_only: false,
             resume_from: None,
             layout_model_path: None,
+            pdf_gate: None,
         })
         .unwrap();
         std::fs::write(
@@ -2145,6 +2237,7 @@ mod tests {
             markdown_only: true,
             resume_from: None,
             layout_model_path: None,
+            pdf_gate: None,
         }).unwrap();
         std::fs::write(
             root.join("result.json"),
@@ -2305,6 +2398,7 @@ mod tests {
             markdown_only: false,
             resume_from: None,
             layout_model_path: None,
+            pdf_gate: None,
         })
         .unwrap();
         std::fs::write(
