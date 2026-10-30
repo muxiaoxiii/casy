@@ -342,6 +342,7 @@ export type CommandMap = {
   backup_database_key_to_keychain: Cmd<{}, void>
   get_settings: Cmd<{}, Record<string, IpcJsonScalar | IpcJsonObject | IpcJsonScalar[] | IpcJsonObject[]>>
   save_settings: Cmd<{ settings: Record<string, IpcJsonScalar | IpcJsonObject | IpcJsonScalar[] | IpcJsonObject[]> }, void>
+  test_ocr_api: Cmd<{}, Record<string, IpcJsonScalar | IpcJsonObject | IpcJsonScalar[] | IpcJsonObject[]>>
   list_saved_filters: Cmd<{ module?: string | null; entityType?: string | null }, IpcJsonObject[]>
   save_filter: Cmd<{ filter: IpcJsonObject }, IpcJsonObject>
   delete_filter: Cmd<{ id: string }, void>

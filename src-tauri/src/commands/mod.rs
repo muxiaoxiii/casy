@@ -426,6 +426,7 @@ pub fn build_handler() -> impl Fn(tauri::ipc::Invoke) -> bool {
         settings::get_settings,
         settings::backup_database_key_to_keychain,
         settings::save_settings,
+        settings::test_ocr_api,
         settings::import_holidays_json,
         settings::get_holidays_summary,
         settings::get_holiday_calendar,

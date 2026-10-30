@@ -83,14 +83,41 @@ async fn convert(source_path: String, output_dir: String, job_id: &str, target_f
     .await
     .map_err(anyhow::Error::msg)?;
     let temporary = tempfile::tempdir()?;
-    let mut request = document_pipeline::process_request(
-        job_id,
-        &source.to_string_lossy(),
-        &hash,
-        temporary.path(),
-    );
-    request.markdown_only = !is_pdf;
-    let result = document_pipeline::run_standalone_engine(request).await?;
+    // OCR provider：api/myna 时走远端服务（产物与内置引擎同构），否则内置引擎。
+    // 配置错误显式失败，绝不静默回退。
+    let provider = crate::ocr_provider::configured_provider()?;
+    let result = match &provider {
+        crate::ocr_provider::OcrProvider::Api(adapter) => {
+            let mut request = document_pipeline::process_request(
+                job_id,
+                &source.to_string_lossy(),
+                &hash,
+                temporary.path(),
+            );
+            request.markdown_only = !is_pdf;
+            let result = crate::ocr_provider::recognize_via_api(
+                adapter,
+                job_id,
+                &source.to_string_lossy(),
+                &hash,
+                temporary.path(),
+                is_pdf,
+            )
+            .await?;
+            document_pipeline::validate_result(&request, &result)?;
+            result
+        }
+        crate::ocr_provider::OcrProvider::Builtin => {
+            let mut request = document_pipeline::process_request(
+                job_id,
+                &source.to_string_lossy(),
+                &hash,
+                temporary.path(),
+            );
+            request.markdown_only = !is_pdf;
+            document_pipeline::run_standalone_engine(request).await?
+        }
+    };
     crate::processing::check_conversion_cancelled(job_id)?;
     let count = result.page_count as usize; // R-02：页数取引擎摘要，不再持有页面集合
 

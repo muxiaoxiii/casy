@@ -22,6 +22,8 @@ pub enum CredentialType {
     SmtpPassword,
     /// CalDAV 日历密码
     CaldavPassword,
+    /// OCR 兼容 API 的 API Key（`ocr.api_key`）
+    OcrApiKey,
 }
 
 impl CredentialType {
@@ -33,6 +35,7 @@ impl CredentialType {
             Self::FeishuToken => "casy-feishu",
             Self::SmtpPassword => "casy-smtp",
             Self::CaldavPassword => "casy-caldav",
+            Self::OcrApiKey => "casy-ocr-api",
         }
     }
 
@@ -44,6 +47,7 @@ impl CredentialType {
             Self::FeishuToken => "飞书 App Token",
             Self::SmtpPassword => "SMTP 发信密码",
             Self::CaldavPassword => "CalDAV 日历密码",
+            Self::OcrApiKey => "OCR API Key",
         }
     }
 }
@@ -274,6 +278,7 @@ pub fn settings_secret_type(key: &str) -> Option<CredentialType> {
         "caldav_pass" => Some(CredentialType::CaldavPassword),
         "webdavPassword" | "webdav_password" => Some(CredentialType::WebDavPassword),
         "feishu_app_secret" => Some(CredentialType::FeishuToken),
+        "ocr.api_key" => Some(CredentialType::OcrApiKey),
         _ => None,
     }
 }

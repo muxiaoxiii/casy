@@ -79,6 +79,44 @@ pub async fn save_settings(settings: HashMap<String, serde_json::Value>) -> Resu
     .await
 }
 
+/// OCR API 连接自检：解析当前 provider 并探活（不回传 key）。
+/// 内置引擎返回提示；连接失败返回 ok:false + 可读错误（含 endpoint/协议族），
+/// 配置错误（未知协议族、缺 endpoint）直接 Err——与运行路径同一套解析。
+#[tauri::command]
+pub async fn test_ocr_api() -> Result<serde_json::Value, String> {
+    let provider = crate::ocr_provider::configured_provider().map_err(|error| error.to_string())?;
+    match provider {
+        crate::ocr_provider::OcrProvider::Builtin => Ok(serde_json::json!({
+            "ok": true,
+            "provider": "builtin",
+            "message": "当前为内置引擎（本地识别），无需连接测试"
+        })),
+        crate::ocr_provider::OcrProvider::Api(adapter) => {
+            let protocol = adapter.id().to_string();
+            let label = adapter.label().to_string();
+            let endpoint = crate::ocr_provider::api_base_url();
+            match adapter.healthz().await {
+                Ok(()) => Ok(serde_json::json!({
+                    "ok": true,
+                    "provider": "api",
+                    "protocol": protocol,
+                    "label": label,
+                    "endpoint": endpoint,
+                    "message": "连接成功"
+                })),
+                Err(error) => Ok(serde_json::json!({
+                    "ok": false,
+                    "provider": "api",
+                    "protocol": protocol,
+                    "label": label,
+                    "endpoint": endpoint,
+                    "error": format!("{error:#}")
+                })),
+            }
+        }
+    }
+}
+
 /// 从 JSON 文件导入节假日数据，验证并保存到 settings 表
 #[tauri::command]
 pub async fn import_holidays_json(json_path: String) -> Result<serde_json::Value, String> {

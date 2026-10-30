@@ -7,7 +7,7 @@
  * 韩文模型还是 layout 模型，也不知道该跑哪条命令补。这里集中展示 + 给下载指引。
  */
 import { ref, onMounted } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { tauriCallSafe } from '../../../core/tauriBridge'
 import { Refresh, Warning } from '../../../shared/icons'
 
@@ -15,6 +15,19 @@ const status = ref(null)
 const loading = ref(false)
 const error = ref('')
 const copied = ref('')
+
+// OCR provider 配置：内置引擎 / 兼容 API（endpoint + key + 协议族 + 超时）。
+// 运行时模型未准备时切到 API 模式，识别功能不残缺。
+const provider = ref('builtin')
+const apiBaseUrl = ref('')
+const apiProtocol = ref('mineru-compatible')
+const apiTimeoutMs = ref('600000')
+const apiKeyInput = ref('')
+const apiKeyConfigured = ref(false)
+const savingOcr = ref(false)
+const testingOcr = ref(false)
+const ocrTestResult = ref(null)
+const apiWarningAcked = ref(false)
 
 const CHECKS = [
   { key: 'rendererAvailable', label: '页面渲染器（pdftoppm）', hint: '扫描件/PDF 逐页渲染；macOS: brew install poppler，Windows 由 prepare-windows-renderer.ps1 提供' },
@@ -25,7 +38,7 @@ const CHECKS = [
   { key: 'searchablePdfAvailable', label: '可搜索 PDF 生成', hint: 'OCR 后生成可搜索 PDF 与文字备份' },
 ]
 
-const PROVIDER_LABELS = { builtin: '内置引擎（本地）', myna: '远端 Myna' }
+const PROVIDER_LABELS = { builtin: '内置引擎（本地）', api: '兼容 API（远端）', myna: '兼容 API（远端）' }
 
 async function load() {
   loading.value = true
@@ -62,7 +75,60 @@ async function copyFixHint() {
   }
 }
 
-onMounted(load)
+async function loadOcrSettings() {
+  const result = await tauriCallSafe('get_settings', {}, { silent: true })
+  if (!result.ok || !result.data) return
+  const settings = result.data
+  provider.value = settings['ocr.provider'] || 'builtin'
+  apiBaseUrl.value = settings['ocr.api_base_url'] || settings['ocr.myna_url'] || ''
+  apiProtocol.value = settings['ocr.api_protocol'] || 'mineru-compatible'
+  apiTimeoutMs.value = String(settings['ocr.api_timeout_ms'] || 600000)
+  apiKeyConfigured.value = Boolean(settings['ocr.api_key_configured'])
+}
+
+async function saveOcrSettings() {
+  savingOcr.value = true
+  const payload = {
+    'ocr.provider': provider.value,
+    'ocr.api_base_url': apiBaseUrl.value.trim(),
+    'ocr.api_protocol': apiProtocol.value,
+    'ocr.api_timeout_ms': String(Number(apiTimeoutMs.value) || 600000),
+  }
+  // 空 key 提交 = 保留已存密钥（后端同规则）；仅输入了新值才随保存写入
+  if (apiKeyInput.value) payload['ocr.api_key'] = apiKeyInput.value
+  const result = await tauriCallSafe('save_settings', { settings: payload })
+  savingOcr.value = false
+  if (!result.ok) { ElMessage.error(result.error || '保存失败'); return }
+  ElMessage.success('OCR 设置已保存')
+  apiKeyInput.value = ''
+  await Promise.all([loadOcrSettings(), load()])
+}
+
+async function onProviderChange(value) {
+  if (value !== 'api' || apiWarningAcked.value) return
+  // 首次切到 API 模式：法律文档将发送到第三方服务，显式告知后再放行
+  try {
+    await ElMessageBox.confirm(
+      'API 模式会把案件文档发送到所配置的第三方 OCR 服务处理。本地优先产品默认使用内置引擎；请确认你信任该服务及其保密条款。',
+      '切换到兼容 API 模式',
+      { type: 'warning', confirmButtonText: '我已了解，继续', cancelButtonText: '取消' },
+    )
+    apiWarningAcked.value = true
+  } catch {
+    provider.value = 'builtin'
+  }
+}
+
+async function testOcrConnection() {
+  testingOcr.value = true
+  ocrTestResult.value = null
+  const result = await tauriCallSafe('test_ocr_api', {})
+  testingOcr.value = false
+  if (!result.ok) { ocrTestResult.value = { ok: false, error: result.error || '测试失败' }; return }
+  ocrTestResult.value = result.data
+}
+
+onMounted(() => { void load(); void loadOcrSettings() })
 </script>
 
 <template>
@@ -112,6 +178,44 @@ onMounted(load)
     </template>
 
     <p v-else-if="loading" class="engine-loading">正在探测本地引擎…</p>
+
+    <!-- OCR provider 配置：始终可见——引擎不可用时更要能切到兼容 API -->
+    <div class="engine-provider">
+      <div class="provider-row">
+        <span class="provider-label">识别方式</span>
+        <el-radio-group v-model="provider" @change="onProviderChange">
+          <el-radio value="builtin">内置引擎（本地）</el-radio>
+          <el-radio value="api">兼容 API（远端）</el-radio>
+        </el-radio-group>
+      </div>
+      <div v-if="provider === 'api'" class="provider-api">
+        <el-form label-position="top" size="small" class="api-form">
+          <el-form-item label="API 地址（endpoint）">
+            <el-input v-model="apiBaseUrl" placeholder="https://your-ocr-service.example.com" />
+          </el-form-item>
+          <el-form-item label="协议族">
+            <el-select v-model="apiProtocol" style="width: 100%">
+              <el-option label="MinerU 兼容（Myna / MinerU 4.0 部署）" value="mineru-compatible" />
+            </el-select>
+          </el-form-item>
+          <el-form-item label="API Key">
+            <el-input v-model="apiKeyInput" type="password" show-password autocomplete="new-password" :placeholder="apiKeyConfigured ? '已保存；留空保留' : '未设置'" />
+          </el-form-item>
+          <el-form-item label="超时（毫秒）">
+            <el-input v-model="apiTimeoutMs" placeholder="600000" />
+          </el-form-item>
+        </el-form>
+        <div class="provider-actions">
+          <el-button type="primary" size="small" :loading="savingOcr" @click="saveOcrSettings">保存</el-button>
+          <el-button size="small" :loading="testingOcr" @click="testOcrConnection">测试连接</el-button>
+          <span v-if="ocrTestResult" class="test-result" :class="ocrTestResult.ok ? 'ok' : 'bad'">
+            {{ ocrTestResult.ok ? (ocrTestResult.message || '连接成功') : (ocrTestResult.error || '连接失败') }}
+          </span>
+        </div>
+        <p class="engine-note">API 模式把文档发送到第三方服务处理；密钥存入系统钥匙串、界面不回显。协议族后续将扩展（OpenAI 兼容视觉模型等）。</p>
+      </div>
+      <p v-else class="engine-note">内置引擎在本地完成识别；运行时模型未准备时，可切换到兼容 API 模式，识别功能不残缺。</p>
+    </div>
   </section>
 </template>
 
@@ -141,4 +245,13 @@ onMounted(load)
 .engine-missing p { margin: 0; color: var(--c-text-regular); }
 .engine-note { color: var(--c-text-secondary); line-height: 1.6; }
 .engine-all-good, .engine-loading { font-size: 12px; color: var(--c-text-secondary); }
+.engine-provider { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px; border: 1px solid var(--c-border-light); border-radius: 6px; }
+.provider-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.provider-label { font-size: 12px; color: var(--c-text-secondary); }
+.provider-api { display: flex; flex-direction: column; gap: 4px; }
+.api-form { max-width: 520px; }
+.provider-actions { display: flex; align-items: center; gap: 8px; }
+.test-result { font-size: 12px; }
+.test-result.ok { color: var(--c-success); }
+.test-result.bad { color: var(--c-danger); }
 </style>

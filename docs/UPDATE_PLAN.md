@@ -10,7 +10,7 @@
 - OCR 质量项进展（2026-10-09）：EXIF 方向、词级框、性能基准、180° 方向分类（自研预处理）已完成；竖排与宽幅贴边经实证现有模型已覆盖，无需额外启发式。
 - 模型瘦身（2026-10-09）：OCR 识别默认档 medium→small（29.8MB，同字库、实测一致）、向量 e5-base→e5-small（135MB，多语言不变）。
 - layout 模型（2026-10-09 调研结论）：PP-DocLayout_plus-L 的 124MB 是 RT-DETR-L 架构的地板价（旧款 L 同为 123.76MB）；更小档位换架构且质量有实测差距（S 4.8MB 有漏检、M 75.2% mAP vs L 90.4%）。按质量优先保留 plus-L；实测其正确识别表格/印章并产出阅读顺序分块（无它时 blocks=0）。
-- OCR 剥离为 Myna 远端 provider（2026-10-09 已实现）：`ocr.provider` 设置切换；Myna 侧已按 a 方案返回图片（元数据常给 + include_images 取字节 + image_id 绑几何），并修复了嵌套 content 导致表格文档 409 的 bug。剩余：设置界面、取消语义（recognize 无 cancel 端点）、真实卷宗 A/B、bbox 自裁兜底（b 方案）。
+- OCR 剥离为远端 provider（2026-10-09 已实现，2026-10-30 通用化为可配置兼容 API）：`ocr.provider` 设置切换 builtin / api（旧值 `myna` 为别名，保留旧默认 endpoint）；`OcrApiAdapter` 适配器框架 + MinerU 兼容协议（endpoint / API key（keychain）/ 协议族 / 超时均可配），设置界面与「测试连接」已落地，路由覆盖后台任务与独立转换两个入口，stub 契约测试验证产物过 `validate_result`。剩余：取消语义（recognize 无 cancel 端点）、真实卷宗 A/B、bbox 自裁兜底（b 方案）、第二适配器（OpenAI 兼容视觉模型）。
 
 | 优先级 | 下一步 | 验收要求 |
 | --- | --- | --- |

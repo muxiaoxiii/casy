@@ -91,6 +91,10 @@ pub struct ProcessRequest {
     /// 版面检测模型路径（显式传入引擎，避免其依赖自身位置推断而静默丢失）。
     #[serde(default)]
     pub layout_model_path: Option<String>,
+    /// PDF 前置分类闸门模式：auto（默认）/ off。auto 时文字型页跳过 OCR，
+    /// 改用 PDF 文本层构建区域；off 时全部走 OCR。
+    #[serde(default)]
+    pub pdf_gate: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -321,19 +325,16 @@ pub async fn probe_engine() -> DocumentEngineStatus {
     }
 }
 
-/// 当前 OCR provider 的展示名（A3：让用户知道用的是内置引擎还是远端 Myna）
+/// 当前 OCR provider 的展示名（A3：让用户知道用的是内置引擎还是远端 API）
 fn provider_label() -> String {
-    match crate::ocr_provider::configured_provider() {
-        crate::ocr_provider::OcrProvider::Myna => "myna".to_string(),
-        crate::ocr_provider::OcrProvider::Builtin => "builtin".to_string(),
-    }
+    crate::ocr_provider::configured_provider_name()
 }
 
-/// Myna 远端地址（仅 myna 模式有值）
+/// 远端 API 地址（api/myna 模式有值；密钥不在状态里回传）
 fn provider_endpoint() -> Option<String> {
-    match crate::ocr_provider::configured_provider() {
-        crate::ocr_provider::OcrProvider::Myna => Some(crate::ocr_provider::myna_base_url()),
-        crate::ocr_provider::OcrProvider::Builtin => None,
+    match crate::ocr_provider::configured_provider_name().as_str() {
+        "api" | "myna" => crate::ocr_provider::api_base_url(),
+        _ => None,
     }
 }
 
@@ -655,7 +656,9 @@ pub fn supports_path(path: &Path) -> bool {
     )
 }
 
-fn validate_result(request: &ProcessRequest, result: &ProcessResult) -> Result<()> {
+/// 产物流式校验（引擎路径与远端 API 路径共用）：哈希一致性、页 IR 可流式读取、
+/// 来源映射与 Markdown 匹配、可搜索 PDF 头。转换入口与后台任务都靠它把门。
+pub(crate) fn validate_result(request: &ProcessRequest, result: &ProcessResult) -> Result<()> {
     if result.source_sha256 != request.source_sha256
         || sha256_file(Path::new(&request.source_path))? != request.source_sha256
     {
@@ -811,7 +814,23 @@ pub fn process_request(
         resume_from: None,
         // 版面模型显式传入：引擎不再依赖自身位置推断（曾导致静默丢失版面能力）
         layout_model_path: env_path("CASY_LAYOUT_MODEL"),
+        pdf_gate: pdf_gate_mode(),
     }
+}
+
+/// PDF 前置分类闸门模式：settings `ocr.pdf_gate` > env `CASY_PDF_GATE` > auto。
+/// auto = 文字型页跳过 OCR（文本层建区域），off = 全部走 OCR。
+/// 引擎侧对分类失败/文本层质量不足一律回退 OCR，本模式只决定是否尝试。
+fn pdf_gate_mode() -> Option<String> {
+    std::env::var("CASY_PDF_GATE")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            crate::db::open_db()
+                .ok()
+                .and_then(|conn| crate::db::get_setting(&conn, "ocr.pdf_gate").ok().flatten())
+                .filter(|value| !value.trim().is_empty())
+        })
 }
 
 #[cfg(test)]

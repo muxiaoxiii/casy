@@ -1,8 +1,10 @@
-//! Myna 远端 OCR provider 端到端验证（默认 ignore：需要本机运行 Myna）。
+//! 远端 OCR provider 端到端验证（默认 ignore：需要本机运行 MinerU 兼容服务）。
 //!
 //! 运行方式：
-//!   curl -s http://127.0.0.1:18600/api/healthz   # 确认 Myna 在线
+//!   curl -s http://127.0.0.1:18600/api/healthz   # 确认服务在线
 //!   CASY_OCR_PROVIDER=myna cargo test --test myna_provider_test -- --ignored
+//! （`myna` 是 `api` + mineru-compatible 协议族的历史别名；等价比照新写法：
+//!   CASY_OCR_PROVIDER=api CASY_OCR_API_PROTOCOL=mineru-compatible）
 use casy_lib::{background_jobs, commands::document_intelligence, db, document_pipeline, ocr_provider};
 use std::path::Path;
 
@@ -10,7 +12,8 @@ use std::path::Path;
 #[ignore = "requires a running Myna OCR service on 127.0.0.1:18600"]
 async fn myna_provider_produces_engine_compatible_artifacts() {
     std::env::set_var("CASY_OCR_PROVIDER", "myna");
-    assert_eq!(ocr_provider::configured_provider(), ocr_provider::OcrProvider::Myna);
+    assert!(ocr_provider::configured_provider().unwrap().is_api());
+    assert_eq!(ocr_provider::configured_provider_name(), "myna");
 
     let profile = tempfile::tempdir().unwrap();
     std::env::set_var("CASY_TEST_DATA_DIR", profile.path());
@@ -44,7 +47,7 @@ async fn myna_provider_produces_engine_compatible_artifacts() {
         )
         .unwrap();
     assert_eq!(status, "completed");
-    assert_eq!(engine, "myna-mineru-4.0");
+    assert_eq!(engine, "api-mineru-compatible");
     assert!(page_count >= 1);
 
     // 页 IR / Markdown / 来源映射 / 可搜索 PDF 四件套齐备（jobs 表不存 map 路径，按布局推导）
@@ -93,7 +96,7 @@ async fn myna_provider_produces_engine_compatible_artifacts() {
     }
 
     // 探活失败时必须明确报错而非静默回退
-    std::env::set_var("CASY_MYNA_URL", "http://127.0.0.1:1");
-    let client = ocr_provider::MynaClient::new().unwrap();
-    assert!(client.healthz().await.is_err(), "探活应失败");
+    std::env::set_var("CASY_OCR_API_BASE_URL", "http://127.0.0.1:1");
+    let adapter = ocr_provider::build_adapter("mineru-compatible", false).unwrap();
+    assert!(adapter.healthz().await.is_err(), "探活应失败");
 }

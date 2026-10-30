@@ -460,9 +460,17 @@ async fn process_one(job: ClaimedJob) {
         persist_failure(&job, &anyhow::anyhow!("SOURCE_CHANGED: 排队后源文件已变化"));
         return;
     }
-    // OCR provider：myna 时走远端服务（产物布局与内置引擎一致），否则内置引擎。
-    if crate::ocr_provider::configured_provider() == crate::ocr_provider::OcrProvider::Myna {
-        match crate::ocr_provider::recognize_via_myna(&job).await {
+    // OCR provider：api/myna 时走远端服务（产物布局与内置引擎一致），否则内置引擎。
+    // 配置错误显式失败，绝不静默回退到内置引擎。
+    let provider = match crate::ocr_provider::configured_provider() {
+        Ok(provider) => provider,
+        Err(error) => {
+            persist_failure(&job, &error);
+            return;
+        }
+    };
+    if provider.is_api() {
+        match crate::ocr_provider::recognize_via_api_job(&job).await {
             Ok(()) => {
                 if let Err(error) = crate::commands::smart_rules::apply_rules_inner(&job.file_id) {
                     log::warn!("OCR smart rules failed for {}: {}", job.file_id, error);
@@ -482,10 +490,10 @@ async fn process_one(job: ClaimedJob) {
                         }
                     }
                 }
-                info!("document processing completed via myna: {}", job.id);
+                info!("document processing completed via ocr api: {}", job.id);
             }
             Err(error) => {
-                error!("document processing failed via myna {}: {}", job.id, error);
+                error!("document processing failed via ocr api {}: {}", job.id, error);
                 persist_failure(&job, &error);
             }
         }
