@@ -71,19 +71,26 @@ function daysLeftLabel(item: ScheduleOverviewItem) {
 async function load() {
   loading.value = true
   error.value = ''
-  const result = await casyContext.calendar.scheduleOverview({
-    startDate: range.value.startDate,
-    endDate: range.value.endDate,
-    caseIds: caseId.value ? [caseId.value] : [],
-    courts: court.value ? [court.value] : [],
-    stages: stage.value ? [stage.value] : [],
-  })
-  loading.value = false
-  if (result.ok && Array.isArray(result.data)) {
-    items.value = result.data
-  } else {
+  try {
+    const result = await casyContext.calendar.scheduleOverview({
+      startDate: range.value.startDate,
+      endDate: range.value.endDate,
+      caseIds: caseId.value ? [caseId.value] : [],
+      courts: court.value ? [court.value] : [],
+      stages: stage.value ? [stage.value] : [],
+    })
+    if (result.ok && Array.isArray(result.data)) {
+      items.value = result.data
+    } else {
+      items.value = []
+      error.value = result.error || '日程总览加载失败'
+    }
+  } catch (e) {
+    // 没有 try/finally：筛选条件一变就重新 load，IPC 桥一抛 loading 永久为 true
     items.value = []
-    error.value = result.error || '日程总览加载失败'
+    error.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    loading.value = false
   }
 }
 

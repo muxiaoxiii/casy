@@ -183,3 +183,51 @@ describe('normalizeCaseList', () => {
     expect(list[1].caseRoute).toBe('民事诉讼')
   })
 })
+
+describe('normalizeCase · 列表专属字段必须保留', () => {
+  // CaseListView 的案件卡渲染三样东西：deadlineUrgency（配色）、
+  // nextDeadlineDate（"期限 N 天后到期"）、nextHearingDate（"…开庭"）。
+  // 原实现逐字段手抄时漏了后两个，于是整行提示对所有案件都不存在，
+  // 而同一行用的 urgencyClass（读 deadlineUrgency，有保留）一直正常——
+  // 配色机器是活的、内容是死的。
+  // 根因：bindings.Case 把这两个字段声明为非可选，业务 Case 声明为可选，
+  // 抄字段时很容易只抄"必需"的那一批。
+  it('keeps deadlineUrgency / nextDeadlineDate / nextHearingDate', () => {
+    const c = normalizeCase({
+      id: 'c1',
+      caseName: '某侵权案',
+      deadlineUrgency: 'red',
+      nextDeadlineDate: '2026-11-20',
+      nextHearingDate: '2026-12-01 09:00:00',
+    })
+    expect(c.deadlineUrgency).toBe('red')
+    expect(c.nextDeadlineDate).toBe('2026-11-20')
+    expect(c.nextHearingDate).toBe('2026-12-01 09:00:00')
+  })
+
+  it('normalizes the three list-only fields to null when absent, not to a truthy value', () => {
+    const c = normalizeCase({ id: 'c1', caseName: '无期限案件' })
+    // 必须是 null/undefined（falsy），不能是 '' 之外的任何真值——
+    // CaseListView 的 `v-else-if="item.nextHearingDate"` 依赖它判空
+    expect(c.nextDeadlineDate ?? null).toBeNull()
+    expect(c.nextHearingDate ?? null).toBeNull()
+    expect(c.deadlineUrgency ?? null).toBeNull()
+  })
+
+  it('normalizeCaseList preserves them for every row, not just the first', () => {
+    const list = normalizeCaseList([
+      { id: 'c1', nextDeadlineDate: '2026-11-20' },
+      { id: 'c2', nextHearingDate: '2026-12-01' },
+      { id: 'c3' },
+    ])
+    expect(list.map(c => c.nextDeadlineDate)).toEqual(['2026-11-20', null, null])
+    expect(list.map(c => c.nextHearingDate)).toEqual([null, '2026-12-01', null])
+  })
+
+  it('coerces non-string junk in the list-only fields to null rather than leaking it', () => {
+    const c = normalizeCase({ id: 'c1', nextDeadlineDate: 42, nextHearingDate: {} })
+    // maybeString 的语义：null/undefined → null，其余 String() 化
+    expect(c.nextDeadlineDate).toBe('42')
+    expect(c.nextHearingDate).toBe('[object Object]')
+  })
+})

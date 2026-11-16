@@ -130,35 +130,55 @@ pub struct UpcomingHearing {
 }
 
 /// 近期庭审时间线（未来 N 天内的庭审，含今天）
+///
+/// 抽成同步函数是为了让单测能驱动**同一条** SQL（命令本身是
+/// async + run_blocking，单测里驱动不了；抄一份进测试只会得到一个会漂移的副本）。
+fn query_upcoming_hearings(
+    conn: &rusqlite::Connection,
+    today: chrono::NaiveDate,
+    end: chrono::NaiveDate,
+) -> rusqlite::Result<Vec<UpcomingHearing>> {
+    let mut stmt = conn.prepare(
+        "SELECT h.id, h.hearing_date, COALESCE(NULLIF(h.hearing_name,''),'庭审'), c.id, c.case_name
+         FROM hearings h JOIN cases c ON c.id = h.case_id
+         WHERE substr(h.hearing_date,1,10) BETWEEN ?1 AND ?2 AND COALESCE(h.actual_status,'未开') != '已开' AND h.lifecycle_status='scheduled'
+         ORDER BY h.hearing_date ASC, h.id",
+    )?;
+    let rows = stmt
+        .query_map(rusqlite::params![today.to_string(), end.to_string()], |r| {
+            // hearing_date 在库里是 `YYYY-MM-DD HH:mm:ss`（见
+            // CaseDetailView 的 el-date-picker value-format），而
+            // UpcomingHearing.date 的契约是 `YYYY-MM-DD`
+            // （shared/charts/GanttTimeline.vue:11 的注释，以及
+            // 它把 date 原样塞进 aria-label / title 的事实）。
+            // 原来整列透传，时间戳就漏到了无障碍标签和浮层里。
+            let date: String = r.get::<_, String>(1)?.chars().take(10).collect();
+            let d = chrono::NaiveDate::parse_from_str(&date, "%Y-%m-%d")
+                .map_err(|e| rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e)))?;
+            Ok(UpcomingHearing {
+                id: r.get(0)?,
+                title: r.get(2)?,
+                days_left: (d - today).num_days(),
+                date,
+                case_id: r.get(3)?,
+                case_name: r.get(4)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 #[tauri::command]
 pub async fn get_upcoming_hearings(days: Option<i32>) -> Result<Vec<UpcomingHearing>, String> {
     run_blocking(move || {
         let n = days.unwrap_or(30).clamp(1, 180);
         let conn = db::open_db()?;
         let today = chrono::Local::now().date_naive();
-        let end = today + Duration::days(n as i64);
-        let mut stmt = conn.prepare(
-            "SELECT h.id, h.hearing_date, COALESCE(NULLIF(h.hearing_name,''),'庭审'), c.id, c.case_name
-             FROM hearings h JOIN cases c ON c.id = h.case_id
-             WHERE substr(h.hearing_date,1,10) BETWEEN ?1 AND ?2 AND COALESCE(h.actual_status,'未开') != '已开' AND h.lifecycle_status='scheduled'
-             ORDER BY h.hearing_date ASC, h.id",
-        )?;
-        let rows = stmt
-            .query_map(rusqlite::params![today.to_string(), end.to_string()], |r| {
-                let date: String = r.get(1)?;
-                let d = chrono::NaiveDate::parse_from_str(date.get(..10).unwrap_or(""), "%Y-%m-%d")
-                    .map_err(|e| rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, Box::new(e)))?;
-                Ok(UpcomingHearing {
-                    id: r.get(0)?,
-                    title: r.get(2)?,
-                    days_left: (d - today).num_days(),
-                    date,
-                    case_id: r.get(3)?,
-                    case_name: r.get(4)?,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(rows)
+        // `end` 用 n-1：BETWEEN 是闭区间，加 n 天会得到 n+1 个日历日。
+        // 看板那边写着"未来 30 天"、GanttTimeline 的坐标轴也是 0..30，
+        // 多出来的一天让最右边那根柱子压在 left:100% 上、被裁掉一半。
+        let end = today + Duration::days(n as i64 - 1);
+        Ok(query_upcoming_hearings(&conn, today, end)?)
     })
     .await
 }
@@ -172,17 +192,22 @@ pub struct TodayKpis {
     pub review_due: i64,
 }
 
-/// 今日 KPI 四项（与首页摘要同口径，SQL 直算）
-#[tauri::command]
-pub async fn get_today_kpis() -> Result<TodayKpis, String> {
-    run_blocking(move || {
-        let conn = db::open_db()?;
-        let today = chrono::Local::now().date_naive().to_string();
-        let today_events: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM hearings WHERE substr(hearing_date,1,10) = ?1",
-            rusqlite::params![today],
-            |r| r.get(0),
-        )?;
+/// 今日 KPI 四项。仅数据看板消费（DashboardView），首页摘要走另一条路。
+///
+/// 同样抽成同步函数供单测驱动同一条 SQL。
+fn query_today_kpis(conn: &rusqlite::Connection, today: &str) -> rusqlite::Result<TodayKpis> {
+    let today_events: i64 = conn.query_row(
+        // 与 calendar.rs:79 的按日查询保持同一口径：排除延期 / 取消，
+        // 但**保留已开过的**——"今日庭审"要点进去看的就是日历那一天的
+        // 样子（KPI 的跳转目标正是 calendar?view=day）。
+        // 原来这里一个状态都不筛，延期和取消的庭审也 counted，
+        // 同一屏上"今日庭审 3 场"配一张空时间线。
+        "SELECT COUNT(*) FROM hearings
+         WHERE substr(hearing_date,1,10) = ?1
+           AND lifecycle_status NOT IN ('postponed','cancelled')",
+        rusqlite::params![today],
+        |r| r.get(0),
+    )?;
         let due_today: i64 = conn.query_row(
             "SELECT COUNT(*) FROM tasks
              WHERE completed = 0 AND COALESCE(NULLIF(due_date,''),deadline) = ?1 AND deleted_at IS NULL",
@@ -204,12 +229,133 @@ pub async fn get_today_kpis() -> Result<TodayKpis, String> {
             rusqlite::params![today],
             |r| r.get(0),
         )?;
-        Ok(TodayKpis {
-            today_events,
-            due_today,
-            waiting_overdue,
-            review_due,
-        })
+    Ok(TodayKpis {
+        today_events,
+        due_today,
+        waiting_overdue,
+        review_due,
+    })
+}
+
+#[tauri::command]
+pub async fn get_today_kpis() -> Result<TodayKpis, String> {
+    run_blocking(move || {
+        let conn = db::open_db()?;
+        let today = chrono::Local::now().date_naive().to_string();
+        Ok(query_today_kpis(&conn, &today)?)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys=ON").unwrap();
+        db::schema::run_migrations(&conn, 0).unwrap();
+        conn
+    }
+
+    fn seed_case(conn: &rusqlite::Connection, id: &str, track: Option<&str>) {
+        conn.execute(
+            "INSERT INTO cases (id, case_name, client_name, track) VALUES (?1, ?2, '委托人', ?3)",
+            rusqlite::params![id, format!("案件{id}"), track],
+        )
+        .unwrap();
+    }
+
+    fn seed_hearing(
+        conn: &rusqlite::Connection,
+        id: &str,
+        case_id: &str,
+        date: &str,
+        lifecycle: &str,
+        actual: Option<&str>,
+    ) {
+        conn.execute(
+            "INSERT INTO hearings (id, case_id, hearing_record, hearing_name, hearing_date, lifecycle_status, actual_status)
+             VALUES (?1, ?2, ?3, ?3, ?4, ?5, ?6)",
+            rusqlite::params![id, case_id, format!("庭审{id}"), date, lifecycle, actual],
+        )
+        .unwrap();
+    }
+
+    /// 今日庭审必须和日历按日查询同一口径（calendar.rs:79）：
+    /// 延期 / 取消不计，已开过的照计——KPI 点进去就是 calendar?view=day。
+    /// 原来这里一个状态都不筛，"今日庭审 3 场"配一张空时间线。
+    #[test]
+    fn today_events_matches_the_calendar_day_view_scope() {
+        let conn = fixture();
+        seed_case(&conn, "c", Some("civil_tort"));
+        let today = chrono::Local::now().date_naive();
+        let tomorrow = today + Duration::days(1);
+
+        seed_hearing(&conn, "h_sched", "c", &format!("{today} 09:00:00"), "scheduled", None);
+        seed_hearing(&conn, "h_held", "c", &format!("{today} 14:00:00"), "held", Some("已开"));
+        seed_hearing(&conn, "h_cancel", "c", &today.to_string(), "cancelled", None);
+        seed_hearing(&conn, "h_postpone", "c", &today.to_string(), "postponed", None);
+        seed_hearing(&conn, "h_tomorrow", "c", &format!("{tomorrow} 09:00:00"), "scheduled", None);
+
+        let kpis = query_today_kpis(&conn, &today.to_string()).unwrap();
+        assert_eq!(kpis.today_events, 2, "今天 scheduled + held 各一场；取消、延期、明天都不计");
+    }
+
+    /// UpcomingHearing.date 的契约是 `YYYY-MM-DD`（GanttTimeline.vue:11），
+    /// 而 hearing_date 在库里是 `YYYY-MM-DD HH:mm:ss`。原来整列透传，
+    /// 时间戳漏进了无障碍标签和浮层。
+    #[test]
+    fn upcoming_hearing_date_is_date_only() {
+        let conn = fixture();
+        seed_case(&conn, "c", Some("civil_tort"));
+        let today = chrono::Local::now().date_naive();
+        seed_hearing(&conn, "h1", "c", &format!("{today} 09:30:00"), "scheduled", None);
+        // 已开过的不属于"近期庭审"
+        seed_hearing(&conn, "h2", "c", &format!("{} 15:00:00", today + Duration::days(2)), "held", Some("已开"));
+
+        let rows = query_upcoming_hearings(&conn, today, today + Duration::days(30)).unwrap();
+        assert_eq!(rows.len(), 1, "已开过的那场不该出现在近期庭审里");
+        assert_eq!(rows[0].id, "h1");
+        assert_eq!(rows[0].date, today.to_string());
+        assert!(!rows[0].date.contains(' '), "date 不能带时间部分");
+        assert_eq!(rows[0].days_left, 0);
+        assert_eq!(rows[0].case_name, "案件c");
+    }
+
+    /// 轨道分布只会出现 CHECK 允许的四个取值（schema.rs:15），
+    /// 而看板的 tracks 映射表原先漏了 'other'——那一根柱子于是显示成
+    /// 原文 'other'。这条测试钉住"取值域只有四个"这件事。
+    #[test]
+    fn track_distribution_only_emits_check_allowed_values() {
+        let conn = fixture();
+        seed_case(&conn, "a", Some("civil_tort"));
+        seed_case(&conn, "b", Some("civil_tort"));
+        seed_case(&conn, "c", Some("other"));
+
+        let rows: Vec<NameCount> = conn
+            .prepare(
+                "SELECT COALESCE(NULLIF(track,''),'未分类') AS t, COUNT(*)
+                 FROM cases GROUP BY t ORDER BY COUNT(*) DESC, t",
+            )
+            .unwrap()
+            .query_map([], |r| Ok(NameCount { label: r.get(0)?, value: r.get(1)? }))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, vec!["civil_tort", "other"]);
+        assert_eq!(rows.iter().find(|r| r.label == "other").unwrap().value, 1);
+
+        // 空轨道写不进去（NOT NULL DEFAULT + CHECK），所以 COALESCE 的
+        // '未分类' 分支是不可达的防御——真出现了才该有人知道。
+        assert!(!labels.contains(&"未分类"), "cases.track 有 CHECK 约束，'未分类' 不该出现");
+        for label in &labels {
+            assert!(
+                ["patent_invalidation", "admin_litigation", "civil_tort", "other"].contains(label),
+                "未知轨道取值 {label}：看板的 tracks 表会退化成原文"
+            );
+        }
+    }
 }

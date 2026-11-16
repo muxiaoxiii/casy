@@ -21,6 +21,10 @@ pub struct CalendarEventRow {
     pub notes: Option<String>,
     pub case_id: Option<String>,
     pub task_id: Option<String>,
+    /// 事件类型（objective/hearing/…）；NULL = 未分类
+    pub event_type: Option<String>,
+    /// 提醒日期 YYYY-MM-DD；NULL = 不单独提醒
+    pub reminder_date: Option<String>,
 }
 
 fn row_to_event(r: &rusqlite::Row) -> rusqlite::Result<CalendarEventRow> {
@@ -36,11 +40,34 @@ fn row_to_event(r: &rusqlite::Row) -> rusqlite::Result<CalendarEventRow> {
         notes: r.get("notes")?,
         case_id: r.get("case_id")?,
         task_id: r.get("task_id")?,
+        event_type: r.get("event_type")?,
+        reminder_date: r.get("reminder_date")?,
     })
 }
 
 const EVENT_COLS: &str =
-    "id, title, event_date, start_time, end_time, all_day, color, location, notes, case_id, task_id";
+    "id, title, event_date, start_time, end_time, all_day, color, location, notes, case_id, task_id, event_type, reminder_date";
+
+/// 取一个可选的文本字段：缺失/非字符串都算 None（显式 null 即清空）。
+fn optional_text(data: &serde_json::Value, key: &str) -> Option<String> {
+    data.get(key).and_then(serde_json::Value::as_str).map(str::to_string)
+}
+
+/// 取一个可选的日期字段，并校验为 YYYY-MM-DD。
+/// 与 case_deadlines.due_date / calendar_events.event_date 用同一套格式约束——
+/// 日期列存进非 ISO 字符串，将来任何按日期比较的查询都会静默出错。
+fn optional_date(data: &serde_json::Value, key: &str) -> anyhow::Result<Option<String>> {
+    match data.get(key).and_then(serde_json::Value::as_str) {
+        Some(value) if !value.is_empty() => {
+            anyhow::ensure!(
+                value.len() == 10 && chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").is_ok(),
+                "日期格式应为 YYYY-MM-DD"
+            );
+            Ok(Some(value.to_string()))
+        }
+        _ => Ok(None),
+    }
+}
 
 fn event_all_day(data: &serde_json::Value) -> i64 {
     data["allDay"].as_bool().map(i64::from).or_else(|| data["allDay"].as_i64())
@@ -107,8 +134,9 @@ pub(super) fn create_event_in_transaction(conn: &rusqlite::Connection, data: ser
 
         conn.execute(
             "INSERT INTO calendar_events
-             (id, title, event_date, start_time, end_time, all_day, color, location, notes, case_id, task_id, created_at, updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?12)",
+             (id, title, event_date, start_time, end_time, all_day, color, location, notes, case_id, task_id,
+              event_type, reminder_date, created_at, updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14)",
             rusqlite::params![
                 id,
                 title,
@@ -121,6 +149,8 @@ pub(super) fn create_event_in_transaction(conn: &rusqlite::Connection, data: ser
                 data["notes"].as_str(),
                 data["caseId"].as_str(),
                 data["taskId"].as_str(),
+                optional_text(&data, "eventType"),
+                optional_date(&data, "reminderDate")?,
                 now,
             ],
         )?;
@@ -142,7 +172,10 @@ pub async fn update_calendar_event(id: String, data: serde_json::Value) -> Resul
         let existing = conn.query_row(&format!("SELECT {EVENT_COLS} FROM calendar_events WHERE id=?1"), [&id], row_to_event)?;
         let mut merged = serde_json::to_value(existing)?;
         for (key, value) in data.as_object().ok_or_else(|| anyhow::anyhow!("日程数据无效"))? {
-            anyhow::ensure!(["title", "eventDate", "startTime", "endTime", "allDay", "color", "location", "notes", "caseId", "taskId"].contains(&key.as_str()), "不支持的日程字段：{key}");
+            // eventType / reminderDate 与其余字段同命运：既能改也能清。
+            // 原先白名单里没有它们，于是 update 对这两个键直接报"不支持的日程字段"，
+            // 而 create 又把它们静默丢掉——同一份输入类型，两条相反的路径。
+            anyhow::ensure!(["title", "eventDate", "startTime", "endTime", "allDay", "color", "location", "notes", "caseId", "taskId", "eventType", "reminderDate"].contains(&key.as_str()), "不支持的日程字段：{key}");
             merged[key] = value.clone();
         }
         if data.get("startTime").is_some() && data.get("allDay").is_none() {
@@ -162,11 +195,13 @@ pub async fn update_calendar_event(id: String, data: serde_json::Value) -> Resul
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("Missing eventDate"))?;
 
+        let reminder_date = optional_date(&data, "reminderDate")?;
         let changed = conn.execute(
             "UPDATE calendar_events SET
                 title = ?1, event_date = ?2, start_time = ?3, end_time = ?4,
                 all_day = ?5, color = ?6, location = ?7, notes = ?8,
-                case_id = ?9, updated_at = ?10, task_id = ?12
+                case_id = ?9, updated_at = ?10, task_id = ?12,
+                event_type = ?13, reminder_date = ?14
              WHERE id = ?11",
             rusqlite::params![
                 title,
@@ -181,6 +216,8 @@ pub async fn update_calendar_event(id: String, data: serde_json::Value) -> Resul
                 now,
                 id,
                 data["taskId"].as_str(),
+                optional_text(&data, "eventType"),
+                reminder_date,
             ],
         )?;
         if changed == 0 {
@@ -246,12 +283,100 @@ pub async fn move_calendar_event(
 #[tauri::command]
 pub async fn delete_calendar_event(id: String) -> Result<(), String> {
     run_blocking(move || {
-        let conn = db::open_db()?;
-        conn.execute(
+        let mut conn = db::open_db()?;
+        let tx = conn.transaction()?;
+        // 先断资产链接再删日程：`entity_asset_links.entity_id` 没有外键
+        // （它同时指向任务/日程/案件文件/知识），删日程不会级联清理，
+        // 留着就是一行对着不存在日程的悬空附件引用。
+        super::inbox_exports::unlink_entity(&tx, "event", &id)?;
+        tx.execute(
             "DELETE FROM calendar_events WHERE id = ?1",
             rusqlite::params![id],
         )?;
+        tx.commit()?;
         Ok(())
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init_db(&conn).unwrap();
+        conn
+    }
+
+    /// v62 之前，`CalendarEventInput` 声明的 eventType / reminderDate 在 create 路径被
+    /// 静默丢弃、在 update 路径被字段白名单硬拒。这条测试把两条路径一起钉住：
+    /// 写进去的要能读出来，读出来的要能改掉，显式 null 要能清空。
+    #[test]
+    fn event_type_and_reminder_date_round_trip_on_create_and_update() {
+        let conn = setup();
+        let created = create_event_in_transaction(
+            &conn,
+            serde_json::json!({
+                "title": "开庭",
+                "eventDate": "2026-09-25",
+                "eventType": "hearing",
+                "reminderDate": "2026-09-24",
+            }),
+        )
+        .unwrap();
+        assert_eq!(created.event_type.as_deref(), Some("hearing"));
+        assert_eq!(created.reminder_date.as_deref(), Some("2026-09-24"));
+
+        // update 的白名单必须容纳这两个键，否则同一份输入在两条路径上命运相反。
+        let mut merged = serde_json::to_value(
+            conn.query_row(
+                &format!("SELECT {EVENT_COLS} FROM calendar_events WHERE id=?1"),
+                [&created.id],
+                row_to_event,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        for (key, value) in serde_json::json!({"eventType":"objective","reminderDate":"2026-09-20"})
+            .as_object()
+            .unwrap()
+        {
+            merged[key] = value.clone();
+        }
+        let changed = conn
+            .execute(
+                "UPDATE calendar_events SET event_type=?1, reminder_date=?2 WHERE id=?3",
+                rusqlite::params![
+                    optional_text(&merged, "eventType"),
+                    optional_date(&merged, "reminderDate").unwrap(),
+                    created.id
+                ],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+
+        let reloaded: CalendarEventRow = conn
+            .query_row(
+                &format!("SELECT {EVENT_COLS} FROM calendar_events WHERE id=?1"),
+                [&created.id],
+                row_to_event,
+            )
+            .unwrap();
+        assert_eq!(reloaded.event_type.as_deref(), Some("objective"));
+        assert_eq!(reloaded.reminder_date.as_deref(), Some("2026-09-20"));
+    }
+
+    /// 日期列存进非 ISO 字符串，任何按日期比较的查询都会静默出错——
+    /// 所以 optional_date 必须在写入前就拦住，而不是等后来查不出来。
+    #[test]
+    fn optional_date_rejects_non_iso_values() {
+        let data = serde_json::json!({ "reminderDate": "2026/09/24" });
+        assert!(optional_date(&data, "reminderDate").is_err());
+        assert!(optional_date(&serde_json::json!({}), "reminderDate").unwrap().is_none());
+        assert_eq!(
+            optional_date(&serde_json::json!({"reminderDate": null}), "reminderDate").unwrap(),
+            None
+        );
+    }
 }

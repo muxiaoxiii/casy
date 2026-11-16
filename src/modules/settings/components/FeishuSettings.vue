@@ -4,6 +4,7 @@ import { ref, computed, onMounted, watch } from 'vue'
 import { useFormBaseline } from '../../../composables/useFormBaseline'
 import { casyContext } from '../../../core/plugin/context'
 import { ElMessage } from 'element-plus'
+import { describeFeishuReport } from '../../sync/feishuReport'
 
 // === 飞书导入 (legacy JSON dump) ===
 const importing = ref(false)
@@ -65,7 +66,21 @@ const recordDiff = ref(null)
 // 映射配置
 const fieldMappings = ref([])
 const localTable = ref('cases')
-const matchField = ref('案件信息')
+// matchField 会被后端当成**本地 SQL 列名**用（get_local_records 先 PRAGMA table_info
+// 校验它是否存在，再直接拼进 SELECT）。原来默认值是 '案件信息'——那是飞书的字段名，
+// cases 表里没有这一列，于是"记录比较"每次必报
+// "本地表 cases 中不存在列 案件信息"，冲突数恒为 0。
+// 后端自己的 fuzzy_map 也把 案件信息 解释成 case_name，这里直接用真列名。
+const matchField = ref('case_name')
+
+/** 已知可同步本地表的默认匹配列。localTable 是自由文本，
+ *  换表时把匹配列一起换掉，否则用户把 cases 改成 tasks 之后
+ *  matchField 还留着 case_name——tasks 没这列，比较照样报错。 */
+const LOCAL_TABLE_MATCH_COLUMNS = { cases: 'case_name', tasks: 'task_name', knowledge_items: 'title', projects: 'name', clients: 'name' }
+watch(localTable, table => {
+  const fallback = LOCAL_TABLE_MATCH_COLUMNS[table]
+  if (fallback) matchField.value = fallback
+})
 const savingMappings = ref(false)
 
 // 导入
@@ -75,18 +90,28 @@ const incrementalSince = ref('')
 const credentialDraft = useFormBaseline('飞书凭据', () => ({ id: feishuAppId.value, secret: feishuAppSecret.value }), () => configuring.value)
 const mappingDraft = useFormBaseline('飞书字段映射', () => ({ table: selectedTableId.value, local: localTable.value, fields: fieldMappings.value }), () => savingMappings.value)
 
+// 修前没有 else：读失败时屏幕上留着上一次的 syncInfo。"上次拉取时间"
+// 是个会过期的旧值，用户没法判断它是刚刷新的还是三天前的。
+// SyncStatusView 早就有对应的 feishuInfoError，这里是漏抄的那一份。
+const feishuInfoError = ref('')
+
 async function loadSyncInfo() {
   const wasDirty = credentialDraft.dirty.value
   const initialId = feishuAppId.value
   const initialSecret = feishuAppSecret.value
-  const result = await casyContext.sync.feishuSyncInfo()
-  if (result.ok && result.data) {
-    syncInfo.value = result.data
-    if (result.data.appToken && !feishuAppToken.value) feishuAppToken.value = result.data.appToken
-    if (!wasDirty && initialId === feishuAppId.value && initialSecret === feishuAppSecret.value) {
-      if (result.data.appId && !feishuAppId.value) feishuAppId.value = result.data.appId
-      credentialDraft.markSaved()
-    }
+  try {
+    const result = await casyContext.sync.feishuSyncInfo()
+    if (result.ok && result.data) {
+      syncInfo.value = result.data
+      feishuInfoError.value = ''
+      if (result.data.appToken && !feishuAppToken.value) feishuAppToken.value = result.data.appToken
+      if (!wasDirty && initialId === feishuAppId.value && initialSecret === feishuAppSecret.value) {
+        if (result.data.appId && !feishuAppId.value) feishuAppId.value = result.data.appId
+        credentialDraft.markSaved()
+      }
+    } else feishuInfoError.value = result.error || '飞书同步信息读取失败'
+  } catch (cause) {
+    feishuInfoError.value = String(cause) || '飞书同步信息读取失败'
   }
 }
 
@@ -132,47 +157,81 @@ async function testConnection() {
   }
 }
 
+// 修前拉取/推送复用 importAllLoading，而那个 ref 同时是全量导入和增量导入的
+// loading。两个后果：(a) 点「从飞书拉取」之后按钮没有任何 :loading，
+// 而这是一次会翻遍所有分页、每页 sleep 200ms 的同步（MAX_SYNC_PAGES 上限 100 页），
+// 用户以为没点上，反复点——重复的那些被 `if (importAllLoading.value) return`
+// 无声吞掉，连"正在忙"都不说；(b) 同步跑着的时候，全量导入和增量导入
+// 两个不相干的按钮也跟着转，像它们才是正在跑的那个。
+const feishuSyncing = ref(false)
+const feishuSyncError = ref('')
+
 async function doPull() {
-  if (importAllLoading.value) return
+  if (feishuSyncing.value || importAllLoading.value) return
   const appToken = feishuAppToken.value.trim() || syncInfo.value.appToken
   const tableId = selectedTableId.value || syncInfo.value.tableId
   if (!appToken || !tableId) {
     ElMessage.warning('请先填写 App Token 并选择数据表')
     return
   }
-  importAllLoading.value = true
+  feishuSyncing.value = true
+  feishuSyncError.value = ''
   try {
   const result = await runSessionOperation('飞书拉取', () => casyContext.sync.feishuPull(appToken, tableId))
+  // 修前这里把 result.data（FeishuSyncReport）整个丢掉，只报一句
+  // "飞书数据拉取完成"。而后端在有任何一条失败时既把失败堆进 report.errors，
+  // 又故意不刷新 last_pull_at——于是用户看到绿色成功 + 一个没动过的旧时间戳，
+  // 得出"两边已经一致"的结论，而 40 条记录躺在 errors 里没人知道。
   if (result.ok) {
-    ElMessage.success('飞书数据拉取完成')
+    const view = describeFeishuReport('拉取', result.data)
+    feishuSyncError.value = view.partial
+    if (view.level === 'warning') ElMessage.warning(view.toast)
+    else ElMessage.success(view.toast)
     await loadSyncInfo()
   } else {
-    ElMessage.error(result.error || '拉取失败')
+    feishuSyncError.value = result.error || '拉取失败'
+    ElMessage.error(feishuSyncError.value)
   }
-  } catch (cause) { ElMessage.error(String(cause)) }
-  finally { importAllLoading.value = false }
+  } catch (cause) {
+    feishuSyncError.value = String(cause) || '拉取失败'
+    ElMessage.error(feishuSyncError.value)
+  }
+  finally { feishuSyncing.value = false }
 }
 
 async function doPush() {
-  if (importAllLoading.value) return
+  if (feishuSyncing.value || importAllLoading.value) return
   const appToken = feishuAppToken.value.trim() || syncInfo.value.appToken
   const tableId = selectedTableId.value || syncInfo.value.tableId
   if (!appToken || !tableId) {
     ElMessage.warning('请先填写 App Token 并选择数据表')
     return
   }
-  importAllLoading.value = true
+  feishuSyncing.value = true
+  feishuSyncError.value = ''
   try {
   const result = await runSessionOperation('飞书推送', () => casyContext.sync.feishuPush(appToken, tableId))
   if (result.ok) {
-    ElMessage.success('本地数据推送完成')
+    const view = describeFeishuReport('推送', result.data)
+    feishuSyncError.value = view.partial
+    if (view.level === 'warning') ElMessage.warning(view.toast)
+    else ElMessage.success(view.toast)
     await loadSyncInfo()
   } else {
-    ElMessage.error(result.error || '推送失败')
+    feishuSyncError.value = result.error || '推送失败'
+    ElMessage.error(feishuSyncError.value)
   }
-  } catch (cause) { ElMessage.error(String(cause)) }
-  finally { importAllLoading.value = false }
+  } catch (cause) {
+    feishuSyncError.value = String(cause) || '推送失败'
+    ElMessage.error(feishuSyncError.value)
+  }
+  finally { feishuSyncing.value = false }
 }
+
+// 字段类型码 -> el-tag 配色。公式/查找是后端只拉不推的（pull_only），
+// 双关联是不同步的（none），其余双向——用颜色把这三类分开。
+const FIELD_TYPE_TAG = { 20: 'warning', 19: 'warning', 18: 'info', 21: 'info', 17: 'info' }
+function fieldTypeTagType(code) { return FIELD_TYPE_TAG[code] || 'default' }
 
 // === v3.0: 表发现 ===
 async function discoverTables() {
@@ -548,7 +607,11 @@ onMounted(() => {
           <el-table-column prop="fieldType" label="类型码" width="80" />
           <el-table-column label="类型名" width="120">
             <template #default="{ row }">
-              <el-tag size="small">{{ { 1:'Text', 2:'Number', 3:'SingleSelect', 4:'MultiSelect', 5:'DateTime', 7:'Checkbox', 11:'User', 13:'Phone', 15:'Url', 17:'Attachment', 18:'SingleLink', 19:'Lookup', 20:'Formula', 21:'DuplexLink' }[row.fieldType] || 'Other' }}</el-tag>
+              <!-- 修前没有 type 属性，而 el-tag 内部算的是 ns.m(type || 'primary')
+                   ——空串也回落到**主蓝色**。于是整列 20+ 个类型码全是同一颗蓝药丸，
+                   类型只靠文字区分，视觉上零信息量。旁边那张映射表就写对了
+                   （:type="row.isFormula ? 'warning' : row.isLink ? 'info' : 'default'"）。 -->
+              <el-tag size="small" :type="fieldTypeTagType(row.fieldType)">{{ { 1:'Text', 2:'Number', 3:'SingleSelect', 4:'MultiSelect', 5:'DateTime', 7:'Checkbox', 11:'User', 13:'Phone', 15:'Url', 17:'Attachment', 18:'SingleLink', 19:'Lookup', 20:'Formula', 21:'DuplexLink' }[row.fieldType] || 'Other' }}</el-tag>
             </template>
           </el-table-column>
           <el-table-column label="主键" width="60">
@@ -574,7 +637,8 @@ onMounted(() => {
           <el-input v-model="localTable" style="width: 150px" />
         </el-form-item>
         <el-form-item label="匹配字段">
-          <el-input v-model="matchField" style="width: 150px" placeholder="用于匹配记录的飞书字段名" />
+          <el-input v-model="matchField" style="width: 150px" placeholder="本地列名，如 case_name" />
+          <span class="field-hint">必须是本地表的列名（不是飞书字段名）：案件表用 case_name，任务表用 task_name</span>
         </el-form-item>
         <el-form-item>
           <el-button type="primary" :loading="savingMappings" @click="saveMappings">保存映射</el-button>
@@ -742,14 +806,26 @@ onMounted(() => {
     <!-- 传统 Pull/Push -->
     <el-card style="margin-top: 16px">
       <template #header><strong>🔄 传统同步 (固定映射)</strong></template>
+      <!-- 修前这一组既没有 :loading 也没有 :disabled="feishuSyncing"：
+           一次翻遍所有分页的同步跑起来时按钮看着还能点。现在绑定自己的
+           feishuSyncing，不再和全量/增量导入共用 importAllLoading。 -->
       <div class="sync-actions">
-        <el-button type="primary" @click="doPull" :disabled="!syncInfo.configured">
+        <el-button type="primary" :loading="feishuSyncing" :disabled="!syncInfo.configured || importAllLoading" @click="doPull">
           ⬇️ 从飞书拉取
         </el-button>
-        <el-button type="success" @click="doPush" :disabled="!syncInfo.configured">
+        <el-button type="success" :loading="feishuSyncing" :disabled="!syncInfo.configured || importAllLoading" @click="doPush">
           ⬆️ 推送到飞书
         </el-button>
       </div>
+      <p v-if="feishuSyncing" class="sync-hint" role="status">
+        正在逐页读取飞书记录，表较大时可能需要几分钟；期间请勿关闭此页。
+      </p>
+      <!-- 部分成功（后端不刷新时间戳的那种）必须有持久落点：
+           一次性 toast 三秒后就没了，而"上次拉取时间"依旧是旧值。 -->
+      <el-alert v-if="feishuSyncError" :title="feishuSyncError" type="error" :closable="false" show-icon style="margin-top:12px" />
+      <el-alert v-if="feishuInfoError" :title="feishuInfoError" type="error" :closable="false" show-icon style="margin-top:12px">
+        <el-button text type="primary" @click="loadSyncInfo">重新读取</el-button>
+      </el-alert>
       <el-descriptions :column="2" border size="small">
         <el-descriptions-item label="上次拉取时间">{{ syncInfo.lastPullAt || '无' }}</el-descriptions-item>
         <el-descriptions-item label="拉取记录数">{{ syncInfo.lastPullCount ?? '无' }}</el-descriptions-item>
@@ -774,9 +850,11 @@ onMounted(() => {
   margin-top: 12px;
 }
 
+/* 修前 #f56c6c：可读（5.8:1）但不在调色板里，暗色主题的 --c-danger
+   是 #D26F69 / #ff9292，这一块会是全页唯一一块异色文字。 */
 .import-errors {
   margin-top: 8px;
-  color: #f56c6c;
+  color: var(--el-color-danger);
 }
 
 .error-item {
@@ -801,9 +879,22 @@ onMounted(() => {
   margin-top: 16px;
 }
 
+/* 修前 #606266 是 Element Plus 亮色主题的次要文字色。本页卡片底色是
+   var(--c-bg-card)，三套暗色主题下的实测对比度：
+     dark           #181D27 → 2.76 : 1
+     docket-dark    #111c2e → 2.79 : 1
+     solarized-dark #073642 → 2.13 : 1
+   全部低于 AA 的 4.5:1。 */
 h4 {
   margin: 12px 0 8px;
   font-size: 14px;
-  color: #606266;
+  color: var(--c-text-regular);
+}
+
+.sync-hint {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--c-text-secondary);
+  line-height: 1.6;
 }
 </style>

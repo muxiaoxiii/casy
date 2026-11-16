@@ -20,7 +20,11 @@ function apply(editor: Editor, value: number) {
   </el-dropdown>
 </template>
 <style scoped>
-.quote-source-button{display:grid;place-items:center;width:30px;height:30px;border:0;border-radius:4px;background:transparent;color:var(--c-text);cursor:pointer}
+.quote-source-button{display:grid;place-items:center;width:30px;height:30px;border:0;border-radius:4px;background:transparent;color:var(--c-text);cursor:pointer;
+  /* 修前没有 transition：它是工具栏里唯一一颗悬停硬跳的按钮。 */
+  transition:background var(--motion-fast) var(--ease-out, ease-out),transform var(--motion-fast) var(--ease-out, ease-out)}
 .quote-source-button:hover{background:var(--c-bg-hover)}
+.quote-source-button:active{transform:scale(0.92)}
+.quote-source-button:focus-visible{outline:2px solid var(--c-primary);outline-offset:-2px}
 .quote-source-button svg{width:17px;height:17px}.quote-swatch{display:inline-block;width:10px;height:10px;margin-right:8px;border-radius:2px}
 </style>

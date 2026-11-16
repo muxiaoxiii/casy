@@ -1,8 +1,9 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import { casyContext } from '../../../core/plugin/context'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { useUnsavedForm } from '../../../composables/useUnsavedForm'
+import { confirmAction } from '../../../shared/composables/useConfirmAction'
 
 const emailMonitoring = ref(false)
 const emailAccountCount = ref(0)
@@ -75,7 +76,12 @@ async function deleteImapAccount(email) {
   if (deletingAccount.value || imapSaving.value) return
   deletingAccount.value = email
   try {
-    try { await ElMessageBox.confirm(`移除 ${email} 的监听配置？已导入的邮件和材料会保留。`, '移除邮箱账号', { type: 'warning', confirmButtonText: '移除配置', cancelButtonText: '保留' }) } catch { return }
+    // 原来内层 catch{ return } 会把"确认框没打开"也吞掉：点了移除，
+    // 转圈停掉、账号还在，用户得不到任何解释。
+    if (!await confirmAction(`移除 ${email} 的监听配置？已导入的邮件和材料会保留。`, '移除邮箱账号', {
+      type: 'warning', confirmButtonText: '移除配置', cancelButtonText: '保留',
+      failureHint: '移除确认未能打开，请重试',
+    })) return
     const result = await casyContext.settings.deleteImapAccount(email)
     if (!result.ok) throw new Error(result.error || '删除失败')
     ElMessage.success('邮箱配置已移除')
@@ -210,9 +216,11 @@ onMounted(() => {
   margin-bottom: 16px;
 }
 
+/* 修前 #606266：卡片底色 var(--c-bg-card) 下，三套暗色主题实测
+   dark 2.76:1 / docket-dark 2.79:1 / solarized-dark 2.13:1。 */
 h4 {
   margin: 12px 0 8px;
   font-size: 14px;
-  color: #606266;
+  color: var(--c-text-regular);
 }
 </style>

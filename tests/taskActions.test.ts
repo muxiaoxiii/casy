@@ -173,7 +173,10 @@ describe('taskActions · 删除 + Undo（P1-6）', () => {
     const done = await undoLast()
 
     expect(done).toBe(false)
-    expect(h.message.error).toHaveBeenCalledWith('撤销失败')
+    // 必须带上后端给的真实原因。原实现只弹"撤销失败"，
+    // 而 undo 里抛的 error 已经带着"id 已被占用"这类可判断的文案，
+    // 吞掉它用户就不知道该重试还是该放弃。
+    expect(h.message.error).toHaveBeenCalledWith('撤销失败：id 已被占用')
     expect(canUndo()).toBe(true)
     h.restore.mockResolvedValue({ ok: true })
     expect(await undoLast()).toBe(true)

@@ -273,6 +273,13 @@ export interface InboxItem {
   userCategory: string
   createdAt: string
   processedAt: string | null
+  /**
+   * 捕获种类（V2）：screenshot / clipboard_image / imported_file。
+   * 截图仍用 `sourceType='file'`，真正区分"这是截图"的是这一列。
+   */
+  captureKind: string | null
+  /** 持久资产 ID。预览只凭它走受控读取，不碰 sourcePath。 */
+  assetId: string | null
 }
 
 /** 案件变更留痕条目（开庭改期链 / 白板事实 / AI 工具执行） */
@@ -348,7 +355,14 @@ export interface Task {
   knowledgeId: string | null
   caseId: string | null
   // A1-4/A1-5（M-GTD-2）
-  parentId?: string | null         // 父任务（子任务自引用）
+  // 父子关系有两个字段名，**两个都要读**（见 modules/tasks/utils/taskFilter.ts 的 taskParentId）：
+  // - `parentTaskId` 是从后端回来的线上名字（TaskDto 是 rename_all="camelCase"，
+  //   见 types/bindings.ts:1127），所有真实数据都在这一列上；
+  // - `parentId` 是本应用**发出去**用的名字（TasksView.addChild / update_task 的白名单）。
+  // 只认一个的后果：只认 parentId 时 childrenMap 恒空、子任务整块消失；
+  // 只认 parentTaskId 时本视图新建的父子链读不回来。
+  parentTaskId?: string | null     // 线上名（后端返回）
+  parentId?: string | null         // 发送名（前端提交）
   recurrenceRule?: string | null   // 'daily'|'weekdays'|'weekly:<1-7>'|'monthly:<DD>'
   isFocus?: number                 // 今日重点（序时参考：Top-3 纪律）
   deferUntil?: string | null        // 推迟至日期，到期后自动回归

@@ -1,7 +1,8 @@
 <script setup>
 import { ref, reactive, computed, watch, onMounted, onBeforeUnmount } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { useProfileStore } from '../../stores/profile'
+import { confirmAction } from '../composables/useConfirmAction'
 
 const props = defineProps({ modelValue: { type: Boolean, default: false } })
 const emit = defineEmits(['update:modelValue', 'saved', 'dismiss'])
@@ -23,7 +24,12 @@ watch(() => props.modelValue, v => {
 async function later() {
   if (saving.value) return
   if (dirty.value) {
-    try { await ElMessageBox.confirm('个人设置有未保存的修改，确认放弃？', '保留修改？', { confirmButtonText: '放弃修改', cancelButtonText: '继续编辑', type: 'warning' }) } catch { return }
+    // 原来是 try{ await confirm() }catch{ return }：确认框没能打开时用户点了
+    // "稍后设置"会什么都没发生，也看不到原因。用户主动取消才是静默的那一种。
+    if (!await confirmAction('个人设置有未保存的修改，确认放弃？', '保留修改？', {
+      confirmButtonText: '放弃修改', cancelButtonText: '继续编辑', type: 'warning',
+      failureHint: '放弃确认未能打开，请重试',
+    })) return
   }
   visible.value = false
   emit('dismiss')

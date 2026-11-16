@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { tauriCall } from '../../../core/tauriBridge'
+import { tauriCallSafe } from '../../../core/tauriBridge'
 import {
   AUDIT_ACTION_META,
   AUDIT_FIELD_META,
@@ -75,16 +75,19 @@ function actionMeta(action: string) {
   return AUDIT_ACTION_META[action] || { label: action, type: 'info' as const }
 }
 
+const loadError = ref('')
+
 async function loadAudits() {
   if (!props.rule) return
   loading.value = true
+  loadError.value = ''
   try {
-    const data = await tauriCall(
-      'list_deadline_rule_audit',
-      { ruleId: props.rule.id },
-      { errorMessage: '加载变更留痕失败' },
-    )
-    audits.value = data || []
+    // tauriCall 失败时返回 null，与"这条规则真的没有留痕"同形：
+    // 抽屉里渲染"暂无留痕记录"，用户据此认为从没人改过这条规则——
+    // 而它可能刚被改过三次。错误要单独占一行。
+    const result = await tauriCallSafe('list_deadline_rule_audit', { ruleId: props.rule.id })
+    if (result.ok) audits.value = result.data || []
+    else { audits.value = []; loadError.value = result.error || '变更留痕加载失败' }
   } finally {
     loading.value = false
   }
@@ -111,7 +114,10 @@ function close() {
     @close="close"
   >
     <div v-loading="loading" class="audit-body">
-      <EmptyState v-if="!loading && audits.length === 0" type="custom" compact hide-action title="暂无留痕记录" />
+      <el-alert v-if="loadError" :title="loadError" type="error" :closable="false" show-icon style="margin-bottom: 12px">
+        <el-button text type="primary" @click="loadAudits">重试</el-button>
+      </el-alert>
+      <EmptyState v-else-if="!loading && audits.length === 0" type="custom" compact hide-action title="暂无留痕记录" />
 
       <el-timeline v-else class="audit-timeline">
         <el-timeline-item

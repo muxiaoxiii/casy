@@ -1,35 +1,16 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
-import { casyContext } from '../../../core/plugin/context'
-import { Cpu, Lock, Document, Connection, Refresh } from '../../../shared/icons'
+import { Cpu, Lock, Document, Connection } from '../../../shared/icons'
+import { ref } from 'vue'
 
 import { version as appVersion } from '../../../../package.json'
 const dbStatus = ref('SQLite (Local Encrypted)')
 const rustCoreStatus = ref('Running (Tauri v2 Core)')
-const buildTime = '2026.09.23 · 主题、备份与日历修订'
+// 修前这里还有一行 `const buildTime = '2026.09.23 · 主题、备份与日历修订'`，
+// 声明之后模板里没有任何一处读它——一份会随时间变成谎言的死变量。
 
-const dbInfo = ref<Record<string, unknown>>({})
-const loading = ref(false)
-
-async function refreshInfo() {
-  loading.value = true
-  try {
-    const res = await casyContext.backup.list()
-    if (res.ok) {
-      dbInfo.value = {
-        backupCount: res.data?.length || 0,
-      }
-    }
-  } catch (e) {
-    console.warn('Failed to fetch about meta', e)
-  } finally {
-    loading.value = false
-  }
-}
-
-onMounted(() => {
-  refreshInfo()
-})
+// 「关于」页原来每次挂载都调一次 backup.list()，把结果写进 dbInfo 就再也没有
+// 第二处读它——模板里既没有备份数量，也没有刷新按钮，连 loading 都没绑。
+// 一次纯浪费的 IPC + 备份目录扫描，还顺手把失败吞进 console.warn。直接删掉。
 </script>
 
 <template>
@@ -49,9 +30,13 @@ onMounted(() => {
         <p class="app-tagline">专为专业律师打造的本地优先 (Local-First) 智能诉讼管理与文书工作台</p>
         <div class="version-badges ui-row">
           <span class="badge-version">v{{ appVersion }}</span>
+          <!-- 修前这里写死 "0.1.3 生产验证修订版"，紧挨着左边那个动态的
+               v{{ appVersion }}。两个版本号并排出现，用户没有理由不认为
+               其中一个是坏的（事实上 package.json 已经是 0.1.3-beta.1，
+               写死的那个从某一次发版起就停止更新了）。状态徽标只承担状态。 -->
           <span class="badge-status">
             <span class="status-dot"></span>
-            0.1.3 生产验证修订版
+            生产验证修订版
           </span>
         </div>
       </div>
@@ -138,7 +123,10 @@ onMounted(() => {
   display: grid;
   place-content: center;
   flex-shrink: 0;
-  box-shadow: 0 8px 24px rgba(36, 68, 129, 0.25);
+  /* 修前 0 8px 24px rgba(36,68,129,.25)：36,68,129 正是石墨蓝主题的
+     --c-primary。换成日光深色或黄宣纸，这圈品牌光晕依旧是海军蓝，
+     与徽标本身的底色（var(--c-primary)）脱节。 */
+  box-shadow: var(--shadow-lg);
 }
 
 .brand-grid-icon {

@@ -35,26 +35,35 @@ async function download() {
   busy.value = true; emit('busy',true); error.value = ''
   try {
     const result = await tauriCallSafe('feishu_download_snapshot',{urlOrToken:url.value})
-    if (!result.ok) throw new Error(result.error)
+    // 修前 `throw new Error(result.error)`：error 是 string | undefined，
+    // 为空时下面 catch 里 String(e) 得到的就是空，alert 标题一个字都没有。
+    if (!result.ok) throw new Error(result.error || '飞书接口调用失败')
     accept(result.data)
   } catch(e) { error.value = String(e) }
   finally { busy.value = false; emit('busy',false) }
 }
+// 修前整个函数体一个 try 都没有：dialog 插件不可用、save() 被用户拒掉、
+// blob/anchor 路径出问题，任何一处都是没人接的拒绝，而"保存快照"按钮
+// 看着就是死的（连 busy 都不会复位）。
 async function exportSnapshot() {
   if (isTauriRuntime() && snapshot.value) {
-    const { save } = await import('@tauri-apps/plugin-dialog')
-    const outputPath = await save({defaultPath:'casy-feishu-snapshot.json',filters:[{name:'JSON',extensions:['json']}]})
-    if (outputPath) {
-      const result = await tauriCallSafe('save_feishu_snapshot',{snapshot:snapshot.value,outputPath})
-      if (!result.ok) error.value = result.error || '保存失败'
-    }
+    try {
+      const { save } = await import('@tauri-apps/plugin-dialog')
+      const outputPath = await save({defaultPath:'casy-feishu-snapshot.json',filters:[{name:'JSON',extensions:['json']}]})
+      if (outputPath) {
+        const result = await tauriCallSafe('save_feishu_snapshot',{snapshot:snapshot.value,outputPath})
+        if (!result.ok) error.value = result.error || '保存失败'
+      }
+    } catch (e) { error.value = e instanceof Error ? e.message : '保存快照失败' }
     return
   }
-  const blob = new Blob([JSON.stringify(snapshot.value,null,2)],{type:'application/json'})
-  const objectUrl = URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = objectUrl; a.download = 'casy-feishu-snapshot.json'; a.click()
-  setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
+  try {
+    const blob = new Blob([JSON.stringify(snapshot.value,null,2)],{type:'application/json'})
+    const objectUrl = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = objectUrl; a.download = 'casy-feishu-snapshot.json'; a.click()
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 1000)
+  } catch (e) { error.value = e instanceof Error ? e.message : '导出快照失败' }
 }
 async function runImport() {
   if (!snapshot.value || (scope.value === 'selected' && !selected.value.length)) return
@@ -64,7 +73,7 @@ async function runImport() {
     if (!result.ok) throw new Error(result.error)
     report.value = result.data!
     emit('imported')
-  } catch(e) { error.value = String(e) }
+  } catch(e) { error.value = (e instanceof Error ? e.message : String(e)) || '导入失败' }
   finally { busy.value = false; emit('busy',false) }
 }
 function name(row: {fields: Record<string,unknown>}) { return String(row.fields['案件信息'] || row.fields['案件名称'] || Object.values(row.fields)[0] || '') }

@@ -43,6 +43,9 @@ const editingId = ref<string | null>(null)
 const editName = ref('')
 const editDescription = ref('')
 const saving = ref(false)
+/** 正在删除的领域 id：删除是唯一没有 busy 守卫的写操作，
+ *  连点两次会发两个 delete_area，第二个弹一个无意义的"领域不存在"。 */
+const removingId = ref<string | null>(null)
 
 async function load() {
   loading.value = true
@@ -55,6 +58,23 @@ async function load() {
 watch(visible, v => {
   if (v) void load()
 })
+
+/**
+ * 新建输入框的回车。
+ *
+ * IME 合成期间回车是"确认候选字"，不是"提交"：中文用户在这里选完字，
+ * Enter 一举建出一个半截拼音的领域。与 TasksView 的 `onChildEnter` 同一口径。
+ */
+function onCreateEnter(event: KeyboardEvent) {
+  if (event.isComposing) return
+  createArea()
+}
+
+/** 编辑行的回车。同上：合成期间放行。 */
+function onEditEnter(event: KeyboardEvent) {
+  if (event.isComposing) return
+  saveEdit()
+}
 
 async function createArea() {
   const name = newName.value.trim()
@@ -97,10 +117,15 @@ async function saveEdit() {
     return
   }
   saving.value = true
-  // 整组提交：后端 description/icon 非空即覆盖
+  // 整组提交：后端 `icon = ?3` 是直接赋值、没有 COALESCE（areas.rs:156-176），
+  // UpdateAreaInput 带 #[serde(default)]，少传一个键就是 None = 清空。
+  // 原实现只传 {name, description}，等于每次编辑都把 icon 抹成 NULL。
+  // 目前没有 UI 能写 icon 所以看不出损失，但契约上这是在丢数据。
+  const current = areas.value.find(a => a.id === editingId.value)
   const result = await casyContext.tasks.updateArea(editingId.value, {
     name,
     description: editDescription.value.trim() || null,
+    icon: current?.icon ?? null,
   })
   saving.value = false
   if (result.ok) {
@@ -114,7 +139,10 @@ async function saveEdit() {
 }
 
 async function removeArea(area: AreaRow) {
+  if (removingId.value) return
+  removingId.value = area.id
   const result = await casyContext.tasks.removeArea(area.id)
+  removingId.value = null
   if (result.ok) {
     ElMessage.success(`已删除领域「${area.name}」`)
     await load()
@@ -139,13 +167,13 @@ async function removeArea(area: AreaRow) {
         v-model="newName"
         placeholder="新领域名称（如：客户开发、专业进修）"
         size="default"
-        @keyup.enter="createArea"
+        @keyup.enter="onCreateEnter"
       />
       <el-input
         v-model="newDescription"
         placeholder="描述（可选）"
         size="default"
-        @keyup.enter="createArea"
+        @keyup.enter="onCreateEnter"
       />
       <el-button type="primary" :loading="creating" @click="createArea">
         <el-icon><Plus /></el-icon>
@@ -157,12 +185,12 @@ async function removeArea(area: AreaRow) {
     <div v-loading="loading" class="area-list ui-col ui-col--tight">
       <div v-for="area in areas" :key="area.id" class="area-row ui-row">
         <template v-if="editingId === area.id">
-          <el-input v-model="editName" size="small" @keyup.enter="saveEdit" />
+          <el-input v-model="editName" size="small" @keyup.enter="onEditEnter" />
           <el-input
             v-model="editDescription"
             size="small"
             placeholder="描述"
-            @keyup.enter="saveEdit"
+            @keyup.enter="onEditEnter"
           />
           <div class="row-actions ui-row">
             <el-button size="small" type="primary" :loading="saving" @click="saveEdit">
@@ -180,10 +208,10 @@ async function removeArea(area: AreaRow) {
             <span v-if="area.description" class="area-desc ui-truncate">{{ area.description }}</span>
           </div>
           <div class="row-actions ui-row">
-            <el-button size="small" text @click="startEdit(area)">
+            <el-button size="small" text :disabled="!!removingId" @click="startEdit(area)">
               <el-icon><Edit /></el-icon>
             </el-button>
-            <el-button size="small" text type="danger" @click="removeArea(area)">
+            <el-button size="small" text type="danger" :loading="removingId === area.id" :disabled="!!removingId" @click="removeArea(area)">
               <el-icon><Delete /></el-icon>
             </el-button>
           </div>

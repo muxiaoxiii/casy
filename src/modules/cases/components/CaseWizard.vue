@@ -1,8 +1,9 @@
 <script setup>
 import { ref, reactive, computed, watch } from 'vue'
 import { Close, Check, Back, Right, Plus, Delete, MagicStick } from '../../../shared/icons'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { casyContext } from '../../../core/plugin/context'
+import { confirmAction } from '../../../shared/composables/useConfirmAction'
 import { intakeSections, routeOptions, statusGroups, newIntake, setIntakeRoute, intakePayload, parseIntakeText } from './caseIntake'
 import ThirdPartiesEditor from './ThirdPartiesEditor.vue'
 import IntakeNodesEditor from './IntakeNodesEditor.vue'
@@ -26,9 +27,18 @@ const section = computed(() => sections[currentIndex.value])
 const relationTypes = [['cross_reference','关联案件'],['same_patent','同一专利'],['same_party','共同当事人'],['appeal_of','本案为关联案的二审 / 再审']]
 let searchVersion = 0
 
+// 修前这里有两处会抛，而这个 watch 是 immediate 的：抛出来没人接，
+// 整个向导挂载即崩，用户点"新建案件"只看到抽屉边框闪一下。
+//   1. `JSON.parse(JSON.stringify(props.initialCase))`——initialCase 里
+//      出现循环引用 / BigInt 时 stringify 直接抛；
+//   2. `await casyContext.cases.list(...)`——插件上下文里 cases 服务缺失时
+//      是 TypeError，同样没人接。
 watch(() => props.modelValue, async visible => {
   if (!visible) return
-  Object.assign(formData, newIntake(), JSON.parse(JSON.stringify(props.initialCase || {})))
+  let seeded = {}
+  try { seeded = JSON.parse(JSON.stringify(props.initialCase || {})) || {} }
+  catch { seeded = {} }
+  Object.assign(formData, newIntake(), seeded)
   baseline.value = JSON.stringify(formData)
   activeStep.value = 'basic'
   sourceText.value = ''
@@ -38,8 +48,16 @@ watch(() => props.modelValue, async visible => {
   relationType.value = 'cross_reference'
   searchVersion += 1
   searching.value = false
-  const result = await casyContext.cases.list({ perPage: 200 })
-  if (result.ok) suggestions.value = result.data.items
+  try {
+    const result = await casyContext.cases.list({ perPage: 200 })
+    // result.ok 为真但 data 缺失时（服务层 `if (result.ok && result.data)` 之后
+    // 原样返回 result，data 就是 undefined），原来直接 `.items` 会抛 TypeError。
+    if (result.ok) suggestions.value = Array.isArray(result.data?.items) ? result.data.items : []
+    else if (result.error) ElMessage.warning(`案件建议数据读取失败：${result.error}`)
+  } catch (e) {
+    // 建议数据只是下拉补全的候选，读不到不该拦住建案件，但要说出来
+    ElMessage.warning(`案件建议数据读取失败：${e instanceof Error ? e.message : '未知错误'}`)
+  }
 }, { immediate: true })
 function suggest(key, query, callback) {
   const values = [...new Set(suggestions.value.map(c => c[key]).filter(v => typeof v === 'string' && v))]
@@ -51,7 +69,11 @@ async function searchRelated(query) {
   try {
     const result = query.trim() ? await casyContext.cases.search(query.trim()) : await casyContext.cases.list({perPage:50})
     if (version === searchVersion) relatedOptions.value = result.ok ? (Array.isArray(result.data) ? result.data : result.data.items) : []
-  } finally { if (version === searchVersion) searching.value = false }
+    // 修前只有 try/finally：`result.ok === false` 时下拉静默变空，
+    // 用户以为"没有关联案件"，其实后端刚报过错。
+    else if (version === searchVersion && result.error) ElMessage.error(`关联案件检索失败：${result.error}`)
+  } catch (e) { if (version === searchVersion) ElMessage.error(`关联案件检索失败：${e instanceof Error ? e.message : '未知错误'}`) }
+  finally { if (version === searchVersion) searching.value = false }
 }
 function addRelated() {
   const selected = relatedOptions.value.find(c => c.id === relatedId.value)
@@ -63,7 +85,11 @@ function addRelated() {
 async function close(done) {
   if (saving.value) return
   if (JSON.stringify(formData) !== baseline.value) {
-    try { await ElMessageBox.confirm('关闭后，本次尚未保存的案件信息将被丢弃。','放弃录入？',{confirmButtonText:'放弃',cancelButtonText:'继续录入',type:'warning'}) } catch { return }
+    // 确认框没能打开时要点出来，否则"关闭"按钮看着像坏的。
+    if (!await confirmAction('关闭后，本次尚未保存的案件信息将被丢弃。', '放弃录入？', {
+      confirmButtonText: '放弃', cancelButtonText: '继续录入', type: 'warning',
+      failureHint: '放弃确认未能打开，请重试',
+    })) return
   }
   emit('update:modelValue',false)
   if (typeof done === 'function') done()
@@ -80,14 +106,17 @@ async function save() {
   if (saving.value) return
   error.value = ''
   let payload
-  try { payload = intakePayload(formData) } catch (e) { error.value = e.message; return }
+  // 修前 `error.value = e.message`：intakePayload 抛出的若不是 Error（或
+  // message 为空），error 就是 undefined，el-alert 一个标题字都不渲染，
+  // 点"创建案件"什么反应都没有。
+  try { payload = intakePayload(formData) } catch (e) { error.value = e?.message || String(e) || '表单数据无法解析，请检查录入内容'; return }
   saving.value = true
   try {
     const result = await props.submit(payload)
     if (!result?.ok) { error.value = result?.error || '保存失败，请重试'; return }
     baseline.value = JSON.stringify(formData)
     emit('update:modelValue',false)
-  } catch (e) { error.value = e.message || String(e) }
+  } catch (e) { error.value = e?.message || String(e) || '保存失败，请重试' }
   finally { saving.value = false }
 }
 </script>
@@ -135,7 +164,14 @@ header > div { min-width: 0; }
 h2 { margin: 0 0 6px; font-size: 20px; }
 .case-name { display: block; color: var(--c-text-secondary); font-size: 13px; overflow-wrap: anywhere; }
 nav { padding: 12px 20px; border-bottom: 1px solid var(--c-border); }
-nav button { background: transparent; border: 0; border-bottom: 2px solid transparent; padding: 10px 8px; color: var(--c-text-secondary); cursor: pointer; font: inherit; font-size: 13px; }
+nav button { background: transparent; border: 0; border-bottom: 2px solid transparent; padding: 10px 8px; color: var(--c-text-secondary); cursor: pointer; font: inherit; font-size: 13px;
+  /* 修前完全没有 transition：六个步骤签切换时下划线和字色是硬跳的，
+     和别处统一用 --motion-fast + --ease-out。 */
+  transition: color var(--motion-fast) var(--ease-out), border-bottom-color var(--motion-fast) var(--ease-out), font-weight var(--motion-fast) var(--ease-out);
+}
+nav button:hover:not(.active) { color: var(--c-text); }
+nav button:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: -2px; }
+nav button:active { transform: translateY(1px); }
 nav button.active { color: var(--el-color-primary); border-bottom-color: var(--el-color-primary); font-weight: 600; }
 .intake-body { flex: 1; min-height: 0; overflow-y: auto; padding: 20px 24px; scroll-padding-block: 24px; }
 .intake-body :deep(input), .intake-body :deep(textarea) { scroll-margin-block: 24px; }

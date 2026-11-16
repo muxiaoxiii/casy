@@ -14,14 +14,24 @@ const generalSaving = ref(false)
 // === 节假日配置 ===
 const holidaysLoading = ref(false)
 const holidaysSummary = ref(null)
+const holidaysError = ref('')
 const holidaysImporting = ref(false)
 
 async function loadHolidaysSummary() {
   holidaysLoading.value = true
-  const result = await casyContext.settings.holidaysSummary()
-  holidaysLoading.value = false
-  if (result.ok) {
-    holidaysSummary.value = result.data
+  holidaysError.value = ''
+  try {
+    const result = await casyContext.settings.holidaysSummary()
+    if (result.ok) {
+      holidaysSummary.value = result.data
+    } else {
+      // 失败必须留个痕迹：summary 留 null 时下面只显示"天数 0 / 空卡片"，
+      // 用户会以为节假日数据丢了，从而重复导入一份正常的 JSON。
+      holidaysSummary.value = null
+      holidaysError.value = result.error || '节假日数据读取失败'
+    }
+  } finally {
+    holidaysLoading.value = false
   }
 }
 
@@ -51,7 +61,7 @@ async function importHolidaysJson() {
 async function saveGeneralSettings() {
   if (generalSaving.value) return
   generalSaving.value = true
-  const result = await settingsStore.save(['theme', 'document_theme', 'quote_sources', 'language', 'caseFolderBase', 'workspace_sync'])
+  const result = await settingsStore.save(['theme', 'document_theme', 'quote_sources', 'language', 'caseFolderBase', 'workspace_sync', 'sticky_restore_on_launch'])
   generalSaving.value = false
   if (result.ok) {
     ElMessage.success('通用设置已保存')
@@ -136,6 +146,14 @@ onMounted(() => {
           </el-select>
         </el-form-item>
 
+        <el-form-item label="启动时恢复便签">
+          <el-switch v-model="settingsStore.sticky_restore_on_launch" active-value="true" inactive-value="false" aria-label="启动时恢复便签" />
+          <span class="field-hint">
+            打开后，下次启动 Casy 时会把上次还开着的便签窗口按原来的位置和置顶状态恢复。
+            默认关闭——Casy 退出后系统不会单独运行便签，需要时可以从「便签」页手动开窗。
+          </span>
+        </el-form-item>
+
         <WorkspaceSyncSettings />
         <el-form-item>
           <el-button type="primary" :loading="generalSaving" @click="saveGeneralSettings">保存设置</el-button>
@@ -153,6 +171,10 @@ onMounted(() => {
       </template>
 
       <p class="tip">管理中国法定节假日数据，用于期限引擎的工作日顺延计算。支持从 JSON 文件导入自定义节假日数据。</p>
+
+      <el-alert v-if="holidaysError" :title="holidaysError" type="error" :closable="false" show-icon style="margin-bottom: 12px">
+        <el-button size="small" text type="primary" @click="loadHolidaysSummary">重试</el-button>
+      </el-alert>
 
       <div v-if="holidaysSummary" class="holidays-summary">
         <el-descriptions :column="3" border size="small">

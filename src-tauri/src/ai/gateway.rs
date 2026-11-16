@@ -79,6 +79,13 @@ pub fn compute_current_entity_hash(
         "case" | "cases" => "cases",
         "knowledge" | "knowledge_item" | "knowledge_items" => "knowledge_items",
         "file" | "case_file" | "case_files" => "case_files",
+        // K-5：新增模块的提案目标实体。纯增量——白名单外的类型仍然 Err，
+        // 已有提案的 entity_type 取值不受影响。
+        "calendar_event" | "calendar_events" => "calendar_events",
+        "inbox_item" | "inbox_items" => "inbox_items",
+        "draft" | "drafts" => "drafts",
+        "summary" | "smart_summaries" => "smart_summaries",
+        "sticky_note" | "sticky_notes" => "sticky_notes",
         _ => return Err(anyhow!("Unsupported proposal entity type: {}", entity_type)),
     };
     let sql = format!("SELECT * FROM {} WHERE id = ?1", table);
@@ -291,10 +298,15 @@ pub fn validate_and_consume_token(
         return Err(anyhow!("Proposal was rejected by user"));
     }
     if proposal.status == "expired" || proposal.expires_at < now {
-        let _ = conn.execute(
+        // 记不记得到过期都不影响本次判定（上面已经要返回 Err 了），
+        // 但下次同一 token 会被当成 status='expired' 而不是"时间也过了"，
+        // 审计里两种说法不同，所以失败要留痕。
+        if let Err(e) = conn.execute(
             "UPDATE ai_proposals SET status = 'expired' WHERE id = ?1",
             params![proposal.id],
-        );
+        ) {
+            log::warn!("标记 AI 提案过期失败 (id={}): {e}", proposal.id);
+        }
         return Err(anyhow!("Authorization token has expired"));
     }
     if proposal.status != "approved" {

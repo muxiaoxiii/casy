@@ -29,6 +29,37 @@ pub struct CalendarJobCtx {
 // 数据结构
 // ============================================================
 
+/// 解析 `reminder_rules.channels`（TEXT 列里存的是 JSON 数组）。
+///
+/// 历史数据里存过**双重编码**的 JSON：前端送的是字符串、Rust 又 `to_string()`
+/// 了一次，落库变成 `"[\"local\"]"`（带引号的字符串）。直接
+/// `from_str::<Vec<String>>()` 解析这种值会失败，而调用方原来一律
+/// `unwrap_or_default()` 成空数组——结果是**规则永远不触发**，且界面上
+/// 通道复选框全是未勾选，用户还以为自己没配。
+/// 这里对两种形态都宽容：读路径自愈，不需要写迁移。
+fn parse_channels(raw: &str) -> Vec<String> {
+    if let Ok(list) = serde_json::from_str::<Vec<String>>(raw) {
+        return list;
+    }
+    if let Ok(inner) = serde_json::from_str::<String>(raw) {
+        if let Ok(list) = serde_json::from_str::<Vec<String>>(&inner) {
+            return list;
+        }
+    }
+    Vec::new()
+}
+
+/// 把前端传来的 channels 归一成 JSON 数组字符串。
+/// 前端与 AI 工具两条路径送来的形态不一致（数组 / 字符串），原来无条件
+/// `to_string()`：送字符串时会被再包一层引号，落库即双重编码。
+/// 与 `case_types` 一贯的 `as_str()` 处理对齐。
+fn channels_to_json(value: &serde_json::Value) -> String {
+    value
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| value.to_string())
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ReminderRule {
@@ -210,7 +241,7 @@ fn check_deadline_rules(
             );
 
             let level = compute_level(days_diff, false);
-            let channels: Vec<String> = serde_json::from_str(&rule.channels).unwrap_or_default();
+            let channels: Vec<String> = parse_channels(&rule.channels);
 
             for channel in &channels {
                 let cal_ctx = CalendarJobCtx {
@@ -249,7 +280,7 @@ fn check_procedure_deadline_rules(conn:&Connection,rule:&ReminderRule,today:Naiv
     if exists==0{return Ok(vec![]);}
     // Local reminders integrate without creating stale external calendar jobs when
     // an event is revised/retracted. Existing task/calendar delivery remains separate.
-    let channels:Vec<String>=serde_json::from_str(&rule.channels).unwrap_or_default();
+    let channels:Vec<String>=parse_channels(&rule.channels);
     if !channels.iter().any(|c|c=="local"||c=="system"){return Ok(vec![]);}
     let trigger=rule.trigger_value.unwrap_or(0);let mut result=vec![];
     for case in db::cases::active_cases(conn)? {
@@ -326,7 +357,7 @@ fn check_hearing_rules(
             );
 
             let level = compute_level(days_diff, false);
-            let channels: Vec<String> = serde_json::from_str(&rule.channels).unwrap_or_default();
+            let channels: Vec<String> = parse_channels(&rule.channels);
 
             for channel in &channels {
                 let sent:bool=conn.query_row("SELECT EXISTS(SELECT 1 FROM hearing_reminder_receipts WHERE hearing_id=?1 AND due_snapshot=?2 AND rule_id=?3 AND channel=?4)",params![hearing_id,hearing_date_str,rule.id,channel],|r|r.get(0))?;
@@ -421,7 +452,7 @@ fn check_task_rules(
             );
 
             let level = compute_level(days_diff, rule.trigger_type == "task_overdue");
-            let channels: Vec<String> = serde_json::from_str(&rule.channels).unwrap_or_default();
+            let channels: Vec<String> = parse_channels(&rule.channels);
 
             for channel in &channels {
                 let cal_ctx = CalendarJobCtx {
@@ -1184,43 +1215,52 @@ pub async fn list_reminder_rules() -> Result<Vec<ReminderRule>, String> {
     .await
 }
 
+/// 落库一条提醒规则。抽出来是为了能对"写进 channels 列的到底是什么"做端到端断言——
+/// 只测 channels_to_json 这个纯函数证明不了接线用的是它。
+fn create_reminder_rule_inner(
+    conn: &rusqlite::Connection,
+    data: &serde_json::Value,
+) -> anyhow::Result<ReminderRule> {
+    let id = data["id"]
+        .as_str()
+        .map(|s| s.to_string())
+        .unwrap_or_else(db::new_id);
+
+    let channels = channels_to_json(&data["channels"]);
+
+    conn.execute(
+        "INSERT INTO reminder_rules (id, name, trigger_type, trigger_value, channels, message_template, case_types, enabled)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            id,
+            data["name"].as_str().unwrap_or(""),
+            data["triggerType"].as_str().unwrap_or("deadline_before"),
+            data["triggerValue"].as_i64(),
+            channels,
+            data["messageTemplate"].as_str(),
+            data["caseTypes"].as_str(),
+            data["enabled"].as_i64().unwrap_or(1) as i32,
+        ],
+    )?;
+
+    Ok(ReminderRule {
+        id,
+        name: data["name"].as_str().unwrap_or("").to_string(),
+        trigger_type: data["triggerType"].as_str().unwrap_or("deadline_before").to_string(),
+        trigger_value: data["triggerValue"].as_i64(),
+        channels,
+        message_template: data["messageTemplate"].as_str().map(|s| s.to_string()),
+        case_types: data["caseTypes"].as_str().map(|s| s.to_string()),
+        enabled: data["enabled"].as_i64().unwrap_or(1) != 0,
+        created_at: Some(db::now_local()),
+    })
+}
+
 #[tauri::command]
 pub async fn create_reminder_rule(data: serde_json::Value) -> Result<ReminderRule, String> {
     run_blocking(move || {
         let conn = db::open_db()?;
-        let id = data["id"]
-            .as_str()
-            .map(|s| s.to_string())
-            .unwrap_or_else(db::new_id);
-
-        let channels = data["channels"].to_string();
-
-        conn.execute(
-            "INSERT INTO reminder_rules (id, name, trigger_type, trigger_value, channels, message_template, case_types, enabled)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                id,
-                data["name"].as_str().unwrap_or(""),
-                data["triggerType"].as_str().unwrap_or("deadline_before"),
-                data["triggerValue"].as_i64(),
-                channels,
-                data["messageTemplate"].as_str(),
-                data["caseTypes"].as_str(),
-                data["enabled"].as_i64().unwrap_or(1) as i32,
-            ],
-        )?;
-
-        Ok(ReminderRule {
-            id,
-            name: data["name"].as_str().unwrap_or("").to_string(),
-            trigger_type: data["triggerType"].as_str().unwrap_or("deadline_before").to_string(),
-            trigger_value: data["triggerValue"].as_i64(),
-            channels,
-            message_template: data["messageTemplate"].as_str().map(|s| s.to_string()),
-            case_types: data["caseTypes"].as_str().map(|s| s.to_string()),
-            enabled: data["enabled"].as_i64().unwrap_or(1) != 0,
-            created_at: Some(db::now_local()),
-        })
+        create_reminder_rule_inner(&conn, &data)
     })
     .await
 }
@@ -1229,7 +1269,7 @@ pub async fn create_reminder_rule(data: serde_json::Value) -> Result<ReminderRul
 pub async fn update_reminder_rule(id: String, data: serde_json::Value) -> Result<(), String> {
     run_blocking(move || {
         let conn = db::open_db()?;
-        let channels = data["channels"].to_string();
+        let channels = channels_to_json(&data["channels"]);
 
         conn.execute(
             "UPDATE reminder_rules SET name = ?1, trigger_type = ?2, trigger_value = ?3,
@@ -1742,6 +1782,67 @@ fn push_inbox_notification(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 回归测试：前端曾经送 `channels: JSON.stringify([...])`（字符串），
+    /// Rust 又 `data["channels"].to_string()` 包了一层，落库成 `"[\"local\"]"`。
+    /// 引擎 `from_str::<Vec<String>>()` 解析不了它，`unwrap_or_default()` 成空数组
+    /// ——**用户建的每一条提醒规则都不触发**，且界面上通道全是未勾选，
+    /// 于是保存时又被"请至少选择一个提醒通道"挡住，规则改都改不动。
+    #[test]
+    fn channels_survive_both_wire_shapes_end_to_end() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::db::schema::SCHEMA_SQL).unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+        crate::db::schema::run_migrations(&conn, 1).unwrap();
+
+        // 数组形态（前端现在送的）与字符串形态（AI 工具 reminder-plugin 仍在送的）
+        for (label, channels, expected) in [
+            ("array", serde_json::json!(["local", "system"]), r#"["local","system"]"#),
+            ("string", serde_json::json!(r#"["local"]"#), r#"["local"]"#),
+        ] {
+            let data = serde_json::json!({
+                "name": format!("规则-{label}"),
+                "triggerType": "deadline_before",
+                "triggerValue": 7,
+                "channels": channels,
+                "messageTemplate": null,
+                "caseTypes": null,
+                "enabled": 1,
+            });
+            let created = create_reminder_rule_inner(&conn, &data).unwrap();
+
+            // 断言落在 channels 列里的**原始字符串**。不能只断言 parse_channels 的结果：
+            // 读路径现在对双重编码也宽容，那会把写路径的回归掩盖过去。而前端
+            // parseChannels 只做 JSON.parse + Array.isArray，双重编码的值
+            // 在界面上照样显示成"一个通道都没选"。
+            let stored: String = conn
+                .query_row(
+                    "SELECT channels FROM reminder_rules WHERE id = ?1",
+                    [&created.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored, expected, "{label} 形态：列里必须是单层编码的 JSON 数组");
+            assert_eq!(stored, created.channels, "{label} 形态：DTO 与库里一致");
+            assert_eq!(parse_channels(&stored).len(), if label == "array" { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn parse_channels_accepts_legacy_double_encoded_rows() {
+        // 旧代码写进去的值就是 `data["channels"].to_string()`：前端送字符串时
+        // 它会被再包一层引号。这里原样复现那个表达式，读路径必须自愈，
+        // 否则老规则永远不触发、界面上通道也全是未勾选。
+        let legacy = serde_json::json!(r#"["local"]"#).to_string();
+        assert_ne!(legacy, r#"["local"]"#, "旧代码确实写了双重编码的值");
+        assert_eq!(parse_channels(&legacy), vec!["local".to_string()]);
+
+        // 正常值与垃圾值都不能 panic
+        assert_eq!(parse_channels(r#"["local","system"]"#), vec!["local".to_string(), "system".to_string()]);
+        assert_eq!(parse_channels("[]"), Vec::<String>::new());
+        assert_eq!(parse_channels("not json"), Vec::<String>::new());
+        assert_eq!(parse_channels(""), Vec::<String>::new());
+    }
 
     #[test]
     fn test_build_feishu_card_message() {

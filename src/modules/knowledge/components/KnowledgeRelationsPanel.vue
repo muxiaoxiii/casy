@@ -9,18 +9,30 @@ const props = defineProps({ note: { type: Object, default: null }, notes: { type
 const emit = defineEmits(['navigate'])
 const outgoing = ref([])
 const loading = ref(false)
+const loadError = ref('')
 const targetId = ref('')
 const backlinksRef = ref(null)
+let loadSeq = 0
 
 const candidates = computed(() => props.notes.filter(item => item.id !== props.note?.id && item.blockType !== 'block'))
 const titleMap = computed(() => Object.fromEntries(props.notes.map(item => [item.id, item.title || '无标题笔记'])))
 
 async function load() {
-  if (!props.note?.id) { outgoing.value = []; return }
+  const request = ++loadSeq
+  if (!props.note?.id) { outgoing.value = []; loadError.value = ''; loading.value = false; return }
   loading.value = true
-  const result = await tauriCallSafe('list_links_for', { sourceType: 'knowledge', sourceId: props.note.id }, { silent: true })
-  outgoing.value = result.ok && Array.isArray(result.data) ? result.data.filter(item => item.targetType === 'knowledge') : []
+  const result = await tauriCallSafe('list_links_for', { sourceType: 'knowledge', sourceId: props.note.id })
+  if (request !== loadSeq) return
   loading.value = false
+  // 失败和"没有关联"必须分开：原来的写法把两者都渲染成
+  // "在正文输入 [[笔记标题]]，或手动添加关联。"，用户会以为自己的双链没生效。
+  if (result.ok) {
+    loadError.value = ''
+    outgoing.value = Array.isArray(result.data) ? result.data.filter(item => item.targetType === 'knowledge') : []
+  } else {
+    outgoing.value = []
+    loadError.value = result.error || '关联读取失败'
+  }
 }
 
 async function addRelation() {
@@ -41,6 +53,7 @@ async function remove(link) {
   const result = await tauriCallSafe('remove_link', { id: link.id })
   if (!result.ok) return ElMessage.error(result.error || '解除关联失败')
   await load()
+  backlinksRef.value?.reload?.()
 }
 
 watch(() => props.note?.id, load, { immediate: true })
@@ -57,12 +70,13 @@ defineExpose({ reload: async () => { await load(); backlinksRef.value?.reload?.(
       <el-button :icon="Plus" size="small" :disabled="!targetId" @click="addRelation" />
     </div>
     <div v-loading="loading" class="outgoing-list">
-      <button v-for="link in outgoing" :key="link.id" class="relation-item" @click="emit('navigate', link.targetId)">
+      <el-alert v-if="loadError" :title="loadError" type="error" :closable="false"><el-button text @click="load">重试</el-button></el-alert>
+      <button v-else-if="outgoing.length" v-for="link in outgoing" :key="link.id" class="relation-item" @click="emit('navigate', link.targetId)">
         <span class="relation-kind">{{ link.anchor?.startsWith('wiki:') ? '[[]]' : link.anchor === 'pageindex:structure' ? '结构' : '关联' }}</span>
         <span class="relation-name">{{ link.targetTitle || titleMap[link.targetId] || link.label }}</span>
         <el-icon @click.stop="remove(link)"><Delete /></el-icon>
       </button>
-      <div v-if="!loading && !outgoing.length" class="empty">在正文输入 <code>[[笔记标题]]</code>，或手动添加关联。</div>
+      <div v-else-if="!loading && !loadError" class="empty">在正文输入 <code>[[笔记标题]]</code>，或手动添加关联。</div>
     </div>
     <BacklinksPanel ref="backlinksRef" target-type="knowledge" :target-id="note?.id" />
   </div>

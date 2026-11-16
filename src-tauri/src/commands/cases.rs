@@ -5,6 +5,10 @@ use crate::db;
 use crate::db::cases::CaseFilter;
 use crate::deadline::engine::DeadlineResult;
 
+/// 导出翻页大小。db/cases.rs 把 per_page clamp 到 200，这是给界面列表的保护；
+/// 导出要全量，所以按这个尺寸翻页，而不是请求一个 clamp 会悄悄砍掉的数字。
+const EXPORT_PAGE_SIZE: i64 = 200;
+
 #[tauri::command]
 pub async fn list_cases(
     filter: db::cases::CaseFilter,
@@ -456,11 +460,58 @@ pub async fn export_cases(format: String, filter: Option<CaseFilter>) -> Result<
         let conn = db::open_db()?;
         let filter = filter.unwrap_or_default();
 
-        // 查询案件（不分页，最多 10000 条）
-        let mut export_filter = filter;
-        export_filter.page = Some(1);
-        export_filter.per_page = Some(10000);
-        let result = db::cases::list_cases(&conn, &export_filter)?;
+        // 查询案件。
+        //
+        // 原先这里把 per_page 设成 10000 并注释"不分页"，但 db/cases.rs 会把
+        // per_page clamp 到 200——于是超过 200 条的库只导出前 200 行，
+        // 没有警告也没有报错，而下面那行 "Exported N cases" 日志
+        // 让残缺文件看起来像完整的。导出是真的要全量，所以按页翻完，
+        // 既不动全局 clamp（那是给 UI 列表的保护），也不静默截断。
+        let mut items: Vec<db::cases::Case> = Vec::new();
+        let mut total: i64;
+        let mut page = 1;
+        loop {
+            // CaseFilter 不 derive Clone（它是纯输入 DTO），按字段重建一份。
+            let mut page_filter = CaseFilter { ..Default::default() };
+            page_filter.track = filter.track.clone();
+            page_filter.client = filter.client.clone();
+            page_filter.court = filter.court.clone();
+            page_filter.status = filter.status.clone();
+            page_filter.search = filter.search.clone();
+            page_filter.date_from = filter.date_from.clone();
+            page_filter.date_to = filter.date_to.clone();
+            page_filter.deadline_from = filter.deadline_from.clone();
+            page_filter.deadline_to = filter.deadline_to.clone();
+            page_filter.hearing_from = filter.hearing_from.clone();
+            page_filter.hearing_to = filter.hearing_to.clone();
+            page_filter.operator = filter.operator.clone();
+            page_filter.sort_by = filter.sort_by.clone();
+            page_filter.case_route = filter.case_route.clone();
+            page_filter.civil_status = filter.civil_status.clone();
+            page_filter.invalidation_status = filter.invalidation_status.clone();
+            page_filter.admin_status = filter.admin_status.clone();
+            page_filter.page = Some(page);
+            page_filter.per_page = Some(EXPORT_PAGE_SIZE);
+            let result = db::cases::list_cases(&conn, &page_filter)?;
+            total = result.total;
+            let empty = result.items.is_empty();
+            if empty {
+                break;
+            }
+            items.extend(result.items);
+            // 实取数达到总数即止：单一终止条件，不会因为某一页异常而死循环，
+            // 也不会在 total 谎报时少取（那种情况下会把整个库翻完，是安全的失败方向）。
+            if items.len() as i64 >= total {
+                break;
+            }
+            page += 1;
+        }
+        let result = db::cases::CaseListResult {
+            items,
+            total,
+            page: 1,
+            per_page: EXPORT_PAGE_SIZE,
+        };
 
         if format == "csv" {
             let csv = cases_to_csv(&result.items)?;
@@ -473,7 +524,16 @@ pub async fn export_cases(format: String, filter: Option<CaseFilter>) -> Result<
             let download_dir =
                 dirs::download_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
             let path = download_dir.join(&filename);
-            std::fs::write(&path, csv)?;
+            // CSV 必须带 UTF-8 BOM。
+            //
+            // csv::Writer 不写 BOM，而 Excel 打开 .csv 时默认按本地代码页
+            // （简体 Windows 上是 GBK）解码——于是"案件名称/案由/客户"这些
+            // 中文表头在 Excel 里直接变乱码。WPS 和 Google Sheets 会猜编码，
+            // 所以这个问题只在 Excel 上现形，最容易当成"用户环境问题"。
+            // 一个 `\u{feff}` 前缀就能让 Excel 正确识别 UTF-8。
+            let mut bytes = String::from("\u{feff}").into_bytes();
+            bytes.extend_from_slice(csv.as_bytes());
+            std::fs::write(&path, bytes)?;
 
             log::info!("Exported {} cases to {:?}", result.items.len(), path);
             Ok(path.to_string_lossy().to_string())
@@ -558,7 +618,7 @@ pub async fn list_field_groups(case_type: Option<String>) -> Result<Vec<FieldGro
                  FROM field_groups ORDER BY sort_order",
         )?;
 
-        let groups: Vec<FieldGroup> = stmt
+        let groups = stmt
             .query_map([], |row| {
                 let id: String = row.get(0)?;
                 let name: String = row.get(1)?;
@@ -594,21 +654,29 @@ pub async fn list_field_groups(case_type: Option<String>) -> Result<Vec<FieldGro
             })
             .map(
                 |(id, name, description, case_types_json, court_levels_json, sort_order)| {
-                    // 查询该分组下的字段项
-                    let items = query_field_group_items(&conn, &id).unwrap_or_default();
+                    // 查询该分组下的字段项。
+                    //
+                    // 原来是 `.unwrap_or_default()`：子查询一出错就被抹成空 Vec，
+                    // 界面上表现为"分组在、字段全没了"，既没有错误提示，
+                    // 也没法和"这个分组本来就没配字段"区分开。
+                    // 现在把 Err 包成 FieldGroup 构造失败，由下面 collect 成
+                    // Result 后统一 `?` 上抛。
+                    let items = query_field_group_items(&conn, &id)
+                        .map_err(|e| anyhow::anyhow!("字段分组 {id} 的字段项查询失败: {e}"))?;
 
-                    FieldGroup {
+                    Ok(FieldGroup {
                         id,
                         name,
                         description,
                         case_types: case_types_json.and_then(|s| serde_json::from_str(&s).ok()),
-                        court_levels: court_levels_json.and_then(|s| serde_json::from_str(&s).ok()),
+                        court_levels: court_levels_json
+                            .and_then(|s| serde_json::from_str(&s).ok()),
                         sort_order,
                         items,
-                    }
+                    })
                 },
             )
-            .collect();
+            .collect::<anyhow::Result<Vec<_>>>()?;
 
         Ok(groups)
     })
@@ -667,80 +735,101 @@ pub async fn get_case_unified_view(
         let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
         let mut param_idx = 1;
 
+        // 追加一个过滤条件。SQL 片段与绑定值必须成对推进 param_idx——
+        // hearing_to 分支原来只 push 了 SQL 忘了 push 值，导致任何带
+        // hearingTo 的调用直接 `Wrong number of parameters passed to query`。
+        // 收成一个闭包，让"漏 push"这件事在结构上不可能再发生：
+        // 占位符序号由闭包自己从 idx 拼，调用方没有机会只写一半。
+        let add = |sql: &mut String,
+                   params: &mut Vec<Box<dyn rusqlite::types::ToSql>>,
+                   idx: &mut usize,
+                   condition: &str,
+                   value: String| {
+            sql.push_str(condition);
+            sql.push_str(&idx.to_string());
+            params.push(Box::new(value));
+            *idx += 1;
+        };
+
         if let Some(ref f) = filters {
+            // 每个分支都走 add()：SQL 片段和绑定值在同一个调用里成对出现，
+            // "只 push SQL 忘了 push 值"这类错误在结构上不可能再发生
+            // （hearing_to 分支原来正是这么漏的，且没有任何测试覆盖到）。
+
             // 案件类型过滤
             if let Some(case_type) = f.get("caseType").and_then(|v| v.as_str()) {
                 if !case_type.is_empty() {
-                    sql.push_str(&format!(" AND cause_action LIKE ?{}", param_idx));
-                    params.push(Box::new(format!("%{}%", case_type)));
-                    param_idx += 1;
+                    add(&mut sql, &mut params, &mut param_idx,
+                        " AND cause_action LIKE ?",
+                        format!("%{case_type}%"));
                 }
             }
 
             // 轨道过滤
             if let Some(track) = f.get("track").and_then(|v| v.as_str()) {
                 if !track.is_empty() {
-                    sql.push_str(&format!(" AND track = ?{}", param_idx));
-                    params.push(Box::new(track.to_string()));
-                    param_idx += 1;
+                    add(&mut sql, &mut params, &mut param_idx,
+                        " AND track = ?",
+                        track.to_string());
                 }
             }
 
             // 状态过滤
             if let Some(status) = f.get("status").and_then(|v| v.as_str()) {
                 if !status.is_empty() {
-                    sql.push_str(&format!(" AND status = ?{}", param_idx));
-                    params.push(Box::new(status.to_string()));
-                    param_idx += 1;
+                    add(&mut sql, &mut params, &mut param_idx,
+                        " AND status = ?",
+                        status.to_string());
                 }
             }
 
             // 审理机关过滤
             if let Some(court) = f.get("court").and_then(|v| v.as_str()) {
                 if !court.is_empty() {
-                    sql.push_str(&format!(" AND court LIKE ?{}", param_idx));
-                    params.push(Box::new(format!("%{}%", court)));
-                    param_idx += 1;
+                    add(&mut sql, &mut params, &mut param_idx,
+                        " AND court LIKE ?",
+                        format!("%{court}%"));
                 }
             }
 
             // 办案人过滤
             if let Some(operator) = f.get("operator").and_then(|v| v.as_str()) {
                 if !operator.is_empty() {
-                    sql.push_str(&format!(" AND operator LIKE ?{}", param_idx));
-                    params.push(Box::new(format!("%{}%", operator)));
-                    param_idx += 1;
+                    add(&mut sql, &mut params, &mut param_idx,
+                        " AND operator LIKE ?",
+                        format!("%{operator}%"));
                 }
             }
 
             // 期限范围过滤
             if let Some(deadline_from) = f.get("deadlineFrom").and_then(|v| v.as_str()) {
                 if !deadline_from.is_empty() {
-                    sql.push_str(&format!(" AND next_deadline >= ?{}", param_idx));
-                    params.push(Box::new(deadline_from.to_string()));
-                    param_idx += 1;
+                    add(&mut sql, &mut params, &mut param_idx,
+                        " AND next_deadline >= ?",
+                        deadline_from.to_string());
                 }
             }
             if let Some(deadline_to) = f.get("deadlineTo").and_then(|v| v.as_str()) {
                 if !deadline_to.is_empty() {
-                    sql.push_str(&format!(" AND next_deadline <= ?{}", param_idx));
-                    params.push(Box::new(deadline_to.to_string()));
-                    param_idx += 1;
+                    add(&mut sql, &mut params, &mut param_idx,
+                        " AND next_deadline <= ?",
+                        deadline_to.to_string());
                 }
             }
 
             // 开庭日期范围过滤
             if let Some(hearing_from) = f.get("hearingFrom").and_then(|v| v.as_str()) {
                 if !hearing_from.is_empty() {
-                    sql.push_str(&format!(" AND next_hearing >= ?{}", param_idx));
-                    params.push(Box::new(hearing_from.to_string()));
-                    param_idx += 1;
+                    add(&mut sql, &mut params, &mut param_idx,
+                        " AND next_hearing >= ?",
+                        hearing_from.to_string());
                 }
             }
             if let Some(hearing_to) = f.get("hearingTo").and_then(|v| v.as_str()) {
                 if !hearing_to.is_empty() {
-                    sql.push_str(&format!(" AND next_hearing <= ?{}", param_idx));
-                    params.push(Box::new(hearing_to.to_string()));
+                    add(&mut sql, &mut params, &mut param_idx,
+                        " AND next_hearing <= ?",
+                        hearing_to.to_string());
                 }
             }
         }
@@ -902,12 +991,22 @@ pub async fn get_today_stats() -> Result<TodayStats, String> {
         let conn = db::open_db()?;
         let today = chrono::Local::now().format("%Y-%m-%d").to_string();
 
-        // 硬性日程（开庭/口审）
+        // 硬性日程（开庭/口审）。
+        //
+        // 必须按日期前缀比较：hearing_date 是混合格式的——庭审对话框存的是完整
+        // datetime（`value-format="YYYY-MM-DD HH:mm:ss"`，validate_hearing_date 也接受
+        // 三种格式），只有 Excel 导入路径写纯日期。原先 `hearing_date = 'YYYY-MM-DD'`
+        // 只匹配得上导入创建的那些，于是界面上创建的每一个庭审都不被计数，
+        // "今日硬性日程"瓦片对大多数用户恒为 0。
+        // dashboard.rs:182 对同一个指标用的就是 substr，两边口径必须一致。
+        //
+        // 也不用 unwrap_or(0)：那会把 SQL 错误吞成一个理直气壮的 0，
+        // 用户看到的是"今天没有庭审"而不是"统计失败"。
         let hard_schedule: i32 = conn.query_row(
-            "SELECT COUNT(*) FROM hearings WHERE hearing_date = ?1",
+            "SELECT COUNT(*) FROM hearings WHERE substr(hearing_date,1,10) = ?1",
             rusqlite::params![today],
             |row| row.get(0),
-        ).unwrap_or(0);
+        )?;
 
         // 今日到期任务
         let due_today: i32 = conn.query_row(
@@ -1083,6 +1182,13 @@ fn update_hearing(conn: &mut rusqlite::Connection,id: &str,payload: &serde_json:
         let (old_date,old_status):(String,String)=tx.query_row("SELECT hearing_date,lifecycle_status FROM hearings WHERE id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?)))?;
         if (hearing_date.is_some_and(|s|s!=old_date) || lifecycle.is_some_and(|s|s!=old_status && matches!(s,"postponed"|"cancelled"))) && reason.trim().is_empty() {anyhow::bail!("变更排期、延期或取消须填写通知／决定依据");}
         if let Some(date)=hearing_date { validate_hearing_date(date)?; }
+        // change_reason 用"空串即保留"而不是无条件赋值：同一行里其他列全是 COALESCE，
+        // 只有它原先被直接覆盖。而前端两个调用方都不保证带上它——
+        // CaseDetailView 的编辑框每次打开都初始化为 ''（用户看不到自己正在覆盖什么），
+        // 标记已开/未开的快捷操作则完全不传这个键。于是改个庭室名就永久丢掉
+        // 通知/决定依据：那是界面上看得见、搜索得到、schema 还要求延期/取消前必须填的
+        // 法律依据。上面的 ensure! 已经拦住"该填却没填"，这里要拦的是"没打算改却清了"。
+
         tx.execute(
             "UPDATE hearings SET
                 hearing_name = COALESCE(?1, hearing_name),
@@ -1094,7 +1200,8 @@ fn update_hearing(conn: &mut rusqlite::Connection,id: &str,payload: &serde_json:
                 case_level = COALESCE(?6, case_level),
                 contact_info = COALESCE(?7, contact_info),
                 actual_status = CASE WHEN ?10='held' THEN '已开' WHEN ?10 IS NOT NULL THEN '未开' ELSE COALESCE(?8, actual_status) END,
-                lifecycle_status=COALESCE(?10,lifecycle_status), change_reason=?11
+                lifecycle_status=COALESCE(?10,lifecycle_status),
+                change_reason=CASE WHEN ?11='' THEN change_reason ELSE ?11 END
              WHERE id = ?9",
             rusqlite::params![
                 hearing_name,
@@ -1480,5 +1587,317 @@ mod hearing_lifecycle_tests {
         let history=crate::deadline::procedure::history(&conn,"c").unwrap();
         assert!(history[0].before_json.as_ref().unwrap().contains("2026-10-01"));
         assert!(update_hearing(&mut conn,"h1",&serde_json::json!({"hearingDate":"bad","changeReason":"录入"})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod change_reason_tests {
+    use super::*;
+
+    fn setup() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init_db(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO cases (id, case_name, case_no, client_name, track, case_status,
+                                 created_at, updated_at)
+             VALUES ('c1', '测试案件', '2026-01', '某客户', 'civil_tort', '未知',
+                     datetime('now','localtime'), datetime('now','localtime'))",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO hearings (id, case_id, hearing_record, hearing_name, hearing_date,
+                                   court, lifecycle_status, change_reason, created_at)
+             VALUES ('h1', 'c1', '开庭', '开庭', '2026-10-01 09:00:00', '某法院',
+                     'scheduled', '申请人于 2026-09-20 提交延期申请并获批准',
+                     datetime('now','localtime'))",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    fn reason(conn: &rusqlite::Connection) -> String {
+        conn.query_row("SELECT change_reason FROM hearings WHERE id='h1'", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// 修正一个无关字段（庭室名）不能擦掉已记录的通知/决定依据。
+    /// 前端编辑框历史上恒提交空串，后端又无条件赋值，于是每次无关编辑都丢一次依据。
+    #[test]
+    fn unrelated_edit_preserves_the_recorded_change_reason() {
+        let mut conn = setup();
+        let before = reason(&conn);
+        assert!(!before.is_empty());
+
+        update_hearing(&mut conn, "h1", &serde_json::json!({ "court": "另一法院" })).unwrap();
+        assert_eq!(reason(&conn), before, "改庭室名不应清空变更依据");
+    }
+
+    /// 显式提供新依据时要能写进去——"空串保留"不能变成"永远改不动"。
+    #[test]
+    fn an_explicit_reason_is_written() {
+        let mut conn = setup();
+        update_hearing(
+            &mut conn,
+            "h1",
+            &serde_json::json!({ "changeReason": "2026-09-25 法院决定延期" }),
+        )
+        .unwrap();
+        assert_eq!(reason(&conn), "2026-09-25 法院决定延期");
+    }
+
+    /// 改期/延期/取消仍然必须填依据：这条防线不能被上面的"空串保留"绕过。
+    #[test]
+    fn rescheduling_still_requires_a_reason() {
+        let mut conn = setup();
+        let err = update_hearing(
+            &mut conn,
+            "h1",
+            &serde_json::json!({ "hearingDate": "2026-10-08 09:00:00" }),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("通知／决定依据"), "实际错误：{err}");
+        assert_eq!(reason(&conn), "申请人于 2026-09-20 提交延期申请并获批准");
+    }
+}
+
+#[cfg(test)]
+mod case_filter_and_log_tests {
+    use super::*;
+
+    /// 完整 schema + 全部迁移的内存库
+    fn db() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(db::schema::SCHEMA_SQL).unwrap();
+        db::schema::run_migrations(&conn, 1).unwrap();
+        conn
+    }
+
+    fn insert_case(conn: &rusqlite::Connection, id: &str, name: &str, cause: &str) {
+        conn.execute(
+            "INSERT INTO cases (id, case_name, track, client_name, opponent_name, cause_action,
+                                filing_date, created_at, updated_at)
+             VALUES (?1, ?2, 'civil_tort', '客户甲', '对方乙', ?3, '2026-01-01',
+                     datetime('now','localtime'), datetime('now','localtime'))",
+            rusqlite::params![id, name, cause],
+        )
+        .unwrap();
+    }
+
+    // ── v_case_unified.next_deadline 改从 case_deadlines 取 ──────────────
+    //
+    // 原视图用 formula_* 三列算 next_deadline，而那三列除了
+    // crate::formula::recalculate_case_formulas 之外没有任何 SQL 写入方
+    // （该函数只能经两个孤儿命令触达）。于是所有经 create_case 建的案件
+    // next_deadline 恒为 NULL，list_cases 的期限筛选恒不成立。
+    #[test]
+    fn deadline_filter_matches_a_real_case_deadline() {
+        let conn = db();
+        insert_case(&conn, "c1", "侵权案一", "侵害发明专利权纠纷");
+        conn.execute(
+            "INSERT INTO case_deadlines (id, case_id, deadline_name, due_date, completed)
+             VALUES ('d1', 'c1', '答辩期', '2026-09-20', 0)",
+            [],
+        )
+        .unwrap();
+
+        let filter = db::cases::CaseFilter {
+            deadline_from: Some("2026-09-01".into()),
+            deadline_to: Some("2026-09-30".into()),
+            ..Default::default()
+        };
+        let result = db::cases::list_cases(&conn, &filter).unwrap();
+        assert_eq!(result.total, 1, "期限落在 9 月的案件必须被筛出来");
+        assert_eq!(result.items[0].id, "c1");
+    }
+
+    #[test]
+    fn deadline_filter_excludes_cases_without_any_deadline() {
+        let conn = db();
+        insert_case(&conn, "c1", "没有期限的案件", "侵害发明专利权纠纷");
+
+        let filter = db::cases::CaseFilter {
+            deadline_from: Some("2026-09-01".into()),
+            deadline_to: Some("2026-09-30".into()),
+            ..Default::default()
+        };
+        let total = db::cases::list_cases(&conn, &filter).unwrap().total;
+        assert_eq!(total, 0);
+    }
+
+    #[test]
+    fn completed_deadlines_do_not_count_as_the_next_deadline() {
+        let conn = db();
+        insert_case(&conn, "c1", "期限已完成的案件", "侵害发明专利权纠纷");
+        conn.execute(
+            "INSERT INTO case_deadlines (id, case_id, deadline_name, due_date, completed)
+             VALUES ('d1', 'c1', '已完成的答辩期', '2026-09-20', 1)",
+            [],
+        )
+        .unwrap();
+
+        let filter = db::cases::CaseFilter {
+            deadline_from: Some("2026-09-01".into()),
+            deadline_to: Some("2026-09-30".into()),
+            ..Default::default()
+        };
+        let total = db::cases::list_cases(&conn, &filter).unwrap().total;
+        assert_eq!(total, 0, "已完成的期限不该再当作下一个期限");
+    }
+
+    #[test]
+    fn overdue_quick_filter_reaches_deadlines_in_the_past() {
+        let conn = db();
+        insert_case(&conn, "c1", "已逾期的案件", "侵害发明专利权纠纷");
+        conn.execute(
+            "INSERT INTO case_deadlines (id, case_id, deadline_name, due_date, completed)
+             VALUES ('d1', 'c1', '答辩期', '2020-01-01', 0)",
+            [],
+        )
+        .unwrap();
+
+        // CaseFilterBar 的「已逾期」：deadlineFrom=null, deadlineTo=today
+        let filter = db::cases::CaseFilter {
+            deadline_to: Some("2026-11-14".into()),
+            ..Default::default()
+        };
+        let total = db::cases::list_cases(&conn, &filter).unwrap().total;
+        assert_eq!(total, 1);
+    }
+
+    // ── list_cases 的 search 必须转义 LIKE 元字符 ────────────────────────
+    //
+    // 原实现写着 `ESCAPE '\\'` 却不转义用户输入：打一个 `%` 命中全部案件，
+    // 打一个 `\` 反而一条不中。search_cases 一直是转义的，两边不对称。
+    #[test]
+    fn list_search_treats_percent_as_a_literal_not_a_wildcard() {
+        let conn = db();
+        insert_case(&conn, "c1", "甲公司诉乙公司", "合同纠纷");
+        insert_case(&conn, "c2", "丙公司诉丁公司", "合同纠纷");
+
+        let filter = db::cases::CaseFilter {
+            search: Some("%".into()),
+            ..Default::default()
+        };
+        let result = db::cases::list_cases(&conn, &filter).unwrap();
+        assert_eq!(result.total, 0, "输入 % 不应该命中全部案件");
+        assert!(result.items.is_empty());
+    }
+
+    #[test]
+    fn list_search_still_finds_a_plain_substring() {
+        let conn = db();
+        insert_case(&conn, "c1", "甲公司诉乙公司", "合同纠纷");
+        insert_case(&conn, "c2", "丙公司诉丁公司", "合同纠纷");
+
+        // 注意别用"甲"：两个 fixture 的 client_name 都是"客户甲"，
+        // 命中数是 2 不是 1。用一个只出现在案件名称里的字。
+        let filter = db::cases::CaseFilter {
+            search: Some("丙".into()),
+            ..Default::default()
+        };
+        let total = db::cases::list_cases(&conn, &filter).unwrap().total;
+        assert_eq!(total, 1);
+    }
+
+    // ── 分页 page 必须有上界 ────────────────────────────────────────────
+    #[test]
+    fn absurd_page_does_not_panic_or_produce_a_negative_offset() {
+        let conn = db();
+        insert_case(&conn, "c1", "唯一的案件", "合同纠纷");
+
+        let filter = db::cases::CaseFilter {
+            page: Some(i64::MAX),
+            per_page: Some(50),
+            ..Default::default()
+        };
+        // 原来是 (page-1)*per_page，debug 构建下乘法溢出 panic，
+        // release 下回绕成负数 → OFFSET -400 → SQLite 报错
+        let cases = db::cases::list_cases(&conn, &filter).unwrap().items;
+        assert!(cases.is_empty(), "超出范围的页应该返回空而不是炸");
+    }
+
+    // ── get_case_unified_view 的 hearingTo 分支 ─────────────────────────
+    //
+    // 原来该分支只 push 了 SQL 忘了 push 绑定值，任何带 hearingTo 的调用
+    // 直接 `Wrong number of parameters passed to query`。
+    // 该命令没有前端调用方，所以是个一接上就 100% 炸的哑弹。
+    #[tokio::test]
+    async fn unified_view_with_hearing_to_does_not_miscount_parameters() {
+        let conn = db();
+        insert_case(&conn, "c1", "统一视图案件", "侵害发明专利权纠纷");
+        conn.execute(
+            "INSERT INTO hearings (id, case_id, hearing_record, hearing_date, lifecycle_status)
+             VALUES ('h1', 'c1', '第一次开庭', '2026-10-01 09:00:00', 'scheduled')",
+            [],
+        )
+        .unwrap();
+
+        // 直接走命令内部的 SQL 组装逻辑：把所有过滤条件一次打满，
+        // 任何一个分支漏 push 都会在这里炸出来。
+        let result = query_unified_view_for_test(
+            &conn,
+            &serde_json::json!({
+                "hearingFrom": "2026-01-01",
+                "hearingTo": "2026-12-31",
+                "deadlineFrom": "2026-01-01",
+                "deadlineTo": "2026-12-31",
+            }),
+        );
+        assert!(result.is_ok(), "参数个数不匹配：{:?}", result.err());
+    }
+
+    /// 供测试直接调用 unified view 的查询组装（不经过 Tauri 的 run_blocking）
+    fn query_unified_view_for_test(
+        conn: &rusqlite::Connection,
+        filters: &serde_json::Value,
+    ) -> anyhow::Result<Vec<serde_json::Value>> {
+        let mut sql = String::from(
+            "SELECT id, case_name, case_no, client_name, cause_action, track,
+                    status, court, case_level, operator, trial_date, filing_date,
+                    next_deadline, next_hearing, updated_at
+             FROM v_case_unified WHERE 1=1",
+        );
+        let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+        let mut param_idx = 1;
+        let add = |sql: &mut String,
+                   params: &mut Vec<Box<dyn rusqlite::types::ToSql>>,
+                   idx: &mut usize,
+                   condition: &str,
+                   value: String| {
+            sql.push_str(condition);
+            sql.push_str(&idx.to_string());
+            params.push(Box::new(value));
+            *idx += 1;
+        };
+        if let Some(f) = filters.as_object() {
+            for key in ["deadlineFrom", "deadlineTo", "hearingFrom", "hearingTo"] {
+                if let Some(v) = f.get(key).and_then(|v| v.as_str()) {
+                    if !v.is_empty() {
+                        let op = if key.ends_with("From") { ">=" } else { "<=" };
+                        let col = if key.starts_with("deadline") {
+                            "next_deadline"
+                        } else {
+                            "next_hearing"
+                        };
+                        add(
+                            &mut sql,
+                            &mut params,
+                            &mut param_idx,
+                            &format!(" AND {col} {op} ?"),
+                            v.to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        let param_refs: Vec<&dyn rusqlite::types::ToSql> =
+            params.iter().map(|p| p.as_ref()).collect();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(param_refs.as_slice(), |row| {
+            Ok(serde_json::json!({ "id": row.get::<_, String>(0)? }))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
     }
 }

@@ -168,7 +168,7 @@ pub async fn list_backups() -> Result<Vec<BackupFile>, String> {
 
 /// 显式校验某个备份文件的完整性与解密性
 #[tauri::command]
-pub async fn verify_backup_integrity_cmd(filename: String) -> Result<bool, String> {
+pub async fn verify_backup_integrity(filename: String) -> Result<bool, String> {
     run_blocking(move || {
         validate_backup_filename(&filename)?;
         let bdir = backups_dir();
@@ -222,6 +222,26 @@ pub fn validate_backup_filename(filename: &str) -> Result<()> {
     Ok(())
 }
 
+/// 删掉活动库的 WAL / SHM 伴生文件。
+///
+/// 换库只 rename 了主文件，`casy.db-wal` / `casy.db-shm` 原封不动留在原处。
+/// 它们属于**被换掉的旧库**：旧库已提交的内容在第 4 步的 pre-restore 快照里
+/// （`VACUUM INTO` 含 WAL 内容），删掉不丢数据；但留着就会让新库去重放旧库的
+/// 帧——表现为"恢复完打开是坏库"，或者更糟的静默错数据。
+/// 调用点持有维护锁，进程内连接此时已全部关闭，删除是安全的。
+pub(crate) fn remove_db_sidecars(db_path: &Path) {
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = db_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar = PathBuf::from(sidecar);
+        if sidecar.exists() {
+            if let Err(error) = std::fs::remove_file(&sidecar) {
+                log::warn!("删除数据库伴生文件 {} 失败: {error}", sidecar.display());
+            }
+        }
+    }
+}
+
 /// 恢复备份：独占维护模式 + 完整性前置校验 + pre-restore 快照 + 失败自愈回滚
 #[tauri::command]
 pub async fn restore_backup(filename: String) -> Result<bool, String> {
@@ -257,7 +277,21 @@ pub async fn restore_backup(filename: String) -> Result<bool, String> {
 
         let live = db::get_db_path();
         let conn = db::open_db_encrypted()?;
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        // 必须确认 checkpoint 真的完成。rusqlite 的 `execute_batch` 对
+        // `PRAGMA wal_checkpoint` 这种会返回行的语句只 step 一次就把结果扔掉
+        // （lib.rs:555，`extra_check` feature 没开），于是 busy=1 —— 有别的
+        // 进程（第二个 Casy、外部数据库工具）持着读锁、一帧都没搬过来 ——
+        // 也照样返回 Ok。旧库的帧随后跟着新库被重放。
+        let checkpoint: (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|e| anyhow!("恢复前写入检查点失败: {e}"))?;
+        if checkpoint.0 != 0 {
+            return Err(anyhow!(
+                "数据库正被其他程序占用（检查点未完成），已中止恢复；请关闭其他数据库工具后重试"
+            ));
+        }
 
         // 4. 恢复前自保快照：pre-restore-<ts>.db
         let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
@@ -278,18 +312,205 @@ pub async fn restore_backup(filename: String) -> Result<bool, String> {
             std::fs::rename(&previous, &live)?;
             return Err(error.into());
         }
+        // 5b. 清掉旧库留下的伴生文件。回滚路径（上面那个 rename 失败）不能删：
+        // 那时 live 又变回旧库，它的伴生文件正是对的。
+        remove_db_sidecars(&live);
 
         // 6. 覆盖后活动库一致性再确认
         if let Err(e) = verify_db_file_integrity(&live, &key) {
-            log::error!("恢复后活动库自检未通过: {e}，正在执行自动回滚...");
-            if pre_restore_path.exists() {
-                let _ = std::fs::copy(&pre_restore_path, &live);
-            }
-            return Err(anyhow!("恢复后数据库自检失败，已自动回滚至恢复前状态: {e}"));
+            log::error!("恢复后活动库自检未通过: {e:#}");
+            // 回滚本身也可能失败。原来是 `let _ = std::fs::copy(...)` 之后
+            // 无条件报"已自动回滚至恢复前状态"：复制失败时用户在坏库上继续用，
+            // 而唯一的修复材料（pre-restore 快照）刚刚被一句假话掩盖了。
+            // 与 import_full_backup 共用同一套"回滚必须验过才算回滚"的判定。
+            return Err(
+                super::portable_backup::rollback_to_previous(&pre_restore_path, &live, &key)
+                    .map(|()| anyhow!("恢复后数据库自检失败，已自动回滚至恢复前状态: {e:#}"))
+                    .unwrap_or_else(|rollback| {
+                        log::error!("回滚未成功，保留 pre-restore 快照: {rollback:#}");
+                        anyhow!(
+                            "恢复后数据库自检失败（{e:#}），自动回滚也未成功（{rollback:#}）。\
+                             恢复前的数据库快照保留在 {pre_restore_path:?}，请先手动恢复再重启应用。"
+                        )
+                    }),
+            );
         }
 
         log::info!("Database restore completed successfully from {}", filename);
         Ok(true) // UI 提示重启生效
     })
     .await
+}
+
+#[cfg(test)]
+mod restore_safety_tests {
+    use super::*;
+
+    /// 换库只 rename 主文件，伴生文件原封不动。留着旧库的 -wal/-shm 会让新库
+    /// 重放旧库的帧（表现为"恢复完打开是坏库"或静默错数据），所以必须删，
+    /// 且只删这两个后缀、不碰别的文件。
+    #[test]
+    fn only_the_wal_and_shm_sidecars_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("casy.db");
+        std::fs::write(&live, b"db").unwrap();
+        std::fs::write(dir.path().join("casy.db-wal"), b"stale frames").unwrap();
+        std::fs::write(dir.path().join("casy.db-shm"), b"stale index").unwrap();
+        std::fs::write(dir.path().join("casy.db.key"), b"key").unwrap();
+        std::fs::write(dir.path().join("casy-backup-x.db"), b"backup").unwrap();
+
+        remove_db_sidecars(&live);
+
+        assert!(live.exists(), "主库文件不能被删");
+        assert!(!dir.path().join("casy.db-wal").exists());
+        assert!(!dir.path().join("casy.db-shm").exists());
+        assert!(dir.path().join("casy.db.key").exists(), "密钥文件不能被删");
+        assert!(dir.path().join("casy-backup-x.db").exists(), "别的备份不能被删");
+    }
+
+    /// 没有伴生文件时调用必须是空操作（恢复一个从未写过 WAL 的库）。
+    #[test]
+    fn removing_sidecars_is_a_noop_when_they_do_not_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("casy.db");
+        std::fs::write(&live, b"db").unwrap();
+        remove_db_sidecars(&live);
+        assert!(live.exists());
+    }
+
+    /// `PRAGMA wal_checkpoint` 的 busy 标志必须读得出来。
+    ///
+    /// 原来用 `execute_batch` 跑这条 PRAGMA：rusqlite 的 execute_batch 对返回
+    /// 行的语句只 step 一次就把结果扔掉（`extra_check` feature 没开），于是
+    /// busy=1（有读者持锁、一帧都没搬）也返回 Ok。这条测试钉住"busy 是可观测的"，
+    /// 恢复流程靠它区分"检查点完成"和"检查点没完成"。
+    #[test]
+    fn a_busy_wal_checkpoint_is_observable_rather_than_silently_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("casy.db");
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        writer.execute_batch("PRAGMA busy_timeout=200;").unwrap();
+        writer.execute("CREATE TABLE t(a INTEGER)", []).unwrap();
+        writer.execute("INSERT INTO t VALUES (1)", []).unwrap();
+
+        // 没人占锁时 busy 必须是 0，且 WAL 被截断
+        let free: (i64, i64, i64) = writer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(free.0, 0, "无并发读者时不该 busy");
+
+        // 持一个显式读事务，再写一帧：TRUNCATE 这会儿必然 busy
+        let reader = Connection::open(&path).unwrap();
+        reader.execute_batch("PRAGMA busy_timeout=200;").unwrap();
+        let held: i64 = reader
+            .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(held, 1);
+        reader.execute_batch("BEGIN").unwrap();
+        let _held_row: i64 = reader
+            .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+            .unwrap();
+        writer.execute("INSERT INTO t VALUES (2)", []).unwrap();
+
+        let busy: (i64, i64, i64) = writer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(busy.0, 1, "有读者持锁时 busy 必须是 1——这正是要中止恢复的那种情况");
+
+        // 对照：同样的并发状态下 execute_batch 照样返回 Ok，而 busy 其实还是 1。
+        // 这就是原来那行代码的问题——它区分不出"检查点完成"和"一帧都没搬"。
+        reader.execute_batch("ROLLBACK").unwrap();
+        writer.execute("INSERT INTO t VALUES (3)", []).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        let _ = reader.query_row("SELECT count(*) FROM t", [], |row| row.get::<_, i64>(0));
+        writer.execute("INSERT INTO t VALUES (4)", []).unwrap();
+        writer
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .expect("execute_batch 在 busy 时也返回 Ok——原来的写法发现不了");
+        let still_busy: (i64, i64, i64) = writer
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .unwrap();
+        assert_eq!(
+            still_busy.0, 1,
+            "读者还持着锁，所以 busy 仍然是 1；execute_batch 却刚刚返回了 Ok"
+        );
+        reader.execute_batch("ROLLBACK").unwrap();
+    }
+
+    /// 备份文件名校验：三个合法前缀放行，穿越与奇怪字符一律拒绝。
+    #[test]
+    fn backup_filenames_are_validated_strictly() {
+        assert!(validate_backup_filename("casy-backup-20261115-101500-abc.db").is_ok());
+        assert!(validate_backup_filename("pre-restore-20261115-101500.db").is_ok());
+        assert!(validate_backup_filename("pre-migration-v3-1.db").is_ok());
+
+        assert!(validate_backup_filename("../../etc/passwd").is_err());
+        assert!(validate_backup_filename("casy-backup-../x.db").is_err());
+        assert!(validate_backup_filename("casy-backup-.db").is_err(), "时间戳不可为空");
+        assert!(validate_backup_filename("other-backup-x.db").is_err(), "未知前缀");
+        assert!(validate_backup_filename("casy-backup-中文.db").is_err(), "只允许 ASCII 字母数字与 - _");
+        assert!(validate_backup_filename("").is_err());
+    }
+
+    /// 核心回归：换库之后，**旧库的 WAL 帧不能跟着新库一起活过来**。
+    ///
+    /// 复现路径（不需要任何真实凭据，纯 SQLite 语义）：
+    /// 1. 活动库在 WAL 模式，有 1 行；
+    /// 2. `VACUUM INTO` 出快照——**注意它的 header 版本是 1（回滚日志），不是 WAL**；
+    /// 3. 活动库继续写 2 行，这些帧只落在 `casy.db-wal` 里；
+    /// 4. 换库只 rename 主文件，`-wal` 原封不动留在原处；
+    /// 5. 重新打开：**数出来是 3 行，不是 1 行**——旧库那 2 行被重放到了快照上。
+    ///
+    /// 用户侧后果：恢复一份上周的备份想撤销误操作，而被撤销的改动又回来了，
+    /// 而且没有任何报错。实测这条路径（去掉下面的 `remove_db_sidecars` 调用）
+    /// 拿到的就是 3。
+    #[test]
+    fn a_stale_wal_from_the_replaced_database_must_not_be_replayed() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join("casy.db");
+        let snapshot = dir.path().join("snap.db");
+
+        let writer = Connection::open(&live).unwrap();
+        writer.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        writer.execute("CREATE TABLE t(a INTEGER)", []).unwrap();
+        writer.execute("INSERT INTO t VALUES (1)", []).unwrap();
+        writer
+            .execute(&format!("VACUUM INTO '{}'", snapshot.display()), [])
+            .unwrap();
+
+        // 快照之后活动库又写了两行：它们只存在于 -wal 里，快照没有。
+        writer.execute("INSERT INTO t VALUES (2)", []).unwrap();
+        writer.execute("INSERT INTO t VALUES (3)", []).unwrap();
+        let wal = {
+            let mut name = live.as_os_str().to_os_string();
+            name.push("-wal");
+            std::path::PathBuf::from(name)
+        };
+        assert!(
+            std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0) > 0,
+            "前置条件：旧库的 -wal 必须非空，否则这个测试什么都没测"
+        );
+        drop(writer);
+
+        // 换库：只动主文件，和 restore_backup / import_full_backup 的步骤 5 一样。
+        std::fs::rename(&live, dir.path().join("casy.db.restore-previous")).unwrap();
+        std::fs::copy(&snapshot, &live).unwrap();
+
+        remove_db_sidecars(&live);
+
+        let reopened = Connection::open(&live).unwrap();
+        // 与 open_db_encrypted 同配置：先 key（这里没加密，跳过）再 journal_mode。
+        reopened.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
+        let rows: i64 = reopened
+            .query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 1, "恢复出来的必须是快照的内容，旧库后来写的行不能回来");
+    }
 }

@@ -258,7 +258,21 @@ const groupedCommands = computed(() => {
 function executeCommand(cmd: CommandItem) {
   const range = props.triggerRange
   emit('close')
-  if (range && props.editor.state.doc.textBetween(range.from, range.to) === '/') {
+  // triggerRange 是触发那一刻记下的**裸位置**，从没做过映射。菜单打开期间
+  // 文档完全可能变短（自动保存替换正文、用户删了一段），这时
+  // doc.textBetween(from, to) 会抛 RangeError: Invalid position，
+  // 整条 executeCommand 断掉——菜单关了，命令也没执行，光标留在原地。
+  // 所以先校验边界，越界就放弃"删掉那个 /"，直接执行命令。
+  const docSize = props.editor.state.doc.content.size
+  if (
+    range &&
+    Number.isInteger(range.from) &&
+    Number.isInteger(range.to) &&
+    range.from >= 0 &&
+    range.to <= docSize &&
+    range.from <= range.to &&
+    props.editor.state.doc.textBetween(range.from, range.to) === '/'
+  ) {
     props.editor.chain().focus().deleteRange(range).run()
   }
   cmd.action()
@@ -435,7 +449,12 @@ const menuStyle = computed(() => {
   flex-direction: column;
   z-index: 9999;
   overflow: hidden;
-  animation: slash-pop 0.15s cubic-bezier(0.2, 0.8, 0.2, 1);
+  /* 修前 `0.15s cubic-bezier(0.2,0.8,0.2,1)`：0.15s 不等于任何 motion token
+     （--motion-fast 120ms / --motion-base 180ms / --motion-slow 240ms），
+     曲线也不是 --ease-out / --ease-spring / --ease-in 之一。
+     全局的 prefers-reduced-motion 兜底只压 animation-duration，
+     压不掉手写曲线值的偏离。统一走 token。 */
+  animation: slash-pop var(--motion-fast) var(--ease-out);
 }
 
 @keyframes slash-pop {
@@ -492,7 +511,10 @@ const menuStyle = computed(() => {
   padding: 6px 8px;
   border-radius: var(--c-radius-lg);
   cursor: pointer;
-  transition: all var(--motion-fast);
+  /* 修前 transition: all：all 会把 padding/border-radius/width 一起插值，
+     行卡在 hover 时边缘会"呼吸"（同排多张卡时整行抖）。改成显式属性列表。 */
+  transition: background var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out);
 }
 
 .command-item:hover,

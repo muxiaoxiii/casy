@@ -147,16 +147,43 @@ pub async fn list_document_jobs(file_id: String) -> Result<Vec<DocumentJobDto>, 
     run_blocking(move||{let conn=db::open_db()?;let mut stmt=conn.prepare(&format!("SELECT {JOB_COLUMNS} FROM document_processing_jobs WHERE file_id=?1 ORDER BY rowid DESC"))?;let jobs=stmt.query_map([file_id],map_job)?.collect::<Result<Vec<_>,_>>()?;Ok(jobs)}).await
 }
 
+/// 卷宗页每个文件只返回一行：当前生效版本。
+///
+/// 生效版本的口径在整个后端是一致的：`ORDER BY pinned DESC, rowid DESC`
+/// （见 ai/page_index.rs:142/199、ai/retrieval.rs:83/142、
+/// workspace_sync.rs:67/469、本文件 :99）。原来这里写的是
+/// `j.rowid=(SELECT max(newer.rowid) ...)`，只看 rowid，完全忽略 pinned——
+/// 于是用户通过 pin_document_job 回退到旧版之后，卷宗页徽章、
+/// "对照阅读"/"打开可搜索 PDF"/"重新识别" 仍然作用在新版上，
+/// 与全文检索实际读到的版本不是同一条。
+///
+/// 抽成独立函数（而不是把 SQL 摊在 command 里）是为了让单测能驱动
+/// **同一条** SQL——命令本身是 async + run_blocking，单测里驱动不了，
+/// 抄一份到测试里只会得到一个会漂移的副本。
+///
+/// 注意：这里本来就**每文件只返回一行**（校订版本链要看全部版本，
+/// 用 per-file 的 `list_document_jobs`）。这里改的只是"挑哪一行"。
+fn query_case_document_jobs(
+    conn: &rusqlite::Connection,
+    case_id: &str,
+) -> rusqlite::Result<Vec<DocumentJobDto>> {
+    let columns = JOB_COLUMNS.split(',').map(|column|format!("j.{column}")).collect::<Vec<_>>().join(",");
+    let mut stmt = conn.prepare(&format!("SELECT {columns} FROM document_processing_jobs j
+        JOIN case_files f ON f.id=j.file_id WHERE f.case_id=?1 AND f.deleted_at IS NULL
+        AND j.rowid=COALESCE(
+            (SELECT newer.rowid FROM document_processing_jobs newer
+             WHERE newer.file_id=j.file_id AND newer.pinned=1
+             ORDER BY newer.rowid DESC LIMIT 1),
+            (SELECT max(newer.rowid) FROM document_processing_jobs newer WHERE newer.file_id=j.file_id))"))?;
+    let rows = stmt.query_map([case_id],map_job)?.collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
 #[tauri::command]
 pub async fn list_case_document_jobs(case_id: String) -> Result<Vec<DocumentJobDto>, String> {
     run_blocking(move || {
-        let conn = db::open_db()?;
-        let columns = JOB_COLUMNS.split(',').map(|column|format!("j.{column}")).collect::<Vec<_>>().join(",");
-        let mut stmt = conn.prepare(&format!("SELECT {columns} FROM document_processing_jobs j
-            JOIN case_files f ON f.id=j.file_id WHERE f.case_id=?1 AND f.deleted_at IS NULL
-            AND j.rowid=(SELECT max(newer.rowid) FROM document_processing_jobs newer WHERE newer.file_id=j.file_id)"))?;
-        let rows = stmt.query_map([case_id],map_job)?.collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
+        let conn=db::open_db()?;
+        Ok(query_case_document_jobs(&conn,&case_id)?)
     }).await
 }
 
@@ -681,5 +708,68 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("SOURCE_CHANGED"));
+    }
+
+    /// 卷宗页每个文件只暴露"当前生效版本"，而生效版本的口径必须是
+    /// `pinned DESC, rowid DESC`——与 ai/page_index、ai/retrieval、
+    /// workspace_sync 完全一致。原来这条 SQL 只挑 rowid 最大的那条，
+    /// 用户 pin 回旧版之后徽章/对照阅读/重新识别仍作用在新版上。
+    #[test]
+    fn case_job_list_prefers_the_pinned_version_over_the_newest() {
+        let (mut conn, _temp, _path) = fixture();
+        let first = queue_file(&mut conn, "f").unwrap();
+        let second = queue_file(&mut conn, "f").unwrap();
+        assert!(second.created_at >= first.created_at);
+
+        // 没有 pinned 时取最新的那条
+        let rows = case_jobs_for(&conn, "c");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, second.id);
+
+        // pin 旧版之后必须改成旧版，而不是仍然返回 newest
+        conn.execute(
+            "UPDATE document_processing_jobs SET pinned=1 WHERE id=?1",
+            [&first.id],
+        )
+        .unwrap();
+        let rows = case_jobs_for(&conn, "c");
+        assert_eq!(rows.len(), 1, "每个文件仍然只返回一行");
+        assert_eq!(rows[0].id, first.id, "pin 过的旧版才是当前生效版本");
+
+        // 多条 pinned 时取 pinned 中 rowid 最大的那条（与后端 LIMIT 1 口径一致）
+        conn.execute(
+            "UPDATE document_processing_jobs SET pinned=1 WHERE id=?1",
+            [&second.id],
+        )
+        .unwrap();
+        let rows = case_jobs_for(&conn, "c");
+        assert_eq!(rows[0].id, second.id);
+
+        // 全部取消 pinned 后回到 newest
+        conn.execute("UPDATE document_processing_jobs SET pinned=0", [])
+            .unwrap();
+        let rows = case_jobs_for(&conn, "c");
+        assert_eq!(rows[0].id, second.id);
+    }
+
+    #[test]
+    fn case_job_list_skips_deleted_files_and_other_cases() {
+        let (mut conn, _temp, _path) = fixture();
+        let job = queue_file(&mut conn, "f").unwrap();
+        assert_eq!(case_jobs_for(&conn, "c").len(), 1);
+        assert!(case_jobs_for(&conn, "nope").is_empty());
+
+        conn.execute("UPDATE case_files SET deleted_at='2026-09-07' WHERE id='f'", [])
+            .unwrap();
+        assert!(case_jobs_for(&conn, "c").is_empty());
+        conn.execute("UPDATE case_files SET deleted_at=NULL WHERE id='f'", [])
+            .unwrap();
+        assert_eq!(case_jobs_for(&conn, "c")[0].id, job.id);
+    }
+
+    /// 直接驱动 query_case_document_jobs——命令本身是 async + run_blocking，
+    /// 单测里驱动不了，所以查询被抽成了这个同步函数。
+    fn case_jobs_for(conn: &rusqlite::Connection, case_id: &str) -> Vec<DocumentJobDto> {
+        query_case_document_jobs(conn, case_id).unwrap()
     }
 }

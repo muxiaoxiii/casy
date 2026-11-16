@@ -11,6 +11,9 @@ export const useSettingsStore = defineStore('settings', {
     workspace_sync: { register: false, ocr: false, knowledge: false, embeddings: false, name: false, content_name: false },
     language: 'zh-CN',
     caseFolderBase: '',
+    // 启动时恢复便签窗口（V2 规格 §6.1）。默认关：用户没要求过就弹一堆窗
+    // 违背产品意图。后端读的键名是 sticky_restore_on_launch，存 'true'/'false' 字符串。
+    sticky_restore_on_launch: 'false',
     ai_mode: 'none',
     ai_backend: 'ollama',
     ai_api_url: 'http://localhost:11434',
@@ -34,9 +37,15 @@ export const useSettingsStore = defineStore('settings', {
     caldav_url: '',
     caldav_user: '',
     caldav_pass: '',
-    calendar_sync_enabled: false,
-    calendar_mask_case_name: false,
-    mcp_server_enabled: false,
+    // 这三个键后端存的是 'true'/'false' 字符串（缺省时读不到，见 caldav.rs 的
+    // calendar_sync_enabled / reminder.rs 的 masked_calendar_summary）。
+    // 初值必须是 '' 而不能是布尔 false：save/load 用 JSON.stringify 比对
+    // persisted，布尔 false 序列化成 "false"、字符串 'false' 序列化成 "\"false\""，
+    // 于是 store 永远认为"用户有未保存修改"，load() 从此不再刷新这一项——
+    // 设置页里那个开关显示的是默认值，不是用户保存过的值。
+    calendar_sync_enabled: '',
+    calendar_mask_case_name: '',
+    mcp_server_enabled: '',
     daily_brief_style: 'gazette',
     weekly_report_style: 'dossier',
     ai_tool_policy: { disabled: [] as string[], writeApproval: {} as Record<string, 'always_ask' | 'always_approve' | 'always_reject'> },

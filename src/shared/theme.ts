@@ -59,7 +59,15 @@ export type ThemePreference = (typeof THEME_OPTIONS)[number]['value']
 export type EffectiveTheme = Exclude<ThemePreference, 'system'>
 
 const VALID_THEMES = new Set<ThemePreference>(THEME_OPTIONS.map((option) => option.value))
-const DARK_THEMES = new Set<EffectiveTheme>(['solarized-dark', 'dark', 'docket-dark'])
+/**
+ * 唯一的暗色主题名单。
+ *
+ * 曾经有三个地方各写一份字面量数组（MarkdownCodeMirror / RichCanvas /
+ * 其它按 data-theme 判断亮暗的代码），加 `docket-dark` 时只改了一处，
+ * 于是卷宗墨色下 CodeMirror 的 dark 标志是 false、tldraw 画布是亮色。
+ * 需要判断亮暗的地方一律 import 这个，不要再写字面量。
+ */
+export const DARK_THEMES = new Set<EffectiveTheme>(['solarized-dark', 'dark', 'docket-dark'])
 
 let systemMedia: MediaQueryList | null = null
 let systemMediaListener: ((event: MediaQueryListEvent) => void) | null = null

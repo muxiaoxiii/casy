@@ -9,6 +9,10 @@ interface InboxState {
   items: InboxItem[]
   loading: boolean
   processing: boolean
+  /** 上一次加载失败的原因。空串表示正常。
+   *  之前这里什么也不记：调用方拿到 ok=false 也无从判断是"真的没有待处理"
+   *  还是"查询失败了"，界面于是把错误渲染成空列表——那是谎。 */
+  loadError: string
 }
 
 export const useInboxStore = defineStore('inbox', {
@@ -16,6 +20,7 @@ export const useInboxStore = defineStore('inbox', {
     items: [],
     loading: false,
     processing: false,
+    loadError: '',
   }),
 
   getters: {
@@ -31,10 +36,15 @@ export const useInboxStore = defineStore('inbox', {
 
   actions: {
     async loadItems(status: InboxStatus | null = null): Promise<void> {
+      // 并发去重：重复触发时让后到的请求直接返回，避免旧响应覆盖新响应。
+      if (this.loading) return
       this.loading = true
       const result = await casyContext.inbox.list(status || undefined)
       if (result.ok && result.data) {
         this.items = result.data
+        this.loadError = ''
+      } else {
+        this.loadError = result.error || '收件箱加载失败'
       }
       this.loading = false
     },

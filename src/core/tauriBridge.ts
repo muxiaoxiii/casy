@@ -71,9 +71,33 @@ export async function tauriCallSafe<K extends keyof CommandMap & string>(
     return { ok: true, data: result }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
+    // 完整串（含 CAS- 码）进日志，支持侧按前缀聚合定位
     console.error(`[Casy] ${command} failed:`, message)
-    return { ok: false, error: message }
+    // `error` 给人话部分。全仓库有 ~289 处 `ElMessage.error(result.error || '...')`
+    // 直接渲染这个字段，此前它们会把 `CAS-1001|任务不存在: t-123` 整个糊给用户。
+    // 已验证没有任何调用方去解析错误码（grep `CAS-` / `split('|')` 在 src/ 下
+    // 只命中本文件），所以在源头剥是安全的，也是 error_code.rs 契约指定的位置。
+    return { ok: false, error: humanErrorMessage(message) }
   }
+}
+
+/**
+ * 剥掉统一错误码前缀，只留人话。
+ *
+ * `error_code.rs` 的契约写得很明确：格式是 `CAS-<域名><序号>|<人话消息>`，
+ * "前端 tauriBridge 原样透传 error 字符串，**UI 展示 `|` 后的人话部分即可**"。
+ * 但此前没有任何一处真的去切那个 `|`，于是用户看到的是
+ * `toggle_task 失败: CAS-1001|任务不存在: t-123`——支持编号和报错文案
+ * 糊在一行里，既不好读也让"失败"看起来像系统内部错误。
+ *
+ * 只在**展示**时剥：`tauriCallSafe` 返回的 `error` 仍是完整串
+ * （调用方可能要做码级判断），console.error 也保留完整串（支持要按码聚合）。
+ * 没有 `|` 或前缀不像 `CAS-\d+` 时原样返回，避免把业务文案里的竖线误切。
+ */
+export function humanErrorMessage(raw: string): string {
+  const pipe = raw.indexOf('|')
+  if (pipe <= 0) return raw
+  return /^CAS-\d+$/.test(raw.slice(0, pipe)) ? raw.slice(pipe + 1) : raw
 }
 
 /**
@@ -102,9 +126,10 @@ export async function tauriCall<K extends keyof CommandMap & string>(
     return result
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
+    // 完整串进日志（支持侧按 CAS- 前缀聚合），人话部分进 UI
     console.error(`[Casy] ${command} failed:`, message)
     if (!silent && globalErrorNotify) {
-      const displayMsg = errorMessage || `${command} 失败: ${message}`
+      const displayMsg = errorMessage || `${command} 失败: ${humanErrorMessage(message)}`
       ElMessage.error(displayMsg)
     }
     return null

@@ -48,7 +48,17 @@ export function appendEdge(elements:Element[],edge:CanvasEdge,convert:Converter)
   return [...elements.map(e=>e.id===from.id || e.id===to.id?{...e,boundElements:[...(e.boundElements || []),{id,type:'arrow'}]}:e),...arrow]
 }
 export function hydrate(document:WhiteboardDocument,convert:Converter):{scene:Scene;migrated:boolean} {
-  const original=JSON.parse(document.scene.sceneJson) as Scene
+  // 修前是裸的 JSON.parse(document.scene.sceneJson)。restore() 早就换成了
+  // parseScene()（同文件下方：try/catch + 形状校验 + files 兜底），
+  // 唯独**加载**这条路径没有。一条被截断/损坏的 scene_json 会让白板永久读不出来，
+  // 而 RichCanvas 的 catch 把 String(e) 直接渲染成告警标题 ——
+  // 用户看到的是 `SyntaxError: Unexpected end of JSON input`，
+  // 旁边一个"重试保存"按钮根本救不了，也没有任何重置路径。
+  // parseScene 就在同一个文件里，直接复用，失败时给出 restore() 那句友好提示。
+  const original=parseScene(document.scene.sceneJson)
+  if(!original){
+    throw new Error('白板内容无法解析（scene_json 损坏或不是合法 JSON）。可导出保留改动后重建白板，或从「版本历史」恢复上一个可用版本。')
+  }
   let elements=[...original.elements]
   let migrated=false
   const canonical=new Map(document.facts.map(f=>[f.id,f]))
@@ -152,4 +162,49 @@ export function normalizeFacts(elements: readonly Element[], demoteEmpty=true, o
     }
     return e
   })
+}
+
+/**
+ * 解析历史版本里存着的 sceneJson。
+ *
+ * RichCanvas.restore() 原来是裸的 `JSON.parse(version.sceneJson)`，
+ * 然后立刻 `scene.elements.some(...)` 和 `Object.values(scene.files)`。
+ * sceneJson 是应用自己写的，正常情况不会坏；但老版本的白板快照可能
+ * 缺 `files`（那会儿还没有嵌入截图），甚至缺 `elements`。
+ * 那时会抛 TypeError，而 restore 没有任何 catch —— 表现为点了"恢复"
+ * 什么都没发生，对话框还开着，用户没有任何提示。
+ *
+ * 返回 null 表示"这一版读不出来，别覆盖当前白板"。
+ */
+export function parseScene(json: string): Scene | null {
+  let parsed: unknown
+  try { parsed = JSON.parse(json) } catch { return null }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+  const scene = parsed as Partial<Scene>
+  if (!Array.isArray(scene.elements)) return null
+  return {
+    elements: scene.elements,
+    appState: scene.appState && typeof scene.appState === 'object' ? scene.appState : {},
+    files: scene.files && typeof scene.files === 'object' ? scene.files : {},
+  }
+}
+
+/**
+ * 这一版里有没有"挂着事实身份但拿不出事实内容"的图形。
+ *
+ * W7 之前的白板是把事实画在画布上的独立矩形（靠 `casy-ref:` 链接指回来源），
+ * 没有 casy.fact 元数据。把这样的版本恢复回来，事实面板会和画布对不上——
+ * 后端校验「事实缺少对应画布卡片」也会拒。所以 RichCanvas 在覆盖前先拦一道。
+ *
+ * 从 RichCanvas.restore() 里那段内联 `.some(...)` 抽出来，为了能单测。
+ */
+export function hasUnbackedFacts(scene: Scene): boolean {
+  return scene.elements.some(
+    (e) =>
+      !e.isDeleted &&
+      (e.customData?.factId ||
+        (e.type === 'rectangle' &&
+          String(e.link || '').startsWith('casy-ref:') &&
+          !e.customData?.casy?.fact)),
+  )
 }

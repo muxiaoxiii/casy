@@ -7,6 +7,20 @@ use crate::credentials::{self, CredentialType};
 
 const SETTINGS_KEY: &str = "ai_profiles_v1";
 
+/// 数字字段的兜底反序列化：`null`（或缺失）时改用 `fallback`。
+///
+/// 设置页的 el-input-number 清空后给的是 `null`（`valueOnClear` 默认值），
+/// 而 dailyLimit / chunkChars 是非 Option 的 u32。这个 null 会在 IPC 参数解析
+/// 那一步就让整条命令失败，用户看到的是 serde 的 `invalid type: null, expected u32`，
+/// 既没说清是哪个字段，也没法定位到输入框。宁可退回默认值并让 validate() 用中文报错。
+fn null_or<'de, D, T>(de: D, fallback: T) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    Ok(Option::deserialize(de)?.unwrap_or(fallback))
+}
+
 #[derive(Clone, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct AiProfile {
@@ -27,6 +41,7 @@ pub struct AiProfile {
 pub struct AiProfiles {
     pub profiles: Vec<AiProfile>,
     pub active_id: Option<String>,
+    #[serde(default = "default_daily_limit", deserialize_with = "daily_limit_or_default")]
     pub daily_limit: u32,
     pub system_prompt: String,
     #[serde(default)]
@@ -38,7 +53,31 @@ pub struct AiProfiles {
 pub struct EmbeddingSettings {
     pub profile_id: String,
     pub model: String,
+    #[serde(deserialize_with = "chunk_chars_or_zero")]
     pub chunk_chars: u32,
+}
+
+fn default_daily_limit() -> u32 {
+    50
+}
+
+/// dailyLimit 清空 → 回到默认值 50。
+/// 不能退回 0：usage::reserve 里 `limit == 0` 表示"不限量"，用户只是把输入框
+/// 清空，不该顺手解掉每日限额。
+fn daily_limit_or_default<'de, D>(de: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    null_or(de, default_daily_limit())
+}
+
+/// chunkChars 清空 → 0，交给 validate() 报"向量分段长度须为 128 至 4000 字"。
+/// 这里不能自己挑一个合法值：用户填 100 再清空，静默变成 384 更难排查。
+fn chunk_chars_or_zero<'de, D>(de: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    null_or(de, 0)
 }
 
 impl Default for AiProfiles {
@@ -201,12 +240,21 @@ pub fn save(conn: &mut Connection, mut config: AiProfiles) -> Result<AiProfiles>
     let old = stored(&tx)?;
     let mut accounts = std::collections::HashMap::new();
     let mut created = vec![];
+    // legacy 单配置时代没有 credentials 映射，key 存在 settings['ai_api_key']。
+    // 先把它读出来：读库失败必须让整个保存失败——否则下面会被当成"没有旧 key"，
+    // 旧 key 的 account 不被继承，保存之后 API key 静默丢失，用户只会看到
+    // "保存成功"然后每一次 AI 调用都 401。
+    let legacy_key: Option<String> = if old.is_none() {
+        crate::db::get_setting(&tx, "ai_api_key")?
+    } else {
+        None
+    };
     // New immutable credential entries let SQLite commit select one consistent version.
     let result: Result<()> = (|| {
         for p in &mut config.profiles {
             let change = p.api_key.take().or_else(|| {
                 if old.is_none() && p.id == "legacy" {
-                    crate::db::get_setting(&tx, "ai_api_key").ok().flatten()
+                    legacy_key.clone()
                 } else {
                     None
                 }
@@ -240,7 +288,11 @@ pub fn save(conn: &mut Connection, mut config: AiProfiles) -> Result<AiProfiles>
     let committed = result.and_then(|_| tx.commit().map_err(Into::into));
     if let Err(error) = committed {
         for account in created {
-            let _ = credentials::delete_credential(CredentialType::AiApiKey, &account);
+            // 回滚也要说一声：删不掉就会在钥匙串里留一个孤儿 AI key，
+            // 账号名是随机 UUID，没有任何界面能列出来，用户永远清理不掉。
+            if let Err(e) = credentials::delete_credential(CredentialType::AiApiKey, &account) {
+                log::warn!("回滚新建 AI 凭据失败（钥匙串中将留下孤儿密钥）: {e}");
+            }
         }
         return Err(error);
     }
@@ -318,5 +370,46 @@ mod public_config_tests {
         let public=public_config(&conn).unwrap();
         assert_eq!(public.model.as_deref(),Some("test-model"));
         assert!(public.api_key.is_none());
+    }
+
+    /// 设置页的 el-input-number 清空后送 null（valueOnClear 默认值）。
+    /// 这两个字段都不是 Option，null 原来会在 IPC 参数解析处直接失败，
+    /// 用户看到 serde 的 "invalid type: null, expected u32"，既没有字段名
+    /// 也没有中文说明。
+    #[test]
+    fn cleared_number_inputs_deserialize_instead_of_failing_the_ipc() {
+        let json = serde_json::json!({
+            "profiles": [{
+                "id": "p", "name": "示例", "mode": "openai",
+                "apiUrl": "https://example.com/v1", "model": "m", "hasApiKey": true,
+            }],
+            "activeId": "p",
+            "dailyLimit": null,
+            "systemPrompt": "hi",
+            "embedding": { "profileId": "builtin-e5-small", "model": "m", "chunkChars": null },
+        });
+        let parsed: AiProfiles = serde_json::from_value(json).unwrap();
+        // 退回默认 50，而不是 0——usage::reserve 里 0 表示"不限量"，
+        // 清空输入框不该顺手解掉每日限额。
+        assert_eq!(parsed.daily_limit, 50);
+        // 0 会让 validate() 用中文报"向量分段长度须为 128 至 4000 字"。
+        assert_eq!(parsed.embedding.unwrap().chunk_chars, 0);
+    }
+
+    #[test]
+    fn missing_number_inputs_still_fall_back_to_the_default() {
+        let json = serde_json::json!({
+            "profiles": [],
+            "activeId": null,
+            "systemPrompt": "",
+        });
+        let parsed: AiProfiles = serde_json::from_value(json).unwrap();
+        assert_eq!(parsed.daily_limit, 50);
+    }
+
+    /// 回归：退回默认值不能把"清空"变成"不限量"。
+    #[test]
+    fn default_daily_limit_is_not_the_unlimited_sentinel() {
+        assert_ne!(default_daily_limit(), 0);
     }
 }

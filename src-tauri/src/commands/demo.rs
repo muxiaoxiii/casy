@@ -230,7 +230,7 @@ fn seed_demo_data_impl(conn: &Connection) -> Result<SeedReport, String> {
             Some("12:00"),
             Some(30),
             0,
-            "high",
+            "important",
         ),
         (
             "anytime",
@@ -241,7 +241,7 @@ fn seed_demo_data_impl(conn: &Connection) -> Result<SeedReport, String> {
             None,
             Some(90),
             0,
-            "low",
+            "normal",
         ),
         (
             "anytime",
@@ -252,7 +252,7 @@ fn seed_demo_data_impl(conn: &Connection) -> Result<SeedReport, String> {
             None,
             None,
             0,
-            "low",
+            "normal",
         ),
         (
             "someday",
@@ -263,7 +263,7 @@ fn seed_demo_data_impl(conn: &Connection) -> Result<SeedReport, String> {
             None,
             None,
             0,
-            "low",
+            "normal",
         ),
     ];
 

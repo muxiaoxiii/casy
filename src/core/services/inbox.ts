@@ -8,17 +8,59 @@ type ProcessedInboxResult = CommandMap['process_inbox_item']['result']
 type QuickJudgeResult = CommandMap['quick_judge_inbox_item']['result']
 type InboxProgress = CommandMap['get_inbox_progress']['result']
 
+/**
+ * 列表查询参数（V2 规格 §3.1：筛选/排序/分页下推服务端）。
+ *
+ * `cursor` 与 `offset` 二选一：`created_at` 在同一秒内会重复，OFFSET 翻页会
+ * 重复或漏行；键集游标 `"<created_at>|<id>"` 才稳定。
+ */
+export interface InboxListQuery {
+  status?: string
+  limit?: number
+  offset?: number
+  cursor?: string | null
+  /** screenshot / clipboard_image / imported_file / image / 任一 source_type */
+  captureKind?: string | null
+  query?: string | null
+  sort?: 'newest' | 'oldest' | null
+}
+
 /** 收件箱服务：ctx.inbox */
 export class InboxService extends Service {
   static inject: string[] = []
 
-  async list(status?: string, limit?: number, offset?: number): Promise<{ ok: boolean; data?: InboxItem[]; error?: string }> {
-    return tauriCallSafe('list_inbox_items', { status: status || undefined, limit, offset })
+  async list(
+    statusOrQuery?: string | InboxListQuery,
+    limit?: number,
+    offset?: number,
+  ): Promise<{ ok: boolean; data?: InboxItem[]; error?: string }> {
+    // 兼容旧签名 list(status, limit, offset)：第一个参数是字符串时按旧口径走。
+    const query: InboxListQuery =
+      typeof statusOrQuery === 'string' || statusOrQuery === undefined
+        ? { status: statusOrQuery, limit, offset }
+        : statusOrQuery
+    return tauriCallSafe('list_inbox_items', {
+      status: query.status || undefined,
+      limit: query.limit,
+      offset: query.offset,
+      cursor: query.cursor ?? null,
+      captureKind: query.captureKind ?? null,
+      query: query.query ?? null,
+      sort: query.sort ?? null,
+    })
   }
 
   /** 后端聚合计数：待处理徽标不用已加载数组长度冒充 */
   async count(status?: string): Promise<{ ok: boolean; data?: number; error?: string }> {
     return tauriCallSafe('count_inbox_items', { status: status || undefined })
+  }
+
+  /**
+   * 来源/捕获种类的**全库**计数。左侧筛选器的数字必须来自这里——
+   * 用已加载数组 length 冒充会把"只加载了 100 条"说成"全库只有这些"。
+   */
+  async facets(query?: string): Promise<{ ok: boolean; data?: Record<string, number>; error?: string }> {
+    return tauriCallSafe('count_inbox_facets', { query: query ?? null })
   }
 
   async add(sourceType: string, contentText?: string, sourcePath?: string): Promise<{ ok: boolean; data?: string; error?: string }> {
@@ -126,5 +168,36 @@ export class InboxService extends Service {
   }
   async getBatchProgress(): Promise<{ ok: boolean; data?: InboxProgress; error?: string }> {
     return tauriCallSafe('get_inbox_progress', {})
+  }
+
+  /**
+   * 多目标非终结「另存」（V2 规格 §5.3）。
+   *
+   * 与 `confirmAction` 的分工，前端必须守住的边界：
+   *   · `confirmAction` = 「完成整理」，终态，一条收件项一张收据；
+   *   · `exportItem`    = 「另存到…」，非终态，同一条可以有很多张回执，
+   *     并且**不会**把收件项标成已处理。已处理项也能再另存。
+   *
+   * `operationId` 由前端生成：同一 ID + 同一参数重试返回原回执（不重复建目标），
+   * 同一 ID + 不同参数报冲突。想再创建一个目标就换新 ID——所以调用方要为
+   * "每一次用户意图明确的另存"生成新 ID，而不是为 item 复用同一个。
+   */
+  async exportItem(opts: {
+    operationId: string
+    inboxItemId: string
+    target: CommandMap['export_inbox_item']['params']['target']
+  }): Promise<{ ok: boolean; data?: CommandMap['export_inbox_item']['result']; error?: string }> {
+    const result = await tauriCallSafe('export_inbox_item', {
+      operationId: opts.operationId,
+      inboxItemId: opts.inboxItemId,
+      target: opts.target,
+    })
+    if (result.ok) this.ctx.emit('inbox:exported', { operationId: opts.operationId, result: result.data })
+    return result
+  }
+
+  /** 这条收件项已经另存到过哪里（新的在前）。 */
+  async listExports(inboxItemId: string): Promise<{ ok: boolean; data?: CommandMap['list_inbox_exports']['result']; error?: string }> {
+    return tauriCallSafe('list_inbox_exports', { inboxItemId })
   }
 }

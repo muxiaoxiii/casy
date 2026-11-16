@@ -6,10 +6,11 @@
  * - 头部：文件名+路径+关闭；操作：打开 / Finder 定位
  * - 信息栏：大小 / 类型 / 登记时间
  */
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Close, FolderOpened } from '../../../shared/icons'
 import { convertFileSrc } from '@tauri-apps/api/core'
+import { isTauriRuntime } from '../../../core/mockData'
 import { casyContext } from '../../../core/plugin/context'
 
 export interface PreviewFile {
@@ -43,8 +44,31 @@ const kind = computed(() => {
   return 'other'
 })
 const isImage = computed(() => kind.value === 'img')
-const srcUrl = computed(() =>
-  isImage.value && props.file ? convertFileSrc(props.file.filePath) : '',
+// convertFileSrc 内部是 window.__TAURI_INTERNALS__.convertFileSrc(...)，
+// 浏览器预览 / jsdom 下没有这个全局，直接抛异常——而它在一个 computed 里，
+// 异常会把整个面板的渲染打断。CaseImportDialog / FeishuSnapshotImport /
+// CaseSourceRecords 都用 isTauriRuntime 守这一手，这里漏了。
+const srcUrl = computed(() => {
+  if (!isImage.value || !props.file || !isTauriRuntime()) return ''
+  try {
+    return convertFileSrc(props.file.filePath)
+  } catch {
+    return ''
+  }
+})
+// 有图片但拿不到资产地址（非 Tauri 运行环境，或 convertFileSrc 抛了）
+const imageUnavailable = computed(() => isImage.value && !!props.file && !srcUrl.value)
+
+/** 图片 <img> 加载失败（文件被移动/删除/无读权限） */
+const imageFailed = ref(false)
+function onImageError() {
+  imageFailed.value = true
+}
+
+// 换一个文件预览时重置失败态，否则上一个文件的失败会赖在下一个文件上
+watch(
+  () => props.file?.id ?? props.file?.filePath,
+  () => { imageFailed.value = false },
 )
 
 function fmtSize(b?: number | null): string {
@@ -86,13 +110,27 @@ async function reveal() {
         <!-- 预览主体 -->
         <div class="ui-row pp-stage">
           <template v-if="file">
+            <!-- 图片加载失败：原来是 @error 里直接把元素 display:none，
+                 预览区就剩一块空白——没有消息、没有重试、没有"用系统应用打开"，
+                 用户完全不知道发生了什么。 -->
             <img
-              v-if="isImage"
+              v-if="isImage && srcUrl"
               :src="srcUrl"
               :alt="file.fileName"
               class="pv-img"
-              @error="e => ((e.target as HTMLImageElement).style.display = 'none')"
+              @error="onImageError"
             />
+            <div v-else-if="imageUnavailable || imageFailed" class="pv-placeholder">
+              <div class="ui-row pv-ico" :class="kind">
+                <span class="pv-ext">{{ ext || '图片' }}</span>
+              </div>
+              <div class="pv-name">{{ file.fileName }}</div>
+              <div class="pv-size">{{ fmtSize(file.fileSize) }}</div>
+              <div class="pv-note">
+                {{ imageFailed ? '图片加载失败，可能是文件已移动或被移除。' : '当前运行环境不支持图片预览。' }}
+              </div>
+              <el-button size="small" type="primary" @click="openDefault">用系统应用打开</el-button>
+            </div>
             <div v-else class="pv-placeholder">
               <div class="ui-row pv-ico" :class="kind">
                 <span class="pv-ext">{{ ext || '文件' }}</span>
@@ -171,10 +209,19 @@ async function reveal() {
   color: var(--c-text-secondary); cursor: pointer; border: none; background: transparent;
 }
 .pp-close:hover { background: var(--gray-100); color: var(--c-text); }
+/* 修前没有 :active。这颗关闭按钮键盘可达（是原生 <button>），
+   只是按下去没有反馈。 */
+.pp-close:active { transform: scale(0.92); }
+.pp-close { transition: background var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out); }
 
+/* 修前 background:#F1F2F5 —— 本模块唯一一个 P1 级硬编码。
+   画在它上面的 .pv-name / .pv-size / .pv-note 用的是 var(--c-text) /
+   var(--c-text-secondary)，而它们在暗色三主题里是 #F5F7FA / #A2ABBB。
+   于是"文件名 / 大小 / 图片加载失败·用系统应用打开"这三行在暗色主题下
+   对比度约 1.05:1——恰好是用户最需要读到那句解释的时候，什么都看不见。 */
 .pp-stage {
   flex: 1; min-height: 0;
-  background: #F1F2F5;
+  background: var(--c-bg-subtle);
   justify-content: center;
   overflow: auto;
 }

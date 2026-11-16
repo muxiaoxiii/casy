@@ -2,8 +2,9 @@
 import { useFormBaseline } from '../../../composables/useFormBaseline'
 import { computed, onMounted, ref, watch } from 'vue'
 import { Plus, Delete, Connection, Check, RefreshLeft } from '../../../shared/icons'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { useAiSettingsStore } from '../../../stores/aiSettings'
+import { confirmAction } from '../../../shared/composables/useConfirmAction'
 import { AI_PROMPTS } from '../../../core/prompts'
 import { tauriCallSafe } from '../../../core/tauriBridge'
 import AIStatusBadge from '../../../shared/components/AIStatusBadge.vue'
@@ -45,7 +46,10 @@ function add() {
 }
 async function remove() {
   if (!selected.value) return
-  try { await ElMessageBox.confirm(`删除配置“${selected.value.name}”？`, '删除 AI 配置', { type: 'warning' }) } catch { return }
+  // 用户主动取消才静默；确认框没能打开要点出来，否则删除按钮看着像死的。
+  if (!await confirmAction(`删除配置“${selected.value.name}”？`, '删除 AI 配置', {
+    type: 'warning', failureHint: '删除确认未能打开，请重试',
+  })) return
   store.config.profiles = store.config.profiles.filter(p => p.id !== selectedId.value)
   if (store.config.activeId === selectedId.value) store.config.activeId = null
   if (store.config.embedding?.profileId === selectedId.value) store.config.embedding = null

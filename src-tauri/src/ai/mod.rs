@@ -533,7 +533,11 @@ impl AiBackend for OllamaBackend {
 
         Ok(AiClassifyResult {
             category: parsed["category"].as_str().unwrap_or("other").to_string(),
-            confidence: parsed["confidence"].as_f64().unwrap_or(0.5),
+            // 缺 confidence 时与"整个响应不是 JSON"保持同一个默认值 0.3。
+            // 原来是 0.5，正好落在 route_by_confidence 自动关联阈值（>= 0.5）上：
+            // 模型返回 {"category":"x"} 不带置信度时，会拿一个模型从未给过的值
+            // 自动把文档挂到案件上。缺字段=模型没表态，应该进待复核，不该自动关联。
+            confidence: parsed["confidence"].as_f64().unwrap_or(0.3),
             summary: parsed["summary"].as_str().map(|s| s.to_string()),
             extracted_info: Some(parsed.clone()),
         })
@@ -700,7 +704,11 @@ impl AiBackend for OpenAiBackend {
 
         Ok(AiClassifyResult {
             category: parsed["category"].as_str().unwrap_or("other").to_string(),
-            confidence: parsed["confidence"].as_f64().unwrap_or(0.5),
+            // 缺 confidence 时与"整个响应不是 JSON"保持同一个默认值 0.3。
+            // 原来是 0.5，正好落在 route_by_confidence 自动关联阈值（>= 0.5）上：
+            // 模型返回 {"category":"x"} 不带置信度时，会拿一个模型从未给过的值
+            // 自动把文档挂到案件上。缺字段=模型没表态，应该进待复核，不该自动关联。
+            confidence: parsed["confidence"].as_f64().unwrap_or(0.3),
             summary: parsed["summary"].as_str().map(|s| s.to_string()),
             extracted_info: Some(parsed.clone()),
         })

@@ -18,7 +18,8 @@
  * - §11.4 effective_policy：确认等级 = max(system_minimum, scenario, model, user)
  */
 
-import { ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { isUserDismissed } from '../../shared/composables/useConfirmAction'
 import type {
   CasyContext,
   CasyPlugin,
@@ -490,7 +491,12 @@ export class CasyContextImpl implements CasyContext {
         })
         await onConfirm?.()
         return true
-      } catch {
+      } catch (error) {
+        // 原来是裸的 catch { return false }。返回 false 会被 executeTool 翻译成
+        // 「用户取消操作」再喂回给 AI——于是确认框没能打开时，用户看到的是
+        // "你取消了"，一个与事实相反的理由。仍然拒绝执行（安全侧不变），
+        // 但要把"框没打开"这件事说出来。
+        if (!isUserDismissed(error)) ElMessage.error('关键操作确认未能打开，本次未执行，请重试')
         return false
       }
     }
@@ -504,7 +510,8 @@ export class CasyContextImpl implements CasyContext {
         })
         await onConfirm?.()
         return true
-      } catch {
+      } catch (error) {
+        if (!isUserDismissed(error)) ElMessage.error('操作确认未能打开，本次未执行，请重试')
         return false
       }
     }

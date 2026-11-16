@@ -16,14 +16,9 @@ import { tableActions } from "./tableActions";
 import { Selection, TextSelection } from "@tiptap/pm/state";
 import { BlockSelection, BlockSelectionExtension, toggleBlock, selectedBlockRange, selectBlocks, extendBlocksTo, extendBlocksBy } from "./blockSelection";
 import { Node, mergeAttributes } from "@tiptap/core";
-import StarterKit from "@tiptap/starter-kit";
-import Highlight from "@tiptap/extension-highlight";
-import Placeholder from "@tiptap/extension-placeholder";
-import TaskList from "@tiptap/extension-task-list";
-import { LinkedTaskItem } from "./LinkedTaskItem";
 import { useEditorTasks } from "./useEditorTasks";
 import { tauriCallSafe } from "../../core/tauriBridge";
-import { ResizableImage, type AssetResolver } from "./ResizableImage";
+import type { AssetResolver } from "./ResizableImage";
 import { useBlockMenu } from './useBlockMenu';
 import ContextMenu, { type ContextAction } from "../components/ContextMenu.vue";
 import { blockAt, editBlocks } from "./blockActions";
@@ -38,13 +33,7 @@ import 'katex/dist/katex.min.css';
 import './sourceNodes.css';
 import "./checklist.css";
 import type { Extensions } from "@tiptap/core";
-import { Table } from "@tiptap/extension-table";
-import TableRow from "@tiptap/extension-table-row";
-import TableCell from "@tiptap/extension-table-cell";
-import TableHeader from "@tiptap/extension-table-header";
-import TextAlign from "@tiptap/extension-text-align";
 import {
-  ElMessageBox,
   ElMessage,
   ElDialog,
   ElButton,
@@ -53,21 +42,9 @@ import {
   ElSelect,
   ElOption,
 } from "element-plus";
+import { promptAction } from "../composables/useConfirmAction";
 import { mdToHtml, htmlToMd } from "../markdown/mdBridge";
 import WikiLinkSuggestion from "../../modules/docs/extensions/WikiLinkSuggestion";
-import QuoteSourceMenu from "../components/QuoteSourceMenu.vue";
-import {
-  RefreshLeft,
-  RefreshRight,
-  Link,
-  Connection,
-  Grid,
-  List,
-  Finished,
-  Minus,
-  EditPen,
-} from "../icons";
-
 interface NoteTitleItem {
   id?: string;
   title: string;
@@ -187,7 +164,12 @@ function insertWikiLinkNode(title: string) {
     " ",
   );
   const match = textBefore.match(/\[\[([^\]]*)$/);
-  const start = match ? from - match[0].length : from;
+  // 光标前必须真的有一个未闭合的 [[。原来 match 为 null 时 start 退化成 from，
+  // 等于把一条旧建议凭空插到光标处——浮层已经关掉（光标移走了）之后按 Enter
+  // 仍会插一个知识链接。插件侧已经不再截获这种按键，这里再兜一层：
+  // 选中建议的唯一合法入口就是"光标正停在 [[query 后面"。
+  if (!match) return;
+  const start = from - match[0].length;
   ed.chain()
     .focus()
     .insertContentAt(
@@ -228,7 +210,10 @@ const context = ref({ open: false, x: 0, y: 0, label: '', actions: [] as Context
 function openBlockActions(event: MouseEvent, index = blockDrag.state.index) {
   const ed = editor.value
   if (!ed || props.compact || !ed.isEditable) return
-  flushSourceEditors(ed)
+  // 提交源码面板只是为了拿一份干净的文档来算选中范围，属于尽力而为：
+  // 脚注标识不合法时 flush 会抛错，但那不该让右键菜单整个打不开
+  // （原来就是抛到 @contextmenu 外面，用户点右键毫无反应且得不到任何提示）。
+  try { flushSourceEditors(ed) } catch (error) { ElMessage.warning(String(error)) }
   const selected = selectedBlockRange(ed)
   const includesHandle = selected && selected.indices.includes(index)
   const first = includesHandle ? selected.first : index
@@ -317,10 +302,14 @@ function editorContextMenu(event: MouseEvent) {
       event.preventDefault(); event.stopPropagation()
       const position = pos, snapshot = ed.state.doc, node = snapshot.nodeAt(position)!
       const edit = async (key: 'label' | 'anchor') => {
-        try {
-          const { value } = await ElMessageBox.prompt(key === 'label' ? '引用显示名称' : '定位信息，例如 page:12；留空取消定位', '编辑附件引用', { inputValue: node.attrs[key] || '', confirmButtonText: '保存', cancelButtonText: '取消' })
-          if (!ed.isDestroyed && ed.state.doc === snapshot) ed.view.dispatch(ed.state.tr.setNodeMarkup(position, undefined, { ...node.attrs, [key]: value || null }))
-        } catch { /* cancelled */ }
+        // 原来是 try/catch{ /* cancelled */ }：输入框没能打开时右键菜单
+        // 关掉、什么都没发生，用户只会以为这一项是坏的。
+        const value = await promptAction(key === 'label' ? '引用显示名称' : '定位信息，例如 page:12；留空取消定位', '编辑附件引用', {
+          inputValue: node.attrs[key] || '', confirmButtonText: '保存', cancelButtonText: '取消',
+          failureHint: '引用编辑框未能打开，请重试',
+        })
+        if (value === null) return
+        if (!ed.isDestroyed && ed.state.doc === snapshot) ed.view.dispatch(ed.state.tr.setNodeMarkup(position, undefined, { ...node.attrs, [key]: value || null }))
       }
       context.value = { open: true, x: event.clientX, y: event.clientY, label: '附件 / 证据引用', actions: [
         { label: '修改显示名称…', run: () => { void edit('label') } },
@@ -351,10 +340,14 @@ function editorContextMenu(event: MouseEvent) {
       context.value = { open: true, x: event.clientX, y: event.clientY, label: '链接 / 附件引用', actions: [
         { label: '复制地址', run: () => { void copyText(href) } },
         { label: '修改地址…', run: async () => {
-          try {
-            const { value } = await ElMessageBox.prompt('输入链接地址', '修改链接', { inputValue: href, inputPattern: /^https?:\/\/.+/, inputErrorMessage: '请输入 http 或 https 地址', confirmButtonText: '保存', cancelButtonText: '取消' })
-            if (restore()) ed.chain().focus().extendMarkRange('link').setLink({ href: value }).run()
-          } catch { /* cancelled */ }
+          // 同上：输入框没能打开要点出来，否则这一项看着是死的。
+          const value = await promptAction('输入链接地址', '修改链接', {
+            inputValue: href, inputPattern: /^https?:\/\/.+/, inputErrorMessage: '请输入 http 或 https 地址',
+            confirmButtonText: '保存', cancelButtonText: '取消',
+            failureHint: '链接编辑框未能打开，请重试',
+          })
+          if (value === null) return
+          if (restore()) ed.chain().focus().extendMarkRange('link').setLink({ href: value }).run()
         } },
         { label: '移除链接，保留文字', run: () => { if (restore()) ed.chain().focus().extendMarkRange('link').unsetLink().run() } },
       ] }
@@ -456,7 +449,10 @@ function clearBlockSelection() {
   const ed = editor.value
   if (ed) { ed.view.dispatch(ed.state.tr.setSelection(Selection.near(ed.state.selection.$from))); ed.commands.focus() }
 }
-const blockDrag = useBlockDrag(() => editor.value, () => { if (editor.value) flushSourceEditors(editor.value) })
+const blockDrag = useBlockDrag(() => editor.value, () => {
+  // 拖拽/移动块前提交源码面板，同样是尽力而为：抛错不能中断拖拽本身。
+  try { if (editor.value) flushSourceEditors(editor.value) } catch { /* 拖拽继续 */ }
+})
 function refreshWritingStats() {
   const ed = editor.value
   if (!ed) return
@@ -665,21 +661,17 @@ async function setLink() {
     cmd((c) => c.extendMarkRange("link").unsetLink());
     return;
   }
-  try {
-    const { value } = await ElMessageBox.prompt(
-      "输入链接地址（https://…）",
-      "插入链接",
-      {
-        inputPattern: /^https?:\/\/.+/,
-        inputErrorMessage: "链接需以 http:// 或 https:// 开头",
-        confirmButtonText: "确定",
-        cancelButtonText: "取消",
-      },
-    );
-    if (value) cmd((c) => c.extendMarkRange("link").setLink({ href: value }));
-  } catch {
-    /* 用户取消 */
-  }
+  // 原来是 try/catch{ /* 用户取消 */ }：输入框没能打开时工具栏按钮
+  // 看着完全没反应。取消仍然静默，框没打开要点出来。
+  const value = await promptAction("输入链接地址（https://…）", "插入链接", {
+    inputPattern: /^https?:\/\/.+/,
+    inputErrorMessage: "链接需以 http:// 或 https:// 开头",
+    confirmButtonText: "确定",
+    cancelButtonText: "取消",
+    failureHint: "链接输入框未能打开，请重试",
+  });
+  if (value === null) return;
+  if (value) cmd((c) => c.extendMarkRange("link").setLink({ href: value }));
 }
 
 function insertWikiLinkTrigger() {
@@ -718,10 +710,13 @@ function openImageActions(event: MouseEvent, pos: number) {
     ed.view.dispatch(ed.state.tr.setNodeMarkup(pos, undefined, { ...node.attrs, ...attrs }))
   }
   const editAttribute = async (key: 'alt' | 'title') => {
-    try {
-      const { value } = await ElMessageBox.prompt(key === 'alt' ? '图片无法显示时使用的说明文字' : '鼠标悬停时显示的图片标题', key === 'alt' ? '图片说明' : '图片标题', { inputValue: node.attrs[key] || '', confirmButtonText: '保存', cancelButtonText: '取消' })
-      update({ [key]: value })
-    } catch { /* cancelled */ }
+    // 同 setLink：框没打开要点出来，否则右键菜单里这项看着是死的。
+    const value = await promptAction(key === 'alt' ? '图片无法显示时使用的说明文字' : '鼠标悬停时显示的图片标题', key === 'alt' ? '图片说明' : '图片标题', {
+      inputValue: node.attrs[key] || '', confirmButtonText: '保存', cancelButtonText: '取消',
+      failureHint: '图片属性编辑框未能打开，请重试',
+    })
+    if (value === null) return
+    update({ [key]: value })
   }
   context.value = { open: true, x: event.clientX, y: event.clientY, label: '图片操作', actions: [
     { label: '修改图片说明…', run: () => { void editAttribute('alt') } },
@@ -791,7 +786,14 @@ async function searchTasks(query: string) {
   const result = await tauriCallSafe("search_tasks", { query });
   if (seq !== taskSearchSequence) return;
   taskSearchBusy.value = false;
-  taskOptions.value = result.ok ? result.data || [] : [];
+  if (!result.ok) {
+    // 修前 `result.ok ? ... : []`：后端检索失败时下拉静默变空，
+    // 用户以为"没有叫这个名字的任务"，其实刚报过错。
+    taskOptions.value = [];
+    ElMessage.error(result.error || "任务检索失败");
+    return;
+  }
+  taskOptions.value = result.data || [];
 }
 async function applyTask() {
   if (taskMode.value === "existing" && !taskChoice.value) return;
@@ -963,9 +965,9 @@ defineExpose({
           ? "已关联任务 · 完成状态同步"
           : "文内待办 · 可关联到任务中心")
       }}</span
-      ><button @click="linkTask" :disabled="taskState.busy.value">
+      ><button type="button" @click="linkTask" :disabled="taskState.busy.value">
         关联任务</button
-      ><button @click="taskState.refresh()">刷新状态</button>
+      ><button type="button" @click="taskState.refresh()">刷新状态</button>
     </div>
     <ElDialog
       v-model="taskDialog"
@@ -1022,17 +1024,6 @@ defineExpose({
 </template>
 
 <style scoped>
-.document-task-status {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  margin-top: 8px;
-  padding: 6px 10px;
-  border: 1px solid var(--c-border);
-  border-radius: 8px;
-  font-size: 12px;
-  color: var(--c-text-secondary);
-}
 .writing-drag-handle{position:fixed;z-index:100;width:24px;height:28px;display:grid;place-items:center;border:1px solid var(--c-border);border-radius:5px;background:var(--c-bg-card);color:var(--c-text-secondary);font-size:20px;cursor:grab;touch-action:none}.writing-drag-handle:hover,.writing-drag-handle.dragging{color:var(--c-primary);background:var(--c-bg-selected)}.writing-drag-handle.dragging{cursor:grabbing}.writing-drop-line{position:fixed;z-index:101;height:3px;background:var(--c-primary);pointer-events:none;border-radius:2px}.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .writing-stats {
   display: flex;
@@ -1071,6 +1062,7 @@ defineExpose({
   flex-wrap: wrap;
   align-items: center;
   gap: 10px;
+  margin-top: 8px;
   padding: 8px 14px;
   font-size: 12px;
   border-bottom: 1px solid var(--c-border);
@@ -1090,68 +1082,6 @@ defineExpose({
   overflow: hidden;
   background: var(--c-bg-card);
   color: var(--c-text);
-}
-
-.md-wysiwyg-toolbar {
-  display: flex;
-  flex-wrap: nowrap;
-  align-items: center;
-  gap: 2px;
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--c-border);
-  background: var(--c-bg-subtle);
-  flex-shrink: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.md-wysiwyg-toolbar::-webkit-scrollbar {
-  display: none;
-}
-
-.md-wysiwyg-toolbar button {
-  display: inline-grid;
-  place-items: center;
-  min-width: 30px;
-  height: 30px;
-  flex-shrink: 0;
-  white-space: nowrap;
-  border: 0;
-  background: transparent;
-  color: var(--c-text-regular);
-  font-size: 12px;
-  padding: 4px 8px;
-  border-radius: var(--c-radius-md, 6px);
-  cursor: pointer;
-  transition: background var(--motion-fast) var(--ease-out, ease-out);
-}
-.md-wysiwyg-toolbar button svg {
-  width: 16px;
-  height: 16px;
-}
-
-.md-wysiwyg-toolbar button:hover:not(:disabled) {
-  background: var(--c-bg-hover);
-  color: var(--c-text);
-}
-
-.md-wysiwyg-toolbar button.active {
-  background: var(--c-bg-selected);
-  color: var(--c-primary);
-  font-weight: 700;
-}
-
-.md-wysiwyg-toolbar button:disabled {
-  opacity: 0.4;
-  cursor: default;
-}
-
-.tb-sep {
-  flex-shrink: 0;
-  width: 1px;
-  height: 14px;
-  background: var(--c-border);
-  margin: 0 5px;
 }
 
 .md-table-toolbar {
@@ -1181,12 +1111,25 @@ defineExpose({
   font-size: 11px;
   cursor: pointer;
   white-space: nowrap;
+  /* 修前没有任何 transition：表格工具条 8 颗 + 气泡菜单 8 颗按钮，
+     悬停/选中是硬跳的，而同文件的工具栏按钮一直有过渡。 */
+  transition: background var(--motion-fast) var(--ease-out, ease-out),
+    color var(--motion-fast) var(--ease-out, ease-out);
 }
 .md-table-toolbar button:hover,
 .md-bubble-menu button:hover,
 .md-bubble-menu button.active {
   background: var(--c-bg-hover);
   color: var(--c-primary);
+}
+.md-table-toolbar button:active,
+.md-bubble-menu button:active {
+  transform: scale(0.94);
+}
+.md-table-toolbar button:focus-visible,
+.md-bubble-menu button:focus-visible {
+  outline: 2px solid var(--c-primary);
+  outline-offset: -2px;
 }
 .md-table-toolbar button.danger {
   color: var(--status-risk);
@@ -1417,16 +1360,9 @@ defineExpose({
   color: var(--c-text-placeholder);
 }
 
-/* WikiLink 补全弹窗（插件内联样式为亮色，这里覆盖为变量色，暗色兼容） */
-:deep(.wiki-link-suggestions) {
-  background: var(--c-bg-card) !important;
-  border: 1px solid var(--c-border) !important;
-  box-shadow: var(--shadow-md) !important;
-}
-
-:deep(.wiki-link-item) {
-  color: var(--c-text);
-}
+/* WikiLink 补全弹窗的样式在 src/shared/ui/ui-utils.css（全局）：
+   这里原来用 :deep() + !important 去盖插件写死的内联亮色，现在内联那层已经
+   清掉，全局规则直接生效，不再需要 !important。 */
 </style>
 
 <style>
@@ -1460,8 +1396,11 @@ defineExpose({
 .writing-block-menu { position: fixed; z-index: 3100; width: 280px; border: 1px solid var(--c-border); border-radius: 10px; background: var(--c-bg-card); color: var(--c-text); box-shadow: 0 12px 40px #0002; padding: 6px; }
 .writing-block-menu header { display: flex; justify-content: space-between; padding: 9px; font-size: 11px; color: var(--c-text-secondary); }
 .writing-block-menu .block-options { max-height: 270px; overflow: auto; }
-.writing-block-menu button { display: flex; align-items: center; gap: 12px; width: 100%; padding: 9px; text-align: left; border: 0; border-radius: 5px; background: transparent; color: inherit; cursor: pointer; font: inherit; }
+.writing-block-menu button { display: flex; align-items: center; gap: 12px; width: 100%; padding: 9px; text-align: left; border: 0; border-radius: 5px; background: transparent; color: inherit; cursor: pointer; font: inherit;
+  /* 修前没有 transition：斜杠菜单里 ↑↓ 移动选中项是硬跳的。 */
+  transition: background var(--motion-fast) var(--ease-out, ease-out); }
 .writing-block-menu button.selected, .writing-block-menu button:hover { background: var(--c-primary-light); }
+.writing-block-menu button:active { transform: scale(0.98); }
 .writing-block-menu .block-symbol { display: grid; place-items: center; width: 30px; height: 30px; border: 1px solid var(--c-border); background: var(--c-bg-card); border-radius: 5px; font-size: 16px; }
 .writing-block-menu strong { display: block; font-size: 12px; font-weight: 500; }
 .writing-block-menu small { display: block; font-size: 10px; margin-top: 3px; color: var(--c-text-secondary); }

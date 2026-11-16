@@ -214,7 +214,11 @@ function openPreview(type: 'daily' | 'weekly', styleId: string) {
 </template>
 
 <style scoped>
-.style-card:focus-visible { outline: 2px solid var(--c-accent, #49634a); outline-offset: 4px; }
+/* 修前 var(--c-accent, #49634a)：全仓库（src/ 下 grep = 0 命中）从来没有
+   定义过 --c-accent，所以回落色 #49634a（一抹哑绿）在**全部 8 套主题**里
+   都是焦点环的颜色，与 theme.css 的全局 :focus-visible { outline: 2px solid
+   var(--c-primary) } 不一致。 */
+.style-card:focus-visible { outline: 2px solid var(--c-primary); outline-offset: 4px; }
 .thumb-illustration { position: absolute; right: 4px; bottom: 3px; width: 100px; height: 64px; color: var(--style-color); }
 .card-thumb-mock:has(.thumb-illustration) .thumb-columns { max-width: 48%; }
 .card-thumb-mock[data-style='magic-prophet'] .thumb-sheet .thumb-ornament { display: none; }
@@ -258,7 +262,9 @@ function openPreview(type: 'daily' | 'weekly', styleId: string) {
 }
 
 .icon-blue { color: var(--c-primary); font-size: 18px; }
-.icon-amber { color: #d97706; font-size: 18px; }
+/* 修前 #d97706 是 Tailwind amber-600，本文件唯一一颗活的异色图标
+   （旁边的 .icon-blue 走的是 var(--c-primary)）。 */
+.icon-amber { color: var(--c-warning); font-size: 18px; }
 
 .group-name {
   font-size: 14px;
@@ -291,7 +297,12 @@ function openPreview(type: 'daily' | 'weekly', styleId: string) {
   flex-direction: column;
   cursor: pointer;
   box-shadow: var(--shadow-sm);
-  transition: all var(--motion-base) var(--ease-out);
+  /* 修前 transition: all：hover 时 transform/border-color/box-shadow 三个属性
+     共用一条曲线，其中布局属性的过渡是不该出现的。显式列出。 */
+  transition:
+    transform var(--motion-base) var(--ease-out),
+    border-color var(--motion-base) var(--ease-out),
+    box-shadow var(--motion-base) var(--ease-out);
 }
 
 .style-card:hover {
@@ -569,7 +580,11 @@ function openPreview(type: 'daily' | 'weekly', styleId: string) {
   padding: 4px 8px;
   border-radius: var(--c-radius-sm);
   cursor: pointer;
-  transition: all var(--motion-fast);
+  /* 修前 transition: all */
+  transition:
+    border-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    background var(--motion-fast) var(--ease-out);
 }
 
 .btn-preview:hover {

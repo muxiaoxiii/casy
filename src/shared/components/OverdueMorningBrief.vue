@@ -3,6 +3,7 @@ import { ref, onMounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { tauriCallSafe } from '../../core/tauriBridge'
 import { todayLocalISO } from '../utils/date'
+import { readStorage, writeStorage } from '../utils/safeStorage'
 import { Warning, Timer, Bell, Calendar, ArrowRight, Check } from '../icons'
 
 const router = useRouter()
@@ -63,13 +64,16 @@ async function loadBrief() {
 // ============================================================
 function shouldShow() {
   const today = todayLocalISO()
-  const lastShown = localStorage.getItem('casy_morning_brief_date')
+  const lastShown = readStorage('casy_morning_brief_date')
+  // 读失败时 lastShown 是 null，不等于 today → 会再显示一次早报。
+  // 这是对的：宁可多弹一次，也不要因为 storage 不可用就永久不再提醒逾期。
   return lastShown !== today
 }
 
 function markShown() {
   const today = todayLocalISO()
-  localStorage.setItem('casy_morning_brief_date', today)
+  // 写失败（隐私模式）不抛：早报照样显示，只是明天会再弹一次
+  writeStorage('casy_morning_brief_date', today)
 }
 
 // ============================================================

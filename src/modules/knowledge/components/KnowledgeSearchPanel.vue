@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Close, Refresh, Search, Setting } from '../../../shared/icons'
 import EmptyState from '../../../shared/components/EmptyState.vue'
@@ -37,8 +37,13 @@ async function refresh() {
   if (disposed) return
   statusError.value = result.ok ? '' : result.error || '读取索引状态失败'
   if (result.ok) status.value = result.data!
-  timer = setTimeout(refresh, 3000)
+  // 只在"索引任务"页继续轮询：检索页不渲染这些数据，3 秒一次纯属空转
+  if (tab.value === 'index') timer = setTimeout(refresh, 3000)
 }
+
+watch(tab, (next) => {
+  if (next === 'index' && !timer && !disposed) void refresh()
+})
 
 async function search() {
   const text = query.value.trim()
@@ -119,6 +124,7 @@ onBeforeUnmount(() => { disposed = true; ++sequence; clearTimeout(timer) })
         <el-button :icon="Refresh" :loading="refreshing" title="刷新索引状态" aria-label="刷新索引状态" @click="refresh" />
       </div>
       <el-alert v-if="statusError" :title="statusError" type="error" :closable="false" />
+      <div v-loading="refreshing && !status" class="index-body">
       <div v-if="status" class="index-counts" role="status">
         <span>已索引 <b>{{ status.indexed }} / {{ status.total }}</b></span>
         <span>排队 <b>{{ status.queued }}</b></span>
@@ -127,6 +133,7 @@ onBeforeUnmount(() => { disposed = true; ++sequence; clearTimeout(timer) })
       </div>
       <EmptyState v-if="status && !status.configured" type="custom" compact hide-action title="尚未配置向量接口" />
       <EmptyState v-else-if="status && !status.jobs.length" type="custom" compact hide-action title="暂无索引任务" />
+      <div v-else-if="!statusError" class="index-pending">正在读取索引状态…</div>
       <div v-for="job in status?.jobs || []" :key="job.id" class="index-job" :data-status="job.status">
         <div class="job-main">
           <button class="job-title" @click="emit('navigate', job.itemId)">{{ job.title }}</button>
@@ -136,6 +143,7 @@ onBeforeUnmount(() => { disposed = true; ++sequence; clearTimeout(timer) })
         </div>
         <el-button v-if="['queued', 'running'].includes(job.status)" :icon="Close" :disabled="mutating" title="取消索引" aria-label="取消索引" @click="act(job, true)" />
         <el-button v-else :icon="Refresh" :disabled="mutating || !status?.configured" :title="job.status === 'completed' ? '重建索引' : '重试索引'" :aria-label="job.status === 'completed' ? '重建索引' : '重试索引'" @click="act(job, false)" />
+      </div>
       </div>
     </template>
   </div>
@@ -151,5 +159,7 @@ onBeforeUnmount(() => { disposed = true; ++sequence; clearTimeout(timer) })
 .index-actions{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 16px}.index-actions .el-button{margin:0}
 .index-counts{display:flex;flex-wrap:wrap;gap:12px;padding:12px 0;border-bottom:1px solid var(--c-border);font-size:12px}.index-counts b{color:var(--c-primary);font-variant-numeric:tabular-nums}
 .index-job{display:flex;gap:12px;align-items:center;padding:14px 0;border-bottom:1px solid var(--c-border)}.job-main{display:grid;gap:5px;flex:1;min-width:0;overflow-wrap:anywhere}.job-title{border:0;padding:0;text-align:left;color:inherit;background:transparent;font:inherit;cursor:pointer;overflow-wrap:anywhere}.job-error{font-size:12px;color:var(--el-color-danger)}
+.index-body{min-height:120px}
+.index-pending{padding:28px 0;text-align:center;font-size:12px;color:var(--c-text-secondary)}
 .empty-state{padding:28px 0;text-align:center}
 </style>

@@ -11,7 +11,11 @@ const h = vi.hoisted(() => ({
   push: vi.fn(), trend: vi.fn(), status: vi.fn(), track: vi.fn(), hearings: vi.fn(), kpis: vi.fn(),
   on: vi.fn((_event: string, _callback: () => void) => vi.fn()),
 }))
+// 真 vue-router 的 push 返回 Promise。DashboardView 现在所有跳转都走 go()，
+// 它挂着 .catch；裸 vi.fn() 返回 undefined，.catch 会炸成与本测试无关的
+// uncaught exception（断言本身已通过，但测试进程会报错）。
 vi.mock('vue-router', () => ({ useRouter: () => ({ push: h.push }) }))
+beforeEach(() => { h.push.mockReset(); h.push.mockImplementation(async () => undefined) })
 vi.mock('../../src/core/plugin/context', () => ({ casyContext: { cases: { stats: h.status }, dashboard: {
   monthlyTaskTrend: h.trend, projectStatusDistribution: h.status, trackDistribution: h.track,
   upcomingHearings: h.hearings, todayKpis: h.kpis,

@@ -139,6 +139,32 @@ fn stamp(path: &Path) -> Result<String> {
     Ok(format!("{}:{modified}", metadata.len()))
 }
 
+/// 卷宗文件名前缀：优先案号，没有案号才退回案件 id 的前 8 位。
+///
+/// 两处调用点原来各写一半：`opts.name` 那条用 `&case.id[..8.min(len)]`（**字节**切片），
+/// `opts.content_name` 那条用 `case.id.get(..8)`。字节切片在多字节字符上会切在字符中间
+/// 直接 panic——案件 id 正常是 UUID 踩不到，但 dossier 导入与演示数据的 id 是自由文本。
+fn case_prefix(case: &db::cases::Case) -> String {
+    let code = case
+        .case_no
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| case.id.get(..8).unwrap_or(&case.id));
+    crate::files::sanitize_filename(code)
+}
+
+/// 状态错误条数上限：`tick` 每 10 秒跑一次，错误数组会整份发给前端并写进处理中心。
+/// 扫描循环本来就有 50 条的上限，目录不可用与向量未配置这两处没有——
+/// 一个挂着几百个失效目录的库会让这份数组无限增长。
+const MAX_STATUS_ERRORS: usize = 50;
+
+fn push_status_error(status: &mut SyncStatus, message: String) {
+    if status.errors.len() < MAX_STATUS_ERRORS {
+        status.errors.push(message);
+    }
+}
+
 fn scan(root: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
     if depth > 20 || out.len() > 100_000 {
         bail!("卷宗目录过深或文件超过 100,000 个");
@@ -264,13 +290,13 @@ impl Reconciler {
             let root = match Path::new(&root).canonicalize() {
                 Ok(root) => root,
                 Err(_) => {
-                    status.errors.push(format!("卷宗目录不可用：{root}"));
+                    push_status_error(&mut status, format!("卷宗目录不可用：{root}"));
                     continue;
                 }
             };
             let mut paths = vec![];
             if let Err(error) = scan(&root, 0, &mut paths) {
-                status.errors.push(error.to_string());
+                push_status_error(&mut status, error.to_string());
                 continue;
             }
             for path in paths {
@@ -290,9 +316,7 @@ impl Reconciler {
                     &current_stamp,
                     &mut status,
                 ) {
-                    if status.errors.len() < 50 {
-                        status.errors.push(format!("{}：{error}", path.display()));
-                    }
+                    push_status_error(&mut status, format!("{}：{error}", path.display()));
                 }
             }
         }
@@ -332,7 +356,7 @@ impl Reconciler {
                     }
                 }
             } else {
-                status.errors.push("自动向量索引尚未配置接口".into());
+                push_status_error(&mut status, "自动向量索引尚未配置接口".into());
             }
         }
         Ok(status)
@@ -421,12 +445,7 @@ impl Reconciler {
         let (mut name,named,content_named):(String,bool,Option<String>)=conn.query_row("SELECT f.file_name,s.named,s.content_named_job FROM case_files f JOIN workspace_file_state s ON s.file_id=f.id WHERE f.id=?1",[&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
         if opts.name && !named {
             let case = db::cases::get_case(conn, case_id)?;
-            let code = case
-                .case_no
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&case.id[..8.min(case.id.len())]);
-            let prefix = crate::files::sanitize_filename(code);
+            let prefix = case_prefix(&case);
             let new_name = if name.starts_with(&format!("{prefix}_")) {
                 name.clone()
             } else {
@@ -467,12 +486,7 @@ impl Reconciler {
                 if let Some(new_name) = content_name(&markdown, &name) {
                     let new_name = if opts.name {
                         let case = db::cases::get_case(conn, case_id)?;
-                        let code = case
-                            .case_no
-                            .as_deref()
-                            .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| case.id.get(..8).unwrap_or(&case.id));
-                        format!("{}_{}", crate::files::sanitize_filename(code), new_name)
+                        format!("{}_{}", case_prefix(&case), new_name)
                     } else {
                         new_name
                     };
@@ -572,5 +586,39 @@ mod tests {
             Some("北京市某法院民事判决书.pdf".into())
         );
         assert_eq!(content_name("正文没有可靠标题", "scan.pdf"), None);
+    }
+
+    /// 案件 id 正常是 UUID，但 dossier 导入与演示数据的 id 是自由文本。
+    /// `&id[..8]` 是**字节**切片，多字节字符上会切在字符中间直接 panic。
+    #[test]
+    fn case_prefix_never_slices_into_the_middle_of_a_character() {
+        let case = db::cases::Case {
+            id: "案件甲案件甲案件甲".into(),
+            case_no: None,
+            ..Default::default()
+        };
+        // 8 个字符 = 24 字节，get(..8) 落在字符中间 → 退回完整 id，不能 panic
+        assert_eq!(case_prefix(&case), "案件甲案件甲案件甲");
+    }
+
+    #[test]
+    fn case_prefix_prefers_the_case_number_over_the_id() {
+        let case = db::cases::Case {
+            id: "c1".into(),
+            case_no: Some("（2026）苏05民初404号".into()),
+            ..Default::default()
+        };
+        assert_eq!(case_prefix(&case), "（2026）苏05民初404号");
+    }
+
+    /// 案号只有空白时不能当"有案号"：否则前缀是空的，文件名变成 `_扫描件.pdf`。
+    #[test]
+    fn case_prefix_treats_a_blank_case_number_as_absent() {
+        let case = db::cases::Case {
+            id: "case-id-1234".into(),
+            case_no: Some("   ".into()),
+            ..Default::default()
+        };
+        assert_eq!(case_prefix(&case), "case-id-");
     }
 }

@@ -78,8 +78,9 @@ onUnmounted(() => { if (unlisten) unlisten() })
 .review-banner {
   position: fixed;
   top: 0;
-  /* 侧栏折叠态宽 48px（App.vue）；不用 --sidebar-width（theme.css 中为 216px，会错位） */
-  left: 48px;
+  /* 同 ReminderBanner：折叠态 68px、展开态 216px，48px 两个都不对。
+     左偏移由 App.vue 按折叠态下行内下发。 */
+  left: var(--app-banner-left, 68px);
   right: 0;
   z-index: 2000;
   display: flex;
@@ -88,7 +89,8 @@ onUnmounted(() => { if (unlisten) unlisten() })
   padding: 10px 20px;
   background: var(--bg-warning-weak);
   border-bottom: 2px solid var(--c-warning);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+  /* 修前硬编码阴影 */
+  box-shadow: var(--shadow-md);
 }
 
 .banner-icon {
@@ -125,13 +127,16 @@ onUnmounted(() => { if (unlisten) unlisten() })
   flex-shrink: 0;
 }
 
-/* 过渡动画 */
+/* 过渡动画 —— 修前 transition: all：all 会把 margin/padding/border-radius
+   一起插值。改成显式属性列表（与 DegradedBanner 同一套口径）。 */
 .banner-slide-enter-active {
-  transition: all var(--motion-base)  ease-out;
+  transition: opacity var(--motion-base) var(--ease-out),
+    transform var(--motion-base) var(--ease-out);
 }
 
 .banner-slide-leave-active {
-  transition: all var(--motion-base)  ease-in;
+  transition: opacity var(--motion-base) var(--ease-in),
+    transform var(--motion-base) var(--ease-in);
 }
 
 .banner-slide-enter-from {

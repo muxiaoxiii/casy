@@ -3,7 +3,8 @@ import { useFormBaseline } from '../../../composables/useFormBaseline'
 // W5 · DEVONthink 式 Smart Rules 设置面板（自包含，由主代理挂载进设置页）
 // 匹配语义：对匹配字段做大小写不敏感的子串匹配；OCR 文本类规则在 OCR 完成后自动生效。
 import { ref, onMounted } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
+import { confirmAction } from '../../../shared/composables/useConfirmAction'
 import { Plus, Refresh, VideoPlay } from '../../../shared/icons'
 import { tauriCall, tauriCallSafe } from '../../../core/tauriBridge'
 import EmptyState from '../../../shared/components/EmptyState.vue'
@@ -31,6 +32,7 @@ interface RuleForm {
 
 const rules = ref<SmartRule[]>([])
 const loading = ref(false)
+const loadError = ref('')
 const saving = ref(false)
 const runningAll = ref(false)
 const dialogVisible = ref(false)
@@ -79,9 +81,17 @@ function actionSummary(rule: SmartRule): string {
 
 async function loadRules() {
   loading.value = true
-  const data = await tauriCall('list_smart_rules', {}, { silent: true })
-  if (data) rules.value = data
-  loading.value = false
+  loadError.value = ''
+  try {
+    // 不用 silent：失败时 tauriCall 返回 null，而 #empty 插槽会渲染
+    // "还没有规则 / 新建一条…"，等于在用户的真实规则还在库里的情况下
+    // 劝他再建一条重复的。
+    const res = await tauriCallSafe('list_smart_rules', {})
+    if (res.ok) rules.value = res.data || []
+    else { rules.value = []; loadError.value = res.error || '智能规则加载失败' }
+  } finally {
+    loading.value = false
+  }
 }
 
 const formDraft = useFormBaseline('智能规则', () => dialogVisible.value ? form.value : null, () => saving.value)
@@ -152,7 +162,7 @@ async function saveRule() {
 }
 
 async function toggleRule(rule: SmartRule, enabled: boolean) {
-  const id = await tauriCall('upsert_smart_rule', {
+  const res = await tauriCallSafe('upsert_smart_rule', {
     id: rule.id,
     name: rule.name,
     enabled,
@@ -161,22 +171,24 @@ async function toggleRule(rule: SmartRule, enabled: boolean) {
     actionType: rule.actionType,
     actionPayload: rule.actionPayload,
   })
-  if (id) {
+  if (res.ok) {
     rule.enabled = enabled
     ElMessage.success(enabled ? `规则「${rule.name}」已启用` : `规则「${rule.name}」已停用`)
+  } else {
+    // 开关是 :model-value 受控的，失败会自己弹回；这里补一句人话，
+    // 否则 tauriCall 的默认 toast 会把命令名原样砸给用户。
+    ElMessage.error(res.error || `规则「${rule.name}」切换失败`)
   }
 }
 
 async function removeRule(rule: SmartRule) {
-  try {
-    await ElMessageBox.confirm(
-      `确定删除规则「${rule.name}」？该操作不可撤销。`,
-      '删除规则',
-      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
-    )
-  } catch {
-    return
-  }
+  // 原来是 try/catch{ return }：确认框没能打开时删除按钮看着没反应。
+  if (!await confirmAction(
+    `确定删除规则「${rule.name}」？该操作不可撤销。`,
+    '删除规则',
+    { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消',
+      failureHint: '删除确认未能打开，请重试' }
+  )) return
   const res = await tauriCallSafe('delete_smart_rule', { id: rule.id })
   if (res.ok) {
     ElMessage.success('规则已删除')
@@ -187,15 +199,13 @@ async function removeRule(rule: SmartRule) {
 }
 
 async function runForAll() {
-  try {
-    await ElMessageBox.confirm(
-      '将对全部已登记文件执行所有启用的规则，可能修改文件分类、关键词并产生紧急通知。是否继续？',
-      '对全部文件立即执行',
-      { type: 'warning', confirmButtonText: '立即执行', cancelButtonText: '取消' }
-    )
-  } catch {
-    return
-  }
+  // 同上：这条会批量改文件分类并可能发紧急通知，确认框打不开必须说。
+  if (!await confirmAction(
+    '将对全部已登记文件执行所有启用的规则，可能修改文件分类、关键词并产生紧急通知。是否继续？',
+    '对全部文件立即执行',
+    { type: 'warning', confirmButtonText: '立即执行', cancelButtonText: '取消',
+      failureHint: '批量执行确认未能打开，请重试' }
+  )) return
   runningAll.value = true
   const affected = await tauriCall('run_smart_rules_for_all', {})
   runningAll.value = false

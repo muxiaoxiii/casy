@@ -7,7 +7,10 @@
     </h4>
 
     <div v-loading="loading" class="panel-body">
-      <template v-if="backlinks.length">
+      <el-alert v-if="loadError" :title="loadError" type="error" :closable="false">
+        <el-button text @click="loadBacklinks">重试</el-button>
+      </el-alert>
+      <template v-else-if="backlinks.length">
         <div
           v-for="link in backlinks"
           :key="link.id"
@@ -41,16 +44,16 @@
           />
         </div>
       </template>
-      <EmptyState v-else-if="!loading" type="custom" compact hide-action title="暂无其他模块引用此条目" />
-    </div>
+      <EmptyState v-else-if="!loading" type="custom" compact hide-action title="暂无其他模块引用此条目" />    </div>
   </div>
 </template>
 
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { Link, Delete, Document, Collection, Checked, Briefcase, Folder } from '../../../shared/icons'
+import { confirmAction } from '../../../shared/composables/useConfirmAction'
 import EmptyState from '../../../shared/components/EmptyState.vue'
 import { tauriCall, tauriCallSafe } from '../../../core/tauriBridge'
 
@@ -104,6 +107,7 @@ const props = defineProps<{
 const router = useRouter()
 const backlinks = ref<LinkDto[]>([])
 const loading = ref(false)
+const loadError = ref('')
 // 来源名缓存：'<type>:<id>' → 展示名
 const nameMap = ref<Record<string, string>>({})
 
@@ -150,6 +154,7 @@ function formatTime(t: string | null): string {
 
 /** 按来源类型批量解析来源展示名（links 表只存 ID，名称尽力解析） */
 async function resolveSourceNames(links: LinkDto[]) {
+  const reqId = loadSeq
   const types = [...new Set(links.map(l => l.sourceType))]
   const map: Record<string, string> = { ...nameMap.value }
 
@@ -170,27 +175,39 @@ async function resolveSourceNames(links: LinkDto[]) {
     }
     // file 来源：list_case_files 需要 caseId，反链侧无法反查，走 label 兜底
   }))
-
-  nameMap.value = map
+  // 期间用户可能又切了目标：旧目标的名称缓存不许覆盖新的
+  if (reqId === loadSeq) nameMap.value = map
 }
 
 let loadSeq = 0
 
 async function loadBacklinks() {
+  // 递增序号：切换 target 时在飞的旧响应既不许落地，也不许把 loading 留在 true。
+  const reqId = ++loadSeq
   if (!props.targetId) {
     backlinks.value = []
+    loading.value = false
     return
   }
-  // 竞态防护：快速切换 targetId 时旧响应不得覆盖新数据
-  const reqId = ++loadSeq
+  // 竞态防护：快速切换 targetId 时旧响应不得覆盖新数据。
+  // 同时先清空：否则新目标还在加载时，面板显示的是上一个目标的反链和计数。
+  backlinks.value = []
   loading.value = true
   const data = await tauriCall('get_backlinks', {
     targetType: props.targetType,
     targetId: props.targetId,
   }, { silent: true })
   if (reqId !== loadSeq) return
-  backlinks.value = data || []
   loading.value = false
+  // get_backlinks 失败时 tauriCall 返回 null。这里必须和"没有反链"区分开，
+  // 否则一次读取失败会被渲染成"暂无其他模块引用此条目"——用户以为自己的双链是坏的。
+  if (data === null) {
+    backlinks.value = []
+    loadError.value = '反链读取失败，请重试'
+    return
+  }
+  loadError.value = ''
+  backlinks.value = data || []
   if (backlinks.value.length) resolveSourceNames(backlinks.value)
 }
 
@@ -220,15 +237,13 @@ function goToSource(link: LinkDto) {
 }
 
 async function confirmRemove(link: LinkDto) {
-  try {
-    await ElMessageBox.confirm(
-      `确定删除来自「${sourceName(link)}」的这条引用吗？仅解除链接关系，不影响双方实体。`,
-      '删除反链',
-      { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning' }
-    )
-  } catch {
-    return // 用户取消
-  }
+  // 注释写着"用户取消"，但裸 catch 也吃掉确认框没能打开的情况。
+  if (!await confirmAction(
+    `确定删除来自「${sourceName(link)}」的这条引用吗？仅解除链接关系，不影响双方实体。`,
+    '删除反链',
+    { confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning',
+      failureHint: '删除确认未能打开，请重试' }
+  )) return
   const result = await tauriCallSafe('remove_link', { id: link.id })
   if (result.ok) {
     backlinks.value = backlinks.value.filter(l => l.id !== link.id)
@@ -358,6 +373,11 @@ defineExpose({ reload: loadBacklinks })
   color: var(--c-text-placeholder);
 }
 
+/* 修前只有 :hover 显现，没有 :focus-within，而 .bl-delete 与 .backlink-item
+   都不在 workspace.css 的两条全局兜底名单里——这枚"取消关联"按钮
+   对键盘用户和所有触屏设备永久不可见。
+   这正是 workspace.css:108-111 的注释说它为 NotificationBell 修掉的那件事；
+   机器枚举全仓 9 条 `X:hover Y { opacity: 1 }` 之后，这是唯一漏掉的一条。 */
 .bl-delete {
   flex-shrink: 0;
   opacity: 0;

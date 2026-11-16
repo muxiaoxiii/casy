@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { tauriCallSafe } from '../../../core/tauriBridge'
+import { promptAction } from '../../../shared/composables/useConfirmAction'
 import type { ProcedureBoard, ProcedureEvent, ProcedureItem, ProcedureAudit } from '../../../types/bindings'
 import EmptyState from '../../../shared/components/EmptyState.vue'
 import DeadlineChip from '../../../shared/ui/DeadlineChip.vue'
@@ -98,23 +99,33 @@ async function save() {
   const cleaned={...form.value}
   for(const key of ['forwardedOn','startOn','dueOn','internalOn','nextCheckOn','parentId','legacyKey','fileId','hearingId'] as const)cleaned[key]=cleaned[key] || null
   if(!cleaned.periodValue){cleaned.periodValue=null;cleaned.periodUnit=null}
-  const r=await tauriCallSafe('save_procedure_event',{event:cleaned,reason:reason.value})
-  saving.value=false
+  // 修前 saving.value=false 紧跟 await，没有 finally。tauriCallSafe 自己不 reject，
+  // 但这是"保存并重算"的主按钮——任何未来会抛的路径都会把按钮永久钉在禁用态。
+  let r
+  try { r=await tauriCallSafe('save_procedure_event',{event:cleaned,reason:reason.value}) }
+  finally { saving.value=false }
   if(target!==props.caseId)return
-  if(r.ok){editor.value=false;ElMessage.success('程序事件已保存，期限与处理状态已重算');await load();emit('changed')}else ElMessage.error(r.error)
+  if(r.ok){editor.value=false;ElMessage.success('程序事件已保存，期限与处理状态已重算');await load();emit('changed')}else ElMessage.error(r.error || '程序事件保存失败')
 }
 async function setState(i:ProcedureItem,status:string) {
+  // 原来 catch 里写的是"user cancelled"，但它同时吃掉输入框没能打开和
+  // set_procedure_item_state 抛异常——后者让用户以为状态已经改了。
+  const value = await promptAction(
+    status==='done'?'请记录提交凭证或本次查阅结果。查不到补充材料不等于不存在，必要时另定复查日。':'请填写重新办理或不适用的原因。',
+    '处理程序事项',
+    { inputType:'textarea', inputValidator:v=>!!v?.trim()||'请填写处理依据', confirmButtonText:'保存', cancelButtonText:'取消',
+      failureHint:'处理依据输入框未能打开，请重试' })
+  if (value === null) return
   try {
-    const {value}=await ElMessageBox.prompt(status==='done'?'请记录提交凭证或本次查阅结果。查不到补充材料不等于不存在，必要时另定复查日。':'请填写重新办理或不适用的原因。','处理程序事项',{inputType:'textarea',inputValidator:v=>!!v?.trim()||'请填写处理依据',confirmButtonText:'保存',cancelButtonText:'取消'})
     const r=await tauriCallSafe('set_procedure_item_state',{caseId:i.caseId,itemId:i.id,fingerprint:i.fingerprint,status,note:value})
-    if(r.ok)await load();else ElMessage.error(r.error)
-  } catch { /* user cancelled */ }
+    if(r.ok)await load();else ElMessage.error(r.error || '程序状态更新失败')
+  } catch (error) { ElMessage.error(error instanceof Error ? error.message : '更新程序状态失败') }
 }
 async function openHistory() {
   const id=props.caseId
   const r=await tauriCallSafe('get_procedure_history',{caseId:id})
   if(id!==props.caseId)return
-  if(r.ok && r.data){history.value=r.data;showHistory.value=true}else ElMessage.error(r.error)
+  if(r.ok && r.data){history.value=r.data;showHistory.value=true}else ElMessage.error(r.error || '修订记录读取失败')
 }
 function readableJson(s:string|null) {if(!s)return '无';try{return JSON.stringify(JSON.parse(s),null,2)}catch{return s}}
 </script>
@@ -171,6 +182,6 @@ function readableJson(s:string|null) {if(!s)return '无';try{return JSON.stringi
   </section>
 </template>
 <style scoped>
-.procedure-board{display:grid;gap:16px;color:var(--el-text-color-primary)}.board-head,.board-controls{flex-wrap:wrap}.board-head h3{margin:0}.actions .el-button{margin:0}.case-strip{overflow-x:auto;padding-bottom:4px}.case-chip{display:grid;gap:6px;text-align:left;min-width:190px;max-width:300px;flex-shrink:0;border:1px solid var(--el-border-color);border-radius:8px;padding:12px;background:var(--el-fill-color-light);color:inherit;cursor:pointer;white-space:normal}.case-chip span{font-size:12px;color:var(--el-text-color-secondary)}.procedure-item{grid-template-columns:150px minmax(0,1fr) auto;border:1px solid var(--el-border-color);border-radius:8px;padding:18px}.procedure-item.overdue{border-left:3px solid var(--el-color-danger)}.item-date{font-variant-numeric:tabular-nums}.item-date small{font-size:12px;color:var(--el-text-color-secondary)}.item-main h4{margin:10px 0 6px}.item-main p{margin:8px 0;font-size:13px;line-height:1.7;color:var(--el-text-color-secondary);overflow-wrap:anywhere}.case-link{border:0;padding:0;background:none;color:var(--el-color-primary);cursor:pointer;text-align:left}.item-actions .el-button{margin:0}.form-grid{grid-template-columns:1fr 1fr;gap:0 20px}.event-form .el-date-editor,.event-form .el-select{width:100%}.event-form .el-alert{margin:8px 0 18px}.event-form .el-checkbox{white-space:normal;height:auto;line-height:1.8;margin-bottom:14px}.event-row{padding:12px 0;border-bottom:1px solid var(--el-border-color-lighter)}.event-row span{flex:1;min-width:180px}.event-register summary,details summary{cursor:pointer;font-size:13px}.history-row{padding:16px 0;border-bottom:1px solid var(--el-border-color)}.history-grid{grid-template-columns:1fr 1fr}.history-grid pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;background:var(--el-fill-color-light);padding:10px}.footnote{margin:0}
+.procedure-board{display:grid;gap:16px;color:var(--el-text-color-primary)}.board-head,.board-controls{flex-wrap:wrap}.board-head h3{margin:0}.actions .el-button{margin:0}.case-strip{overflow-x:auto;padding-bottom:4px}.case-chip{display:grid;gap:6px;text-align:left;min-width:190px;max-width:300px;flex-shrink:0;border:1px solid var(--el-border-color);border-radius:8px;padding:12px;background:var(--el-fill-color-light);color:inherit;cursor:pointer;white-space:normal;transition:border-color var(--motion-fast) var(--ease-out),background var(--motion-fast) var(--ease-out),transform var(--motion-fast) var(--ease-out)}.case-chip:active{transform:scale(.99)}.case-chip span{font-size:12px;color:var(--el-text-color-secondary)}.procedure-item{grid-template-columns:150px minmax(0,1fr) auto;border:1px solid var(--el-border-color);border-radius:8px;padding:18px}.procedure-item.overdue{border-left:3px solid var(--el-color-danger)}.item-date{font-variant-numeric:tabular-nums}.item-date small{font-size:12px;color:var(--el-text-color-secondary)}.item-main h4{margin:10px 0 6px}.item-main p{margin:8px 0;font-size:13px;line-height:1.7;color:var(--el-text-color-secondary);overflow-wrap:anywhere}.case-link{border:0;padding:0;background:none;color:var(--el-color-primary);cursor:pointer;text-align:left;transition:color var(--motion-fast) var(--ease-out),opacity var(--motion-fast) var(--ease-out)}.case-link:active{opacity:.7}.item-actions .el-button{margin:0}.form-grid{grid-template-columns:1fr 1fr;gap:0 20px}.event-form .el-date-editor,.event-form .el-select{width:100%}.event-form .el-alert{margin:8px 0 18px}.event-form .el-checkbox{white-space:normal;height:auto;line-height:1.8;margin-bottom:14px}.event-row{padding:12px 0;border-bottom:1px solid var(--el-border-color-lighter)}.event-row span{flex:1;min-width:180px}.event-register summary,details summary{cursor:pointer;font-size:13px}.history-row{padding:16px 0;border-bottom:1px solid var(--el-border-color)}.history-grid{grid-template-columns:1fr 1fr}.history-grid pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;background:var(--el-fill-color-light);padding:10px}.footnote{margin:0}
 
 </style>

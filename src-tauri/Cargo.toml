@@ -35,6 +35,13 @@ uuid = { version = "1", features = ["v4"] }
 rust_xlsxwriter = "0.80"
 calamine = "0.36"
 zip = "0.6"
+# ZIP 文件名的 GBK/CP936 兜底解码（任务 09 压缩包透视）。
+# 注意：**不是新引入的 crate**——它早已在 Cargo.lock 里，是 reqwest / calamine 的
+# 传递依赖，二进制里也早就带着。这里只是把既有的传递依赖提升为直接依赖，
+# 不新增任何 crate、不改 Cargo.lock、不加二进制体积。
+# 为什么需要它：zip 0.6 对没有 UTF-8 标志位的条目名按 CP437 解码，中文 Windows
+# 压出来的包（GBK 名、无标志位）会变成乱码——而文件名正是归属推断的证据。
+encoding_rs = "0.8"
 age = { version = "0.11", default-features = false }
 base64 = "0.22"
 csv = "1"

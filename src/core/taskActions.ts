@@ -80,7 +80,10 @@ export async function undoLast(): Promise<boolean> {
     ElMessage.success(`已撤销：${action.label}`)
     return true
   } catch (err) {
-    ElMessage.error('撤销失败')
+    // 带上真实原因。原实现只弹"撤销失败"——而 undo 里抛的 error 已经带上了
+    // 后端文案（`恢复任务失败` / `撤销完成失败`），吞掉它等于让用户无从判断
+    // 是网络问题还是数据问题，也不知道该重试还是该放弃。
+    ElMessage.error(`撤销失败：${err instanceof Error ? err.message : String(err)}`)
     return false
   } finally {
     undoing = false

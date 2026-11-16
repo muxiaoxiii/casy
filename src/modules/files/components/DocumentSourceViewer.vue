@@ -90,8 +90,10 @@ function focusRegion(index:number){
       </div>
       <div v-if="hitPages.length>1" class="hit-pages"><el-button v-for="number in hitPages" :key="number" link :type="number===page?'primary':undefined" :disabled="busy" @click="go(number)">第 {{ number }} 页</el-button></div>
     </div>
-    <el-alert v-if="error" :title="error" type="error" :closable="false" />
-    <el-button v-if="error" :icon="Refresh" @click="load">重试</el-button>
+    <el-alert v-if="error" :title="error" type="error" :closable="false">
+      <!-- 重试按钮原来在 alert 外面，孤零零一个无样式按钮，且没有 loading 态 -->
+      <el-button text type="primary" :icon="Refresh" :loading="busy" @click="load">重试</el-button>
+    </el-alert>
     <div v-if="busy" class="source-loading" role="status">正在读取第 {{ page }} 页…</div>
     <div v-else-if="view" class="source-panes" :class="{'text-only':!view.imageData}">
       <div v-if="view.imageData" class="source-image-pane">
@@ -108,9 +110,13 @@ function focusRegion(index:number){
           <el-button :icon="Check" :loading="savingCorrection" @click="saveCorrection">保存校订</el-button>
           <el-button :icon="Close" :disabled="savingCorrection" @click="correcting=false">取消</el-button>
         </div>
+        <!-- "识别文字"在没有任何区域时，原来会顺着 v-else-if / v-else 落到最下面的
+     <pre> 上：用户明明选的是"识别文字"，看到的却是 Markdown 源码，
+     而且没有任何解释——会以为这个页面的识别结果就是一堆标记符号。 -->
         <div v-if="mode==='text'&&view.regions.length" class="source-text-lines">
           <button v-for="(region,index) in view.regions" :key="index" :class="{marked:marked.has(index),selected:selected===index}" @click="focusRegion(index)">{{ region.text }}</button>
         </div>
+        <div v-else-if="mode==='text'" class="source-empty-mode">这一页没有识别出可校订的文字区域</div>
         <DocumentMarkdown v-else-if="mode==='preview'" class="source-markdown" :markdown="view.markdown" :file-id="view.fileId" :job-id="view.jobId" />
         <pre v-else>{{ view.markdown }}</pre>
       </div>
@@ -125,6 +131,7 @@ function focusRegion(index:number){
 .source-correction{margin:12px 0}.source-correction .el-textarea{margin-bottom:8px}
 .source-panes{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(260px,1fr);height:72vh;min-height:0;border-top:1px solid var(--c-border)}.source-panes.text-only{grid-template-columns:1fr}.source-image-pane{overflow:auto;background:#e5e7eb;padding:16px}.source-page-image{position:relative;margin:0 auto;min-width:50%;line-height:0}.source-page-image img{width:100%;height:auto;display:block}.source-region{position:absolute;border:1px solid transparent;background:transparent;cursor:pointer;padding:0}.source-region:hover,.source-region:focus-visible{border-color:#0284c7;background:#0ea5e922}.source-region.marked{background:#eab30844;border-color:#ca8a04}.source-region.selected{background:#0ea5e944;border:2px solid #0284c7}
 .source-text-pane{overflow:auto;padding:16px;min-width:0}.source-text-lines{display:flex;flex-direction:column;gap:4px;margin-top:14px}.source-text-lines button{text-align:left;padding:6px 8px;background:transparent;border:0;border-left:3px solid transparent;color:var(--c-text);font:inherit;line-height:1.65;overflow-wrap:anywhere;cursor:pointer}.source-text-lines button.marked{background:#eab30822;border-left-color:#ca8a04}.source-text-lines button.selected{background:#0ea5e922;border-left-color:#0284c7}.source-text-pane pre{white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;line-height:1.7}.source-loading{height:72vh;display:grid;place-items:center;color:var(--c-text-secondary)}
+.source-empty-mode{margin-top:14px;padding:24px 12px;text-align:center;font-size:13px;color:var(--c-text-secondary);border:1px dashed var(--c-border);border-radius:8px}
 .source-markdown{line-height:1.7;overflow-x:auto;margin-top:14px}.source-markdown :deep(table){border-collapse:collapse;width:100%;margin:12px 0;font-variant-numeric:tabular-nums}.source-markdown :deep(td),.source-markdown :deep(th){border:1px solid var(--c-border,#cbd5e1);padding:7px 10px;min-width:65px;vertical-align:middle}.source-markdown :deep(blockquote){margin:12px 0;padding:8px 12px;border-left:3px solid #d97706;background:#f59e0b12}.source-markdown :deep(img){max-width:100%}
 
 

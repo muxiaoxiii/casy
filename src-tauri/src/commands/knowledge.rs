@@ -1,5 +1,6 @@
 use super::run_blocking;
 use crate::db;
+use crate::db::cases::escape_like_pattern;
 use crate::document_pipeline::assets;
 
 #[derive(serde::Deserialize)]
@@ -11,50 +12,64 @@ pub struct KnowledgeFilter {
     pub law_name: Option<String>,
 }
 
+/// 拼出 list_knowledge 的 WHERE 段与绑定值。
+/// 抽成纯函数是为了能直接对 `%` / `_` / `\` 做断言——不转义时
+/// MCP 传一个 '%' 就命中全表，而这条路只有经 MCP 才走得到。
+fn build_knowledge_where(
+    filter: Option<&KnowledgeFilter>,
+) -> (String, Vec<Box<dyn rusqlite::types::ToSql>>) {
+    let mut sql = String::from("SELECT * FROM knowledge_items WHERE 1=1");
+    let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+    let mut idx = 1;
+
+    if let Some(f) = filter {
+        if let Some(cat) = &f.category {
+            if !cat.is_empty() {
+                sql.push_str(&format!(" AND category = ?{}", idx));
+                params.push(Box::new(cat.clone()));
+                idx += 1;
+            }
+        }
+        if let Some(case_id) = &f.case_id {
+            if !case_id.is_empty() {
+                sql.push_str(&format!(" AND linked_case_id = ?{}", idx));
+                params.push(Box::new(case_id.clone()));
+                idx += 1;
+            }
+        }
+        if let Some(law) = &f.law_name {
+            if !law.is_empty() {
+                sql.push_str(&format!(" AND law_name = ?{}", idx));
+                params.push(Box::new(law.clone()));
+                idx += 1;
+            }
+        }
+        if let Some(search) = &f.search {
+            if !search.is_empty() {
+                // 转义 LIKE 元字符：不转义时 MCP 传一个 '%' 就命中全表
+                // （最多 LIMIT 2000 行），传 '\' 还会当转义符把模式写坏。
+                // search_knowledge_inner 的同一条路径一直是转义的，两边对齐。
+                sql.push_str(&format!(
+                    " AND (title LIKE ?{0} ESCAPE '\\' OR content LIKE ?{0} ESCAPE '\\' OR COALESCE(tags,'') LIKE ?{0} ESCAPE '\\')",
+                    idx
+                ));
+                // escape_like_pattern 自己就带上首尾 %，不要再包一层
+                params.push(Box::new(escape_like_pattern(search)));
+            }
+        }
+    }
+
+    sql.push_str(" ORDER BY updated_at DESC LIMIT 2000");
+    (sql, params)
+}
+
 #[tauri::command]
 pub async fn list_knowledge(
     filter: Option<KnowledgeFilter>,
 ) -> Result<Vec<serde_json::Value>, String> {
     run_blocking(move || {
         let conn = db::open_db()?;
-        let mut sql = String::from("SELECT * FROM knowledge_items WHERE 1=1");
-        let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-        let mut idx = 1;
-
-        if let Some(f) = &filter {
-            if let Some(cat) = &f.category {
-                if !cat.is_empty() {
-                    sql.push_str(&format!(" AND category = ?{}", idx));
-                    params.push(Box::new(cat.clone()));
-                    idx += 1;
-                }
-            }
-            if let Some(case_id) = &f.case_id {
-                if !case_id.is_empty() {
-                    sql.push_str(&format!(" AND linked_case_id = ?{}", idx));
-                    params.push(Box::new(case_id.clone()));
-                    idx += 1;
-                }
-            }
-            if let Some(law) = &f.law_name {
-                if !law.is_empty() {
-                    sql.push_str(&format!(" AND law_name = ?{}", idx));
-                    params.push(Box::new(law.clone()));
-                    idx += 1;
-                }
-            }
-            if let Some(search) = &f.search {
-                if !search.is_empty() {
-                    sql.push_str(&format!(
-                        " AND (title LIKE ?{0} OR content LIKE ?{0} OR tags LIKE ?{0})",
-                        idx
-                    ));
-                    params.push(Box::new(format!("%{}%", search)));
-                }
-            }
-        }
-
-        sql.push_str(" ORDER BY updated_at DESC LIMIT 2000");
+        let (sql, params) = build_knowledge_where(filter.as_ref());
 
         let mut stmt = conn.prepare(&sql)?;
         let param_refs: Vec<&dyn rusqlite::types::ToSql> =
@@ -476,7 +491,11 @@ pub async fn list_knowledge_document_sources() -> Result<Vec<KnowledgeDocumentSo
 }
 
 /// 知识条目自有配图目录：正文只存 `assets/<sha>.png` 引用，字节落盘在此。
-fn knowledge_asset_root(note_id: &str) -> anyhow::Result<std::path::PathBuf> {
+///
+/// `pub(crate)`：inbox_exports 的「另存到知识」要把捕获资产写进**目标条目自己**
+/// 的目录与 manifest（规格 §2.3：不能直接复制原相对路径，必须生成该目标可解析的
+/// 引用）。这里保持与写入路径同一套标识校验，不另写一份。
+pub(crate) fn knowledge_asset_root(note_id: &str) -> anyhow::Result<std::path::PathBuf> {
     anyhow::ensure!(
         !note_id.is_empty()
             && note_id
@@ -660,10 +679,19 @@ pub fn import_pageindex_inner(
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     drop(nodes_stmt);
+    // 先把所有节点的知识 ID 分配好，再统一解析父子。
+    // 原来是边遍历边建 id_map，而遍历顺序是 ORDER BY page_start,level：
+    // 多段/乱序的 PageIndex 树里父节点的 page_start 可能大于子节点，
+    // 那时 id_map 里还没有父节点，子节点会被静默挂到根级——结构凭空少一层且没有任何提示。
     let mut id_map = std::collections::HashMap::<String, String>::new();
+    for (node_id, ..) in &nodes {
+        id_map.insert(node_id.clone(), db::new_id());
+    }
     let mut child_count = 0usize;
     for (node_id, parent_node_id, title, summary, _level, page_start, page_end) in nodes {
-        let knowledge_id = db::new_id();
+        // 只查不删：父节点可能在本行之前就处理完（ORDER BY page_start,level 不保证父先子后），
+        // 一旦消费掉自己的 id，后面引用它的子节点就查不到父、被静默挂到根级。
+        let knowledge_id = id_map.get(&node_id).cloned().unwrap_or_else(db::new_id);
         let parent_id = parent_node_id
             .as_ref()
             .and_then(|id| id_map.get(id))
@@ -686,10 +714,17 @@ pub fn import_pageindex_inner(
              VALUES(?1,'knowledge',?2,'knowledge',?3,'pageindex:structure',?4)",
             rusqlite::params![db::new_id(), knowledge_id, root_id, root_title],
         )?;
-        id_map.insert(node_id, knowledge_id);
         child_count += 1;
     }
     tx.commit()?;
+    // 触到 LIMIT 500 就要说出来：其余结构节点是被静默丢掉的，
+    // child_count 会停在 500 而用户看不出有任何遗漏。
+    if child_count >= 500 {
+        log::warn!(
+            "PageIndex 导入触到 500 节点上限，file_id={} 的后续结构节点未沉淀",
+            file_id
+        );
+    }
     Ok(PageIndexImportResultDto {
         knowledge_id: root_id,
         child_count,
@@ -870,6 +905,9 @@ pub async fn delete_knowledge(id: String) -> Result<(), String> {
             [&id],
         )?;
         tx.execute("DELETE FROM knowledge_items WHERE id = ?1", [&id])?;
+        // 断掉这个知识条目名下的资产链接（只删链接，不删资产——同一张图可能
+        // 还挂在任务/日程/案件文件上）。
+        super::inbox_exports::unlink_entity(&tx, "knowledge_item", &id)?;
         tx.commit()?;
         // N4-new：回收该笔记自有的配图目录 knowledge-artifacts/<note_id>/（best-effort）
         match knowledge_artifact_dir(&id) {
@@ -943,7 +981,7 @@ fn search_knowledge_inner(
 
     let mut seen: std::collections::HashSet<String> =
         items.iter().map(|item| item.id.clone()).collect();
-    let like_query = format!("%{}%", query.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    let like_query = super::like_pattern(query);
     let mut stmt = conn.prepare(
         "SELECT * FROM knowledge_items
          WHERE title LIKE ?1 ESCAPE '\\'
@@ -991,23 +1029,33 @@ pub async fn knowledge_stats() -> Result<KnowledgeStatsDto, String> {
 pub async fn list_knowledge_versions(item_id: String) -> Result<Vec<KnowledgeVersionDto>, String> {
     run_blocking(move || {
         let conn = db::open_db()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, content, changed_at, change_reason FROM knowledge_versions
-             WHERE item_id = ?1 ORDER BY changed_at DESC LIMIT 50",
-        )?;
-        let versions: Vec<KnowledgeVersionDto> = stmt
-            .query_map(rusqlite::params![item_id], |row| {
-                Ok(KnowledgeVersionDto {
-                    id: row.get::<_, String>("id")?,
-                    content: row.get::<_, String>("content")?,
-                    changed_at: row.get::<_, Option<String>>("changed_at")?,
-                    change_reason: row.get::<_, Option<String>>("change_reason")?,
-                })
-            })?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        Ok(versions)
+        list_knowledge_versions_inner(&conn, &item_id)
     })
     .await
+}
+
+fn list_knowledge_versions_inner(
+    conn: &rusqlite::Connection,
+    item_id: &str,
+) -> anyhow::Result<Vec<KnowledgeVersionDto>> {
+    let mut stmt = conn.prepare(
+        // rowid 兜底：changed_at 是 datetime('now','localtime')，只到秒。
+        // maybe_snapshot_edit 写版本行、外层 UPDATE 改 updated_at 都发生在同一秒内，
+        // 没有 tiebreaker 时历史面板两次取回的顺序可能不同，LIMIT 50 的边界也会随机漂移。
+        "SELECT id, content, changed_at, change_reason FROM knowledge_versions
+         WHERE item_id = ?1 ORDER BY changed_at DESC, rowid DESC LIMIT 50",
+    )?;
+    let versions: Vec<KnowledgeVersionDto> = stmt
+        .query_map(rusqlite::params![item_id], |row| {
+            Ok(KnowledgeVersionDto {
+                id: row.get::<_, String>("id")?,
+                content: row.get::<_, String>("content")?,
+                changed_at: row.get::<_, Option<String>>("changed_at")?,
+                change_reason: row.get::<_, Option<String>>("change_reason")?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(versions)
 }
 
 /// 对比两个版本的差异
@@ -1255,6 +1303,20 @@ pub async fn create_knowledge(data: CreateKnowledgeInput) -> Result<String, Stri
 
 pub(super) fn create_knowledge_in_transaction(conn: &rusqlite::Connection, data: CreateKnowledgeInput) -> anyhow::Result<String> {
         let id = db::new_id();
+        create_knowledge_in_transaction_with_id(conn, &id, data)?;
+        Ok(id)
+}
+
+/// 用调用方指定的 ID 建知识条目。
+///
+/// 为什么需要这个变体：多目标「另存到知识」（`commands::inbox_exports`）必须**先**
+/// 知道条目 ID——资产的 manifest 和 `assets/<sha>.png` 都放在
+/// `knowledge-artifacts/<note_id>/` 下，ID 不定就没法建产物目录；而正文里的
+/// `assets/<sha>.png` 引用又必须在写 `knowledge_items` 之前生成。
+/// 原来只有"内部自己 new_id"一个入口，于是另存路径只能拿一个临时 ID 建目录、
+/// 再让 create 另生成一个真 ID——结果是资产落在 A 目录、条目是 B，
+/// `read_knowledge_asset(B, ...)` 永远找不到图。拆成 with_id 变体让两边的 ID 一致。
+pub(super) fn create_knowledge_in_transaction_with_id(conn: &rusqlite::Connection, id: &str, data: CreateKnowledgeInput) -> anyhow::Result<()> {
         let now = db::now_local();
 
         // 块级化（§8.2）：block_type 限 page/block/reference，缺省 'page'
@@ -1263,6 +1325,16 @@ pub(super) fn create_knowledge_in_transaction(conn: &rusqlite::Connection, data:
             "reference" => "reference",
             _ => "page",
         };
+
+        // parentId 也要过 validate_parent：原来只有 update 路径校验，
+        // 于是 create 可以塞一个不存在/悬空的 parent_id，造出一个
+        // 谁也不会把它当子节点的笔记（knowledge_stats 和 list_knowledge 却都算它）。
+        // 空串归一成 NULL：update 路径对 '' 会报"上级笔记不存在"，
+        // create 却会把它原样写进列里——同一个语义两种结果。
+        let parent_id = data.parent_id.as_deref().filter(|p| !p.is_empty());
+        if let Some(parent) = parent_id {
+            validate_parent(conn, &id, parent)?;
+        }
 
         conn.execute(
             "INSERT INTO knowledge_items (id, title, category, content, tags, source_type, source_id,
@@ -1282,14 +1354,14 @@ pub(super) fn create_knowledge_in_transaction(conn: &rusqlite::Connection, data:
                 data.article_no.as_deref(),
                 data.effective_date.as_deref(),
                 data.status.as_str(),
-                data.parent_id.as_deref(),
+                parent_id,
                 block_type,
                 now,
             ],
         )?;
 
-        sync_wiki_links(conn, &id, &data.content)?;
-        Ok(id)
+        sync_wiki_links(conn, id, &data.content)?;
+        Ok(())
 }
 
 /// 从选中文本创建知识条目
@@ -1343,26 +1415,54 @@ pub async fn link_knowledge_to_case(
 ) -> Result<(), String> {
     run_blocking(move || {
         let conn = db::open_db()?;
-
-        // 更新 knowledge_items 的 linked_case_id
-        conn.execute(
-            "UPDATE knowledge_items SET linked_case_id = ?1, updated_at = datetime('now','localtime')
-             WHERE id = ?2",
-            rusqlite::params![case_id, knowledge_id],
-        )?;
-
-        // 同时在 knowledge_relations 中记录关系（如果 source 和 target 都存在）
-        let rel_type = relation_type.unwrap_or_else(|| "related".to_string());
-        let rel_id = db::new_id();
-        let _ = conn.execute(
-            "INSERT OR IGNORE INTO knowledge_relations (id, source_id, target_id, relation_type)
-             VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![rel_id, knowledge_id, case_id, rel_type],
-        );
-
-        Ok(())
+        link_knowledge_to_case_inner(&conn, &knowledge_id, &case_id, relation_type)
     })
     .await
+}
+
+fn link_knowledge_to_case_inner(
+    conn: &rusqlite::Connection,
+    knowledge_id: &str,
+    case_id: &str,
+    relation_type: Option<String>,
+) -> anyhow::Result<()> {
+    // 不存在即报错：原来是裸 UPDATE，0 行命中照样返回 Ok(())，
+    // 于是 useKnowledgeCapture 会对一个不存在的笔记 id 弹"已关联案件"，
+    // 而什么都没写进去（与 update_knowledge 的同类修复对齐）。
+    let exists: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM knowledge_items WHERE id=?1)",
+        [knowledge_id],
+        |row| row.get(0),
+    )?;
+    if exists == 0 {
+        anyhow::bail!("知识条目不存在: {knowledge_id}");
+    }
+    let case_exists: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM cases WHERE id=?1)",
+        [case_id],
+        |row| row.get(0),
+    )?;
+    if case_exists == 0 {
+        anyhow::bail!("关联的案件不存在: {case_id}");
+    }
+
+    conn.execute(
+        "UPDATE knowledge_items SET linked_case_id = ?1, updated_at = datetime('now','localtime')
+         WHERE id = ?2",
+        rusqlite::params![case_id, knowledge_id],
+    )?;
+
+    // 以前这里还会往 knowledge_relations 插一行，target_id 绑的是 case_id。
+    // 那张表的 target_id 是 `REFERENCES knowledge_items(id)`（schema.rs:511），
+    // 而线上连接全部开着 foreign_keys，所以那条 INSERT 从来都是
+    // FOREIGN KEY constraint failed；`let _ =` 又把错误吞了，
+    // 命令返回 Ok(())，前端照弹"已关联案件"。
+    // 知识↔案件关系的事实源就是 linked_case_id（list_knowledge 的 caseId 筛选、
+    // get_knowledge_graph 的 linked_case 边都读它），这里不再假装多写一张表。
+    // relation_type 随之失去写入方：它是自由文本，而表的 CHECK 只认 5 个固定值，
+    // 真要落库得先在服务端校验枚举，届时再一起接上。
+    let _ = relation_type;
+    Ok(())
 }
 
 /// 关联知识条目到法条
@@ -1374,14 +1474,32 @@ pub async fn link_knowledge_to_law(
 ) -> Result<(), String> {
     run_blocking(move || {
         let conn = db::open_db()?;
-        conn.execute(
-            "UPDATE knowledge_items SET law_name = ?1, article_no = ?2, updated_at = datetime('now','localtime')
-             WHERE id = ?3",
-            rusqlite::params![law_name, article_no, knowledge_id],
-        )?;
-        Ok(())
+        link_knowledge_to_law_inner(&conn, &knowledge_id, &law_name, article_no)
     })
     .await
+}
+
+fn link_knowledge_to_law_inner(
+    conn: &rusqlite::Connection,
+    knowledge_id: &str,
+    law_name: &str,
+    article_no: Option<String>,
+) -> anyhow::Result<()> {
+    // 同 link_knowledge_to_case：0 行命中要报错，不能静默成功
+    let exists: i64 = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM knowledge_items WHERE id=?1)",
+        [knowledge_id],
+        |row| row.get(0),
+    )?;
+    if exists == 0 {
+        anyhow::bail!("知识条目不存在: {knowledge_id}");
+    }
+    conn.execute(
+        "UPDATE knowledge_items SET law_name = ?1, article_no = ?2, updated_at = datetime('now','localtime')
+         WHERE id = ?3",
+        rusqlite::params![law_name, article_no, knowledge_id],
+    )?;
+    Ok(())
 }
 
 /// 对比版本与当前内容的差异
@@ -2036,5 +2154,303 @@ fn line_diff(old: &str, new: &str) -> Vec<DiffLineDto> {
         assert_eq!(diff.iter().filter(|d|d.diff_type=="added").count(),1);
         assert_eq!(diff.iter().filter(|d|d.diff_type=="equal").count(),3);
         assert_eq!(super::line_diff("甲\n删去\n乙","甲\n乙").iter().filter(|d|d.diff_type=="removed").count(),1);
+    }
+}
+
+// ── 本轮审计修复的回归测试 ─────────────────────────────────
+//
+// 每条都对应一个真实缺陷；写完后临时回退修复确认过是红的。
+#[cfg(test)]
+mod knowledge_audit_tests {
+    use super::*;
+
+    fn test_conn() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::db::schema::SCHEMA_SQL).unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+        crate::db::schema::run_migrations(&conn, 1).unwrap();
+        // 线上连接全部开着 FK；不开的话下面那条"FK 一定失败"的断言是空的
+        conn.execute("PRAGMA foreign_keys = ON", []).unwrap();
+        conn
+    }
+
+    fn note(conn: &rusqlite::Connection, id: &str, title: &str, content: &str) {
+        conn.execute(
+            "INSERT INTO knowledge_items (id, title, category, content) VALUES (?1, ?2, 'reference', ?3)",
+            rusqlite::params![id, title, content],
+        )
+        .unwrap();
+    }
+
+    fn case(conn: &rusqlite::Connection, id: &str) {
+        conn.execute(
+            "INSERT INTO cases (id, case_name, client_name) VALUES (?1, '案件', '委托人')",
+            [id],
+        )
+        .unwrap();
+    }
+
+    // ── list_knowledge 的 LIKE 元字符 ───────────────────────
+
+    /// 走的是 MCP knowledge_search 那条路：`%` 必须只匹配字面的 `%`。
+    /// 修复前 `%` 会命中全表（LIMIT 2000），等于搜索框打一个百分号返回所有笔记。
+    #[test]
+    fn list_knowledge_search_treats_wildcards_literally() {
+        let conn = test_conn();
+        note(&conn, "literal", "字面", "证据 50% a_b");
+        note(&conn, "other", "别的", "证据 500 aXb");
+
+        let run = |q: &str| -> Vec<String> {
+            let (sql, params) = build_knowledge_where(Some(&KnowledgeFilter {
+                category: None,
+                case_id: None,
+                search: Some(q.to_string()),
+                law_name: None,
+            }));
+            let refs: Vec<&dyn rusqlite::types::ToSql> =
+                params.iter().map(|p| p.as_ref()).collect();
+            let mut stmt = conn.prepare(&sql).unwrap();
+            stmt.query_map(refs.as_slice(), |row| row.get::<_, String>("id"))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+
+        assert_eq!(run("50%"), vec!["literal".to_string()], "'%' 不是通配符");
+        assert_eq!(run("a_b"), vec!["literal".to_string()], "'_' 不是通配符");
+        // build_knowledge_where 只造 WHERE，不造 ORDER BY，所以多行时的先后
+        // 是查询计划给的、不是承诺的。`npm test` 并行跑全套时这条断言随机红
+        // （拿到 ["other","literal"]）——那是测试自己的问题，不是转义回归。
+        // 这里断言的语义是"两条都命中"，与顺序无关，故排序后比较。
+        let mut both = run("证据");
+        both.sort();
+        assert_eq!(both, vec!["literal".to_string(), "other".to_string()]);
+        assert!(run("不存在的词").is_empty());
+    }
+
+    /// `ESCAPE '\'` 一旦声明，模式里的反斜杠就必须转义，否则它会当成转义前缀
+    /// 把后一个字符吃掉。所以断言的是"两者成对出现"这个不变量，而不是匹配结果
+    /// （不声明 ESCAPE 时 SQLite 把 \ 当普通字符，单看结果是分不出对错的）。
+    #[test]
+    fn list_knowledge_search_pairs_escape_clause_with_an_escaped_pattern() {
+        use rusqlite::types::ToSql;
+        let (sql, params) = build_knowledge_where(Some(&KnowledgeFilter {
+            category: None,
+            case_id: None,
+            search: Some(r"a\b".to_string()),
+            law_name: None,
+        }));
+        assert!(sql.contains(r"LIKE ?1 ESCAPE '\'"), "SQL 必须声明转义符：{sql}");
+        // String 的 to_sql 走 Borrowed、字面量走 Owned，先归一成 Value 再比
+        let bound = match params[0].to_sql().unwrap() {
+            rusqlite::types::ToSqlOutput::Owned(value) => value,
+            rusqlite::types::ToSqlOutput::Borrowed(value) => value.into(),
+            other => panic!("预期绑定一个文本值，实际 {other:?}"),
+        };
+        assert_eq!(
+            bound,
+            rusqlite::types::Value::Text(r"%a\\b%".to_string()),
+            "模式里的反斜杠必须自己被转义"
+        );
+    }
+
+    // ── link_knowledge_to_* 的静默成功 ──────────────────────
+
+    /// 原来是裸 UPDATE，0 行命中照样 Ok(())，前端于是对一个不存在的笔记弹"已关联案件"。
+    #[test]
+    fn linking_a_missing_note_is_an_error_not_a_silent_success() {
+        let conn = test_conn();
+        case(&conn, "c1");
+
+        let err = link_knowledge_to_case_inner(&conn, "ghost", "c1", None).unwrap_err();
+        assert!(err.to_string().contains("知识条目不存在"), "实际：{err}");
+
+        let err = link_knowledge_to_law_inner(&conn, "ghost", "民法典", None).unwrap_err();
+        assert!(err.to_string().contains("知识条目不存在"), "实际：{err}");
+    }
+
+    #[test]
+    fn linking_a_missing_case_is_an_error() {
+        let conn = test_conn();
+        note(&conn, "k1", "笔记", "");
+
+        let err = link_knowledge_to_case_inner(&conn, "k1", "ghost-case", None).unwrap_err();
+        assert!(err.to_string().contains("案件不存在"), "实际：{err}");
+    }
+
+    /// 修复前会往 knowledge_relations 插一行、target_id 绑 case_id，
+    /// 而那张列的 target_id 是 `REFERENCES knowledge_items(id)`：
+    /// FK 一开就必然失败，`let _ =` 吞掉后命令返回 Ok(())——纯属假装写成功。
+    #[test]
+    fn linking_a_case_writes_no_bogus_knowledge_relations_row() {
+        let conn = test_conn();
+        note(&conn, "k1", "笔记", "");
+        case(&conn, "c1");
+
+        link_knowledge_to_case_inner(&conn, "k1", "c1", Some("superseded_by".into())).unwrap();
+
+        let linked: Option<String> = conn
+            .query_row("SELECT linked_case_id FROM knowledge_items WHERE id='k1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(linked.as_deref(), Some("c1"), "事实源是 linked_case_id");
+
+        let rows: i64 = conn
+            .query_row("SELECT count(*) FROM knowledge_relations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0, "不能再往知识↔知识表里塞案件 id");
+
+        // 顺手证明那条 INSERT 确实不可能成功（否则上面的断言只是"没走到"）
+        let attempted = conn.execute(
+            "INSERT INTO knowledge_relations (id, source_id, target_id, relation_type)
+             VALUES ('r1', 'k1', 'c1', 'related')",
+            [],
+        );
+        assert!(attempted.is_err(), "case id 作 target_id 必然撞 FK");
+    }
+
+    // ── create_knowledge 的 parentId 校验 ──────────────────
+
+    /// 原来只有 update 路径调 validate_parent，create 可以落一个悬空 parent_id，
+    /// 造出一个谁也不会把它当子节点的笔记（统计和列表却都算它）。
+    #[test]
+    fn creating_with_a_bogus_parent_is_rejected() {
+        let conn = test_conn();
+        let err = create_knowledge_in_transaction(
+            &conn,
+            CreateKnowledgeInput { parent_id: Some("ghost".into()), ..Default::default() },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("上级笔记不存在"), "实际：{err}");
+    }
+
+    /// create 路径的 id 是服务端生成的，所以"把自己设为上级"在 create 时不可能发生；
+    /// 有意义的不变量是空串 parent 按"未提供"放行（多个前端调用方会传 '' 而不是 null）。
+    #[test]
+    fn creating_with_an_empty_parent_is_treated_as_absent() {
+        let conn = test_conn();
+        let id = create_knowledge_in_transaction(
+            &conn,
+            CreateKnowledgeInput { parent_id: Some(String::new()), ..Default::default() },
+        )
+        .unwrap();
+        let parent: Option<String> = conn
+            .query_row("SELECT parent_id FROM knowledge_items WHERE id=?1", [&id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(parent, None);
+    }
+
+    #[test]
+    fn creating_with_a_valid_parent_still_works() {
+        let conn = test_conn();
+        note(&conn, "k1", "甲", "");
+        let id = create_knowledge_in_transaction(
+            &conn,
+            CreateKnowledgeInput { parent_id: Some("k1".into()), ..Default::default() },
+        )
+        .unwrap();
+        let parent: Option<String> = conn
+            .query_row("SELECT parent_id FROM knowledge_items WHERE id=?1", [&id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(parent.as_deref(), Some("k1"));
+    }
+
+    // ── 版本历史的确定性排序 ───────────────────────────────
+
+    /// changed_at 只到秒：maybe_snapshot_edit 写版本行、外层 UPDATE 改 updated_at
+    /// 发生在同一秒内。没有 rowid 兜底时两次取回的顺序可能不同。
+    #[test]
+    fn version_history_order_is_stable_when_changed_at_collides() {
+        let conn = test_conn();
+        note(&conn, "n", "笔记", "v1");
+        // 同一秒内的两行，只靠 changed_at 分不出先后
+        conn.execute(
+            "INSERT INTO knowledge_versions (id, item_id, content, changed_at) VALUES ('v1','n','第一版','2026-11-14 10:00:00')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_versions (id, item_id, content, changed_at) VALUES ('v2','n','第二版','2026-11-14 10:00:00')",
+            [],
+        )
+        .unwrap();
+
+        let ids = || -> Vec<String> {
+            list_knowledge_versions_inner(&conn, "n")
+                .unwrap()
+                .into_iter()
+                .map(|v| v.id)
+                .collect()
+        };
+        assert_eq!(ids(), vec!["v2".to_string(), "v1".to_string()]);
+        assert_eq!(ids(), vec!["v2".to_string(), "v1".to_string()], "两次取回必须一致");
+    }
+
+    // ── PageIndex 导入的父子解析 ───────────────────────────
+
+    /// 父节点 page_start 大于子节点时（多段/乱序树），修复前 id_map 里
+    /// 还没有父节点，子节点被静默挂到根级——结构凭空少一层且无任何提示。
+    #[test]
+    fn pageindex_import_keeps_parents_that_sort_after_their_children() {
+        let mut conn = test_conn();
+        conn.execute_batch(
+            "INSERT INTO cases (id, case_name, client_name) VALUES ('case1', '测试案件', '委托人');
+             INSERT INTO case_files (id, case_id, file_name, file_path, category)
+               VALUES ('f1', 'case1', '判决书.pdf', '/tmp/判决书.pdf', 'evidence');
+             INSERT INTO document_processing_jobs (id, file_id, source_sha256, status, total_pages)
+               VALUES ('j1', 'f1', 'sha', 'completed', 2);
+             INSERT INTO document_pages (job_id, file_id, page_number, plain_text)
+               VALUES ('j1', 'f1', 1, '第一页正文'), ('j1', 'f1', 2, '第二页正文');
+             INSERT INTO page_index_nodes (id, file_id, parent_id, title, summary, level, page_start, page_end)
+               VALUES
+               ('pn-root', 'f1', NULL, '全文', '', 0, 1, 9),
+               -- 子节点排在前（page_start=2），父节点排在后（page_start=8）
+               ('pn-child', 'f1', 'pn-late-parent', '争点', '争点摘要', 2, 2, 3),
+               ('pn-late-parent', 'f1', 'pn-root', '裁判理由', '理由摘要', 1, 8, 9),
+               -- 反方向：父排在前（page_start=10），子排在后（page_start=11）
+               ('pn-early-parent', 'f1', 'pn-root', '当事人', '当事人摘要', 1, 10, 10),
+               ('pn-late-child', 'f1', 'pn-early-parent', '上诉请求', '请求摘要', 2, 11, 12);",
+        )
+        .unwrap();
+
+        let imported = import_pageindex_inner(&mut conn, "f1").unwrap();
+        assert_eq!(imported.child_count, 4);
+
+        let note_id = |source_id: &str| -> String {
+            conn.query_row(
+                "SELECT id FROM knowledge_items WHERE source_id=?1",
+                [source_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let child_id = note_id("pn-child");
+        let parent_id = note_id("pn-late-parent");
+        let late_child_id = note_id("pn-late-child");
+        let early_parent_id = note_id("pn-early-parent");
+
+        let parent_of = |id: &str| -> Option<String> {
+            conn.query_row(
+                "SELECT parent_id FROM knowledge_items WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            parent_of(&parent_id).as_deref(),
+            Some(imported.knowledge_id.as_str()),
+            "父节点应挂在导入根笔记下"
+        );
+        assert_eq!(
+            parent_of(&child_id).as_deref(),
+            Some(parent_id.as_str()),
+            "子节点应挂在自己的父节点下，而不是被静默提到根级"
+        );
+        // 两个方向都要成立：父先被处理时，它的 id 不能在被自己孩子引用之前就从 id_map 里消失
+        assert_eq!(
+            parent_of(&late_child_id).as_deref(),
+            Some(early_parent_id.as_str()),
+            "父节点先于子节点处理时，子节点仍要挂到父节点下"
+        );
     }
 }

@@ -6,14 +6,16 @@ import { useListNavigation } from "../../../shared/composables/useListNavigation
 const { contextMenu: objectMenu, showContextMenu: showObjectMenu } = useContextActions()
 
 import { taskPlanLabel } from '../../../shared/utils/taskSchedule'
+import { parseLocalDate, todayLocalISO } from '../../../shared/utils/date'
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useCasesStore } from '../../../stores/cases'
 import { useTasksStore } from '../../../stores/tasks'
 import { casyContext } from '../../../core/plugin/context'
 import { FILE_CATEGORIES, filterAndSortFiles, formatFileSize, getFileExt } from '../lib/fileUtils'
-import { buildMemoRecord, parseMemosFromNotes } from '../lib/memoUtils'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { buildMemoRecord, normalizeMemoDate, parseMemosFromNotes } from '../lib/memoUtils'
+import { ElMessage } from 'element-plus'
+import { confirmAction, promptAction } from '../../../shared/composables/useConfirmAction'
 import {
   Search,
   Filter,
@@ -62,6 +64,7 @@ import {
   AlarmClock,
 } from '../../../shared/icons'
 import CaseFilterBar from '../components/CaseFilterBar.vue'
+import CaseViewSwitcher from '../components/CaseViewSwitcher.vue'
 import CaseWizard from '../components/CaseWizard.vue'
 import CaseAttributes from '../components/CaseAttributes.vue'
 import ProcedureBoard from '../components/ProcedureBoard.vue'
@@ -94,6 +97,8 @@ const selectedTab = ref('overview') // 'overview' | 'timeline' | 'record' | 'tra
 const caseFiles = ref([])
 const caseDirs = ref([])
 const caseFilesError = ref('')
+/** 卷宗目录树读取失败的原因。原来只有一条 toast，3 秒后树就静默只剩根节点。 */
+const caseDirsError = ref('')
 const filesLoading = ref(false)
 const selectedDirRel = ref('') // '' 代表根目录（穿透全部），非空代表具体子文件夹（不穿透）
 const activeCategory = ref('all')
@@ -104,7 +109,13 @@ const domainTimeline = ref([])
 const timelineFilter = ref('all') // 'all' | 'task' | 'event' | 'deadline' | 'doc' | 'memo'
 useViewMemory('cases', { selectedCaseId, selectedTab, selectedDirRel, activeCategory, fileSortOrder, fileSearchQuery, timelineFilter }, ["#main-content"])
 const calendarEvents = ref([])
+/** 本案日程（calendar_events / 庭审 / 期限投影）读取失败的原因。 */
 const caseEventsError = ref('')
+/** 案件域时间线（case_logs / hearings / tasks / procedure_events）读取失败的原因。
+   修前和上面那个共用一个 ref，而下面 loadCaseEvents 里 `res.ok` 分支会无条件把
+   共享的那个 ref 清空——于是"日程读成功、域时间线读失败"时错误被自己抹掉，
+   时间轴照样渲染"暂无该分类时序记录"。两路数据分开报错。 */
+const caseDomainError = ref('')
 // 办案笔记/备忘列表
 const caseMemos = ref([])
 // ── 记录工作台输入表单 ──
@@ -114,10 +125,19 @@ const memoForm = ref({
   content: '',
   tags: ['办案记录'],
 })
+// priority 的合法取值只有 DB CHECK 认的那几个：
+//   urgent_important / important / urgent / normal / NULL
+//   （src-tauri/src/db/schema.rs:222）
+// 原来是 'medium'——Rust 侧 UpdateTaskPatch::validate 的白名单里没有它
+// （tasks.rs:1021-1035），而它又是下拉框的**默认选中项**，
+// 于是"创建并排期待办"不碰优先级就必失败；选"重要 (High)"能过 Rust
+// 却撞 SQLite CHECK。整个优先级下拉三个选项只有一个能用。
+// 与 tasks 模块的统一词汇对齐：normal / important / urgent
+// （src/modules/tasks/utils/taskForm.ts:48）。
 const taskForm = ref({
   taskName: '',
   dueDate: '',
-  priority: 'medium',
+  priority: 'normal',
   estimatedMinutes: 30,
   context: '办案推进',
 })
@@ -174,22 +194,48 @@ const selectedCase = computed(() => {
   return casesStore.cases.find((item) => item.id === selectedCaseId.value)
     || null
 })
+// 第三人列表。原来是 `JSON.parse(...)` 直接当数组用，模板里 `party.name` /
+// `party.role` 一路解引用——库里存了 `[null]` 或 `"abc"` 这类值时，
+// 渲染函数里抛异常，整个案件工作区白屏（不只是这一块消失）。
+// 现在：解析失败/不是数组/元素不是对象，一律归一成 []。
 const selectedThirdParties = computed(() => {
-  try { return JSON.parse(selectedCase.value?.thirdParties || '[]') } catch { return [] }
+  const raw = selectedCase.value?.thirdParties
+  if (!raw) return []
+  let parsed
+  try { parsed = JSON.parse(raw) } catch { return [] }
+  if (!Array.isArray(parsed)) return []
+  return parsed.filter((p) => p !== null && typeof p === 'object')
 })
 // 当前案件关联的任务列表 (活跃 + 已完成)
 const caseAllTasks = computed(() => {
   return selectedTasks.value
 })
 const selectedTasks = ref([])
+/** 本案待办读取失败的原因。原来失败时静默把数组留空，
+ *  摘要卡就显示"暂无待处理事项 · 状态良好"、进度环显示 -/0%——
+ *  一张理直气壮的全员通过单，而实际只是没读到。 */
+const caseTasksError = ref('')
 let selectedTaskVersion = 0
 watch([() => selectedCase.value?.id, () => tasksStore.tasks], async ([caseId]) => {
   const version = ++selectedTaskVersion
   selectedTasks.value = []
+  caseTasksError.value = ''
   if (!caseId) return
   const result = await casyContext.tasks.list({caseId})
-  if (version === selectedTaskVersion && result.ok) selectedTasks.value = result.data || []
+  if (version !== selectedTaskVersion) return
+  if (result.ok) selectedTasks.value = result.data || []
+  else caseTasksError.value = result.error || '本案待办读取失败'
 }, {immediate:true,deep:true})
+
+/** 手动重试本案待办读取（供上面的错误 alert 调用） */
+async function refreshCaseTasks() {
+  caseTasksError.value = ''
+  const caseId = selectedCase.value?.id
+  if (!caseId) return
+  const result = await casyContext.tasks.list({ caseId })
+  if (result.ok) selectedTasks.value = result.data || []
+  else caseTasksError.value = result.error || '本案待办读取失败'
+}
 // 当前案件的最近待办列表 (最近 4 项)
 const caseUpcomingTasks = computed(() => {
   return caseAllTasks.value.filter((t) => !t.completed).slice(0, 4)
@@ -236,6 +282,21 @@ const overallProgress = computed(() => {
   return Math.round(list.filter(task => task.completed).length / list.length * 100)
 })
 /**
+ * `get_calendar_events` 的 eventType → 时间轴分类。
+ * 六种 eventType 见 src-tauri/src/commands/calendar.rs:100-165：
+ * task / hearing / deadline_red / deadline_yellow / deadline_green / event。
+ * 期限三档是同一个语义（都是 case_deadlines 的投影，只是剩余天数不同），
+ * 在时间轴里归成一类，靠 urgency 保留原始档位供样式区分。
+ */
+const CALENDAR_EVENT_KIND = {
+  deadline_red: 'deadline',
+  deadline_yellow: 'deadline',
+  deadline_green: 'deadline',
+  hearing: 'event',
+  task: 'task',
+  event: 'event',
+}
+/**
  * 聚合全景时间轴流 (本案全部事件、任务、发文、绝限、收文、备忘笔记)
  */
 const fullTimelineItems = computed(() => {
@@ -263,7 +324,7 @@ const fullTimelineItems = computed(() => {
       title: t.taskName,
       date: t.dueDate || t.deadline || '待排期',
       completed: Boolean(t.completed),
-      priority: t.priority || 'medium',
+      priority: t.priority || 'normal',
       content: t.description || (t.estimatedMinutes ? `预计工时: ${t.estimatedMinutes}分钟` : '未填写预估时长'),
       raw: t,
     })
@@ -272,14 +333,25 @@ const fullTimelineItems = computed(() => {
   domainTimeline.value.filter(ev=>ev.sourceTable!=='tasks').forEach((ev) => {
     items.push({id:`domain-${ev.id}`,type:'event',title:ev.title,date:ev.eventDate,content:ev.detail,sourceTable:ev.sourceTable})
   })
-  calendarEvents.value.filter(ev=>ev.type==='event').forEach((ev) => {
+  // 修前：`filter(ev=>ev.type==='event')`。而 `get_calendar_events` 吐出来的
+  // eventType 有六种——task / hearing / deadline_red / deadline_yellow /
+  // deadline_green / event（src-tauri/src/commands/calendar.rs:100-165）。
+  // 只留 'event' 等于把庭审、任务、和**全部期限预警**都丢了。
+  // 后果一：`fullTimelineItems` 里 type:'deadline' 只可能来自遗留列
+  //   reliefDeadline（下面那个"旧字段救济期限"），于是"期限记录"筛选丸
+  //   几乎永远点出"暂无该分类时序记录"——而案件明明有 case_deadlines。
+  // 后果二：hearing 类型的客观事件也进不了时间轴。
+  // 这里按语义归位：期限三档 → deadline；庭审 → event；任务 → task。
+  calendarEvents.value.forEach((ev) => {
+    const kind = CALENDAR_EVENT_KIND[ev.type] || 'event'
     items.push({
       id: `event-${ev.id}`,
-      type: 'event',
+      type: kind,
       title: ev.title,
       date: ev.eventDate || ev.date,
       time: ev.startTime || '全天',
-      content: ev.location ? `地点: ${ev.location}` : ev.notes || '法庭审理与日程',
+      content: ev.location ? `地点: ${ev.location}` : ev.notes || (kind === 'deadline' ? '程序期限' : '法庭审理与日程'),
+      urgency: ev.type,
       raw: ev,
     })
   })
@@ -354,10 +426,15 @@ function urgencyClass(item) {
 function deadlineHint(item) {
   const date = item?.nextDeadlineDate
   if (!date) return ''
-  const today = new Date()
-  const due = new Date(String(date).slice(0, 10) + 'T00:00:00')
-  if (Number.isNaN(due.getTime())) return String(date).slice(0, 10)
-  const days = Math.round((due.getTime() - new Date(today.toDateString()).getTime()) / 86400000)
+  // 时区（审查 P1-2 同类）：原实现是 `new Date(today.toDateString())`——
+  // 依赖 V8 对 "Fri Nov 14 2026" 这种 locale 字符串的解析，行为未规格化，
+  // 且与截止日侧的 `T00:00:00` 本地午夜不是同一套口径。
+  // 改用仓库里为这件事专门写的 shared/utils/date：两侧都按本地日期。
+  const due = parseLocalDate(String(date))
+  if (!due) return String(date).slice(0, 10)
+  const today = parseLocalDate(todayLocalISO())
+  if (!today) return String(date).slice(0, 10)
+  const days = Math.round((due.getTime() - today.getTime()) / 86400000)
   if (days < 0) return `期限已逾期 ${-days} 天`
   if (days === 0) return '期限今天到期'
   return `期限 ${days} 天后到期`
@@ -380,7 +457,9 @@ function selectCase(item) {
   loadCaseEvents()
 }
 // 列表键盘流（j/k/Enter/Esc）：案件索引侧栏（bunny 10 第 4 步）
-const caseListEl = ref<HTMLElement | null>(null)
+// 同 TasksView：本文件是 <script setup>（无 lang="ts"），`ref<HTMLElement|null>(null)`
+// 会被按 JS 求值成 0 而不是一个 ref，Vue 每次挂载都警告 non-ref value。
+const caseListEl = ref(null)
 const caseNav = useListNavigation(computed(() => casesStore.cases), {
   onOpen: (item) => selectCase(item),
   container: caseListEl,
@@ -403,29 +482,42 @@ async function loadCaseFiles() {
   const id = selectedCaseId.value
   caseFiles.value = []; caseDirs.value = []
   caseFilesError.value = ''
+  caseDirsError.value = ''
   if (!selectedCase.value) {
     caseFiles.value = []
     caseDirs.value = []
     return
   }
   filesLoading.value = true
-  const [filesRes, dirsRes] = await Promise.all([
-    casyContext.files.list(selectedCase.value.id),
-    casyContext.files.listCaseDirs(selectedCase.value.id),
-  ])
-  if (request !== filesRequest || id !== selectedCaseId.value) return
-  if (filesRes.ok && Array.isArray(filesRes.data)) {
-    caseFiles.value = filesRes.data
-  } else {
-    caseFiles.value = []
-    caseFilesError.value = filesRes.error || '案件文件读取失败'
+  try {
+    const [filesRes, dirsRes] = await Promise.all([
+      casyContext.files.list(selectedCase.value.id),
+      casyContext.files.listCaseDirs(selectedCase.value.id),
+    ])
+    // 过期响应：内容丢弃，但 loading 必须由 finally 收。
+    // 原来是 `return` 直接跳出去，filesLoading 永远停在 true——
+    // 连点案件 A 再点 B，A 的响应后到就把卷宗标签页死死按在 loading 遮罩下，
+    // 没有内容也没有空态（空态是 `v-else-if="!filesLoading"` 的门）。
+    if (request !== filesRequest || id !== selectedCaseId.value) return
+    if (filesRes.ok && Array.isArray(filesRes.data)) {
+      caseFiles.value = filesRes.data
+    } else {
+      caseFiles.value = []
+      caseFilesError.value = filesRes.error || '案件文件读取失败'
+    }
+    // 修前这里只有一条 3 秒的 toast。 toast 消失之后，目录树安安静静只剩
+    // 一个根节点——和"这个案件真的没有子文件夹"长得一模一样，
+    // 而文件列表那边（caseFilesError）一直有内联 alert + 重试。
+    // 同一屏两种待遇，而且目录这边还没有重试入口。
+    if (dirsRes.ok && Array.isArray(dirsRes.data)) {
+      caseDirs.value = dirsRes.data
+    } else {
+      caseDirs.value = []
+      caseDirsError.value = dirsRes.error || '卷宗目录读取失败'
+    }
+  } finally {
+    if (request === filesRequest) filesLoading.value = false
   }
-  if (dirsRes.ok && Array.isArray(dirsRes.data)) {
-    caseDirs.value = dirsRes.data
-  } else {
-    caseDirs.value = []
-  }
-  filesLoading.value = false
 }
 // 加载案件日历事件
 let eventsRequest = 0
@@ -433,14 +525,28 @@ async function loadCaseEvents() {
   const request = ++eventsRequest; const id = selectedCaseId.value
   calendarEvents.value = [];domainTimeline.value=[]
   caseEventsError.value = ''
+  caseDomainError.value = ''
   if (!selectedCase.value) return
   const now = new Date()
-  const [res,domain] = await Promise.all([casyContext.calendar.events(now.getFullYear(), now.getMonth() + 1),casyContext.cases.timeline(id)])
+  // 修前：只查当前这一个月——`get_calendar_events` 的 month_count 不传就是 1
+  // （src-tauri/src/commands/calendar.rs:67 `month_count.unwrap_or(1)`）。
+  // 而 `get_case_timeline` 只覆盖 case_logs/hearings/tasks/procedure_events，
+  // **不含** calendar_events（src-tauri/src/commands/timeline.rs），
+  // 于是这条调用是用户自建日程在时间轴里的唯一来源，却只有 1 个月窗口。
+  // 症状：submitEvent 弹"客观事件已记入本案时间轴与日历"，然后只重查当前月
+  // ——上个月/下个月的事件永远不出现，而这个 tab 叫"全景"。
+  // Rust 侧上限 12 个月（`(1..=12).contains(&count)`），所以取
+  // "当前月往前 6 个月起、共 12 个月"：前后各半年，覆盖开庭回溯与期限预告
+  // 最常见的区间，又不越界。
+  const windowStart = new Date(now.getFullYear(), now.getMonth() - 6, 1)
+  const [res, domain] = await Promise.all([casyContext.calendar.events(windowStart.getFullYear(), windowStart.getMonth() + 1, 12),casyContext.cases.timeline(id)])
   if (request !== eventsRequest || id !== selectedCaseId.value) return
+  // 修前：`if(domain.ok)` 没有 else ——案件域时间线读失败时静默留空数组，
+  // 时间轴渲染"暂无该分类时序记录"，和一个真的没有历史的案件长得一模一样。
   if(domain.ok)domainTimeline.value=domain.data || []
+  else caseDomainError.value = domain.error || '案件域时间线读取失败'
   if (res.ok && Array.isArray(res.data)) {
     calendarEvents.value = res.data.filter((ev) => ev.caseId === id)
-    caseEventsError.value = ''
   } else caseEventsError.value = res.error || '案件日程读取失败'
 }
 // 快速完成/取消待办
@@ -484,21 +590,28 @@ async function saveEditingTask() {
 // 删除任务
 async function deleteTaskFromDrawer() {
   if (!editingTask.value) return
-  let confirmed = false
-  try {
-    await ElMessageBox.confirm('确定删除此任务吗？', '删除确认', { type: 'warning' })
-    confirmed = true
-  } catch { /* 用户取消：属预期 */ }
-  if (!confirmed) return
+  // 原来 `let confirmed = false; try/catch{}`：空 catch 把确认框没能打开
+  // 也当成用户取消，删除按钮静默无反应。
+  if (!await confirmAction('确定删除此任务吗？', '删除确认', {
+    type: 'warning', failureHint: '删除确认未能打开，请重试',
+  })) return
   const res = await casyContext.tasks.remove(editingTask.value.id)
   if (!res.ok) return ElMessage.error(res.error || '删除任务失败')
   ElMessage.success('任务已删除')
   showTaskDrawer.value = false
   await tasksStore.loadTasks()
 }
+// 记录工作台三个提交按钮共用一个忙标记。
+//
+// 这三个都是原生 <button>（不是 el-button），吃不到 Element Plus 自带的
+// `loading` 点击屏蔽，于是双击就连写两条：备忘存两份、待办建两个。
+// CaseDetailView 的 saveHearing 和 CaseWizard.save 都有这个守卫，这里补上。
+const recordSubmitting = ref(false)
+
 // ── 记录工作台核心操作 ──
 // 1. 保存备忘
 async function submitMemo() {
+  if (recordSubmitting.value) return
   if (!memoForm.value.content.trim()) {
     ElMessage.warning('请输入备忘内容')
     return
@@ -511,44 +624,52 @@ async function submitMemo() {
   })
   // 先持久化（同步入库案件 notes 字段），成功后才更新本地状态：
   // 后端失败时不写入 caseMemos、不弹成功，直接报错，避免本地污染/虚假成功。
-  const nextMemos = [newMemo, ...caseMemos.value]
-  const res = await casesStore.updateCase(selectedCase.value.id, {
-    notes: JSON.stringify(nextMemos),
-  })
-  if (!res.ok) return ElMessage.error(res.error || '备忘保存失败，未写入本地')
-  caseMemos.value = nextMemos
-  ElMessage.success('办案备忘已记录并收录进本案时间轴')
-  memoForm.value.title = ''
-  memoForm.value.content = ''
-  selectedTab.value = 'timeline'
+  recordSubmitting.value = true
+  try {
+    const nextMemos = [newMemo, ...caseMemos.value]
+    const res = await casesStore.updateCase(selectedCase.value.id, {
+      notes: JSON.stringify(nextMemos),
+    })
+    if (!res.ok) return ElMessage.error(res.error || '备忘保存失败，未写入本地')
+    caseMemos.value = nextMemos
+    ElMessage.success('办案备忘已记录并收录进本案时间轴')
+    memoForm.value.title = ''
+    memoForm.value.content = ''
+    selectedTab.value = 'timeline'
+  } finally { recordSubmitting.value = false }
 }
 // 2. 提交任务
 async function submitTask() {
+  if (recordSubmitting.value) return
   if (!taskForm.value.taskName.trim()) {
     ElMessage.warning('请输入任务名称')
     return
   }
-  const res = await casyContext.tasks.create({
-    taskName: taskForm.value.taskName,
-    caseId: selectedCase.value.id,
-    dueDate: taskForm.value.dueDate || null,
-    priority: taskForm.value.priority || 'medium',
-    estimatedMinutes: Number(taskForm.value.estimatedMinutes) || 30,
-    context: taskForm.value.context || '办案推进',
-    taskType: 'action',
-  })
-  if (res.ok) {
-    ElMessage.success('待办已创建，已同步至全局任务与日历')
-    taskForm.value.taskName = ''
-    taskForm.value.dueDate = ''
-    await tasksStore.loadTasks()
-    selectedTab.value = 'timeline'
-  } else {
-    ElMessage.error(res.error || '创建待办失败')
-  }
+  recordSubmitting.value = true
+  try {
+    const res = await casyContext.tasks.create({
+      taskName: taskForm.value.taskName,
+      caseId: selectedCase.value.id,
+      dueDate: taskForm.value.dueDate || null,
+      priority: taskForm.value.priority || 'normal',
+      estimatedMinutes: Number(taskForm.value.estimatedMinutes) || 30,
+      context: taskForm.value.context || '办案推进',
+      taskType: 'action',
+    })
+    if (res.ok) {
+      ElMessage.success('待办已创建，已同步至全局任务与日历')
+      taskForm.value.taskName = ''
+      taskForm.value.dueDate = ''
+      await tasksStore.loadTasks()
+      selectedTab.value = 'timeline'
+    } else {
+      ElMessage.error(res.error || '创建待办失败')
+    }
+  } finally { recordSubmitting.value = false }
 }
 // 3. 提交客观事件
 async function submitEvent() {
+  if (recordSubmitting.value) return
   if (!eventForm.value.title.trim()) {
     ElMessage.warning('请输入事件名称')
     return
@@ -557,24 +678,27 @@ async function submitEvent() {
     ElMessage.warning('请选择事件日期')
     return
   }
-  const res = await casyContext.calendar.createEvent({
-    caseId: selectedCase.value.id,
-    title: eventForm.value.title,
-    eventDate: eventForm.value.eventDate,
-    eventType: eventForm.value.eventType,
-    location: eventForm.value.location || '',
-    reminderDate: eventForm.value.reminderDate || null,
-    notes: eventForm.value.notes || '',
-  })
-  if (res.ok) {
-    ElMessage.success('客观事件已记入本案时间轴与日历')
-    eventForm.value.title = ''
-    eventForm.value.eventDate = ''
-    await loadCaseEvents()
-    selectedTab.value = 'timeline'
-  } else {
-    ElMessage.error(res.error || '记录事件失败')
-  }
+  recordSubmitting.value = true
+  try {
+    const res = await casyContext.calendar.createEvent({
+      caseId: selectedCase.value.id,
+      title: eventForm.value.title,
+      eventDate: eventForm.value.eventDate,
+      eventType: eventForm.value.eventType,
+      location: eventForm.value.location || '',
+      reminderDate: eventForm.value.reminderDate || null,
+      notes: eventForm.value.notes || '',
+    })
+    if (res.ok) {
+      ElMessage.success('客观事件已记入本案时间轴与日历')
+      eventForm.value.title = ''
+      eventForm.value.eventDate = ''
+      await loadCaseEvents()
+      selectedTab.value = 'timeline'
+    } else {
+      ElMessage.error(res.error || '记录事件失败')
+    }
+  } finally { recordSubmitting.value = false }
 }
 // 4. 从备忘一键智能提炼并生成事件/待办
 function extractFromMemo() {
@@ -583,10 +707,18 @@ function extractFromMemo() {
     ElMessage.warning('请先输入备忘记录文本')
     return
   }
-  // 简易 NLP 抽取日期与关键词
+  // 简易 NLP 抽取日期与关键词。
+  //
+  // 原来是本地重复实现的 `replace('年','-').replace('月','-').replace('日','')`：
+  // `2026/9/15` 原样返回（斜杠形式 <input type="date"> 不认，被静默清成 ''），
+  // `9月15日` 变成 `9-15`（没有年份，同样被清空）。
+  // 于是"已自动提炼为「法庭开庭事件」"弹完，日期框是空的，且没有任何解释。
+  // memoUtils.normalizeMemoDate 就是为这件事修的，这里直接复用。
   const dateMatch = text.match(/\d{4}[-/年]\d{1,2}[-/月]\d{1,2}/) || text.match(/\d{1,2}月\d{1,2}日/)
-  if (dateMatch) {
-    eventForm.value.eventDate = dateMatch[0].replace('年', '-').replace('月', '-').replace('日', '')
+  const normalized = normalizeMemoDate(dateMatch?.[0])
+  if (normalized) eventForm.value.eventDate = normalized
+  else if (dateMatch) {
+    ElMessage.warning(`没能从「${dateMatch[0]}」解析出合法日期，请手动填写`)
   }
   if (text.includes('开庭') || text.includes('口审')) {
     eventForm.value.title = '法庭开庭审理'
@@ -641,15 +773,15 @@ function onFileContextMenu(event, file) {
 }
 async function createSubdir() {
   if (!selectedCase.value) return
-  let dirName = ''
-  try {
-    const { value } = await ElMessageBox.prompt(
-      '请输入新建文件夹名称',
-      '新建卷宗子文件夹',
-      { inputPlaceholder: '如：06_补充反诉证据', inputValue: '' }
-    )
-    dirName = value?.trim() || ''
-  } catch { /* 用户取消：属预期 */ }
+  // 原来 try/catch 里写"用户取消：属预期"，但空 catch 同时吃掉输入框
+  // 没能打开的情况——按钮看着完全没反应。
+  const input = await promptAction(
+    '请输入新建文件夹名称',
+    '新建卷宗子文件夹',
+    { inputPlaceholder: '如：06_补充反诉证据', inputValue: '',
+      failureHint: '文件夹名称输入框未能打开，请重试' }
+  )
+  const dirName = (input || '').trim()
   if (!dirName) return
   const res = await casyContext.files.createSubdir(selectedCase.value.id, null, dirName)
   if (res.ok) {
@@ -661,16 +793,14 @@ async function createSubdir() {
   }
 }
 async function deleteFile(file) {
-  let confirmed = false
-  try {
-    await ElMessageBox.confirm(`确定从案件卷宗中移除「${file.fileName}」吗？`, '删除确认', {
-      confirmButtonText: '移除',
-      cancelButtonText: '取消',
-      type: 'warning',
-    })
-    confirmed = true
-  } catch { /* 用户取消：属预期 */ }
-  if (!confirmed) return
+  // 原来 `let confirmed = false; try/catch{}`：catch 空着，注释却写着
+  // "用户取消：属预期"——确认框没能打开时同样是静默返回。
+  if (!await confirmAction(`确定从案件卷宗中移除「${file.fileName}」吗？`, '删除确认', {
+    confirmButtonText: '移除',
+    cancelButtonText: '取消',
+    type: 'warning',
+    failureHint: '移除确认未能打开，请重试',
+  })) return
   const res = await casyContext.files.remove(file.id)
   if (!res.ok) return ElMessage.error(res.error || '移除文件登记失败')
   ElMessage.success('已移除文件登记')
@@ -691,7 +821,13 @@ for (const event of ['inbox:confirmed', 'case:created', 'case:updated', 'case:de
   caseEventOffs.push(casyContext.on(event, () => {
     casesStore.loadCases()
     tasksStore.loadTasks()
-    if (selectedCaseId.value) { loadCaseFiles(); loadCaseEvents() }
+    if (selectedCaseId.value) {
+      loadCaseFiles(); loadCaseEvents()
+      // 备忘也要重取：notes 是 case 上的一列，别处（案件详情、AI 工具）
+      // 改过之后这里只重拉列表和文件，"本案时间轴"里的备忘会一直停在旧内容，
+      // 直到用户重新点一次案件。
+      loadCaseMemos(selectedCase.value)
+    }
   }))
 }
 onUnmounted(() => caseEventOffs.forEach(off => off()))
@@ -817,6 +953,9 @@ async function handleCreateCase(formData) {
             <el-icon :size="16"><Filter /></el-icon>
             <span>{{ showCaseFilters ? '收起筛选' : '筛选' }}</span>
           </button>
+          <!-- 看板 / 关系网络两个路由此前在全仓库没有任何入口（见 CaseViewSwitcher 头注），
+               这里补上；三个视图各放一个实例，横跳不会把自己困住。 -->
+          <CaseViewSwitcher />
           <button class="ui-row btn-action-import" style="gap:6px" @click="showExcelImportDialog = true" title="从 Excel / 飞书多维表格批量导入案件">
             <el-icon :size="15"><Upload /></el-icon>
             <span>批量导入</span>
@@ -883,13 +1022,30 @@ async function handleCreateCase(formData) {
           style="padding-top: 20px"
         />
         <template v-else>
-          <div ref="caseListEl" class="ui-col cases-scroll-list" style="gap:6px" role="listbox" tabindex="0" @keydown="caseNav.onKeydown">
+          <!-- 修前这里是 role="listbox" 而子元素是 <button>。ARIA 规定
+               listbox 只允许 role="option" 的子节点，button 不在许可集里，
+               读屏软件会把整列报错；而 useListNavigation 画出来的 nav-cursor
+               高亮又没有对应的 aria-activedescendant，视力正常的键盘用户
+               看得见光标、读屏用户完全不知道它在哪。
+               改成 list + option 语义，并把光标同步到 aria-activedescendant。 -->
+          <div
+            ref="caseListEl"
+            class="ui-col cases-scroll-list" style="gap:6px"
+            role="listbox"
+            tabindex="0"
+            aria-label="案件列表"
+            :aria-activedescendant="caseNav.cursorId.value ? `case-nav-${caseNav.cursorId.value}` : undefined"
+            @keydown="caseNav.onKeydown"
+          >
             <button
               v-for="item in casesStore.cases"
               :key="item.id"
               type="button"
               class="ui-col--tight case-index-card"
               :class="{ active: selectedCase?.id === item.id, 'nav-cursor': caseNav.cursorId.value === item.id }"
+              :id="`case-nav-${item.id}`"
+              role="option"
+              :aria-selected="selectedCase?.id === item.id"
               :data-nav-id="item.id"
               @click="selectCase(item)" @contextmenu="showObjectMenu($event, item.caseName, [{ label: '查看案件概览', run: () => selectCase(item) }, { label: '进入完整工作区', run: () => { selectCase(item); enterFullWorkspace() } }])"
               @dblclick="enterFullWorkspace"
@@ -965,11 +1121,20 @@ async function handleCreateCase(formData) {
               <span class="mono-due-act">{{ caseUpcomingTasks.length }} 项待处理</span>
             </div>
             <div class="ui-col upcoming-tasks-stream" style="gap:5px">
+              <!-- 修前是 <div @click>：打开任务抽屉键盘走不到。
+                   注意这行里已经有一颗真正的 <button>（左边的勾选框），
+                   所以不能整行换成 button（button 不能嵌 button），
+                   用 role/tabindex/keydown 补可达性。 -->
               <div
                 v-for="task in caseUpcomingTasks"
                 :key="task.id"
                 class="ui-row upcoming-task-row" style="gap:6px"
+                role="button"
+                :tabindex="0"
+                :aria-label="`查看任务 ${task.taskName}`"
                 @click="openTaskDrawer(task)"
+                @keydown.enter.prevent="openTaskDrawer(task)"
+                @keydown.space.prevent="openTaskDrawer(task)"
               >
                 <button
                   class="task-row-check"
@@ -983,7 +1148,15 @@ async function handleCreateCase(formData) {
                 <span v-if="task.planDefined" class="task-row-plan" :title="taskPlanLabel(task)">{{ taskPlanLabel(task) }}</span>
                 <span v-if="task.dueDate" class="task-row-due">截止 {{ task.dueDate.slice(5) }}</span>
               </div>
-              <div v-if="!caseUpcomingTasks.length" class="empty-upcoming-box">
+              <!-- 读取失败和"真的没有待办"必须分开说。
+                   原来失败时数组静默留空，这里就渲染"状态良好"——
+                   用户以为这个案件没事，其实只是没读到。 -->
+              <div v-if="caseTasksError" class="empty-upcoming-box">
+                <el-alert :title="`本案待办读取失败：${caseTasksError}`" type="error" :closable="false">
+                  <el-button text @click="refreshCaseTasks">重试</el-button>
+                </el-alert>
+              </div>
+              <div v-else-if="!caseUpcomingTasks.length" class="empty-upcoming-box">
                 <EmptyState type="custom" compact hide-action title="暂无待处理事项 · 状态良好" />
               </div>
             </div>
@@ -1261,10 +1434,19 @@ async function handleCreateCase(formData) {
                 </div>
               </div>
             </div>
+            <!-- 修前这个错误条被关在 `v-if="!filteredTimelineItems.length"` 里：
+                 日程读取失败、但本案还有备忘/任务/文书时，时间轴照样渲染，
+                 用户永远不知道"客观事件"这一类根本没读上来——缺的那部分
+                 正好是他最关心的开庭和期限。
+                 现在错误条独立于筛选结果常驻。 -->
+            <el-alert v-if="caseDomainError" :title="`办案动态时间线读取失败：${caseDomainError}`" type="error" :closable="false"><el-button text @click="loadCaseEvents">重试</el-button></el-alert>
+            <el-alert v-if="caseEventsError" :title="`案件日程与期限读取失败：${caseEventsError}`" type="error" :closable="false"><el-button text @click="loadCaseEvents">重试</el-button></el-alert>
             <div v-if="!filteredTimelineItems.length" class="ui-col empty-timeline-box" style="gap:8px">
-              <el-alert v-if="caseEventsError" :title="`案件日程与时间线读取失败：${caseEventsError}`" type="error" :closable="false"><el-button text @click="loadCaseEvents">重试</el-button></el-alert>
-              <EmptyState v-if="timelineFilter !== 'all'" type="search" action-text="清除筛选" @action="timelineFilter = 'all'" />
-              <EmptyState v-else type="custom" compact hide-action title="暂无该分类时序记录" description="可点击上方「写记录与备忘」快速录入" />
+              <!-- 修前两条并列 v-if/v-else，caseEventsError 有值时
+                   "读取失败"和"暂无该分类时序记录"会在同一个框里上下摞着，
+                   自相矛盾。现在读失败时只讲失败。 -->
+              <EmptyState v-if="timelineFilter !== 'all' && !caseEventsError && !caseDomainError" type="search" action-text="清除筛选" @action="timelineFilter = 'all'" />
+              <EmptyState v-else-if="!caseEventsError && !caseDomainError" type="custom" compact hide-action title="暂无该分类时序记录" description="可点击上方「写记录与备忘」快速录入" />
             </div>
           </div>
         </div>
@@ -1311,7 +1493,7 @@ async function handleCreateCase(formData) {
                 <el-icon><MagicStick /></el-icon>
                 <span>智能提炼为事件 / 待办</span>
               </button>
-              <button class="ui-row btn-submit-rec" style="gap:6px" @click="submitMemo">
+              <button class="ui-row btn-submit-rec" style="gap:6px" :disabled="recordSubmitting" @click="submitMemo">
                 <el-icon><DocumentCopy /></el-icon>
                 <span>存入本案备忘库</span>
               </button>
@@ -1337,9 +1519,9 @@ async function handleCreateCase(formData) {
               <div class="ui-col form-field-group" style="gap:6px">
                 <label>优先级</label>
                 <el-select v-model="taskForm.priority" style="width: 100%">
-                  <el-option label="普通 (Medium)" value="medium" />
-                  <el-option label="重要 (High)" value="high" />
-                  <el-option label="重要且紧急 (Urgent)" value="urgent" />
+                  <el-option label="普通" value="normal" />
+                  <el-option label="重要" value="important" />
+                  <el-option label="重要且紧急" value="urgent" />
                 </el-select>
               </div>
               <div class="ui-col form-field-group" style="gap:6px">
@@ -1348,7 +1530,7 @@ async function handleCreateCase(formData) {
               </div>
             </div>
             <div class="ui-row record-form-footer" style="gap:12px">
-              <button class="ui-row btn-submit-rec" style="gap:6px" @click="submitTask">
+              <button class="ui-row btn-submit-rec" style="gap:6px" :disabled="recordSubmitting" @click="submitTask">
                 <el-icon><Plus /></el-icon>
                 <span>创建并排期待办</span>
               </button>
@@ -1387,7 +1569,7 @@ async function handleCreateCase(formData) {
               </div>
             </div>
             <div class="ui-row record-form-footer" style="gap:12px">
-              <button class="ui-row btn-submit-rec" style="gap:6px" @click="submitEvent">
+              <button class="ui-row btn-submit-rec" style="gap:6px" :disabled="recordSubmitting" @click="submitEvent">
                 <el-icon><OfficeBuilding /></el-icon>
                 <span>记入本案时间轴与日历</span>
               </button>
@@ -1409,22 +1591,38 @@ async function handleCreateCase(formData) {
                   <el-icon><FolderAdd /></el-icon>
                 </button>
               </div>
+              <!-- 修前 <div @click>：返回卷宗根目录键盘走不到。 -->
+              <el-alert v-if="caseDirsError" style="margin-bottom:4px" :title="`目录树读取失败：${caseDirsError}`" type="error" :closable="false"><el-button text @click="loadCaseFiles">重试</el-button></el-alert>
               <div
                 class="ui-row dir-tree-node root-node"
                 :class="{ active: selectedDirRel === '' }"
+                role="button"
+                :tabindex="0"
+                aria-label="查看卷宗根目录"
                 @click="selectedDirRel = ''"
+                @keydown.enter.prevent="selectedDirRel = ''"
+                @keydown.space.prevent="selectedDirRel = ''"
               >
                 <el-icon class="dir-ico"><FolderOpened /></el-icon>
                 <span class="dir-name-text">{{ selectedCase.caseName || '全部卷宗根目录' }}</span>
                 <span class="dir-count-pill">{{ caseFiles.length }}</span>
               </div>
-              <div class="ui-col dirs-sub-stack" style="gap:3px">
+              <!-- 修前这个包裹层无条件渲染：没有子目录时也留着一个带
+                   padding-left 和左侧竖线的空块，看起来像"这里应该有内容"。 -->
+              <div v-if="caseDirs.length" class="ui-col dirs-sub-stack" style="gap:3px">
+                <!-- 修前 <div @click>：切换卷宗子目录——这是进子文件夹的唯一路径
+                     ——键盘完全走不到。 -->
                 <div
                   v-for="d in caseDirs"
                   :key="d.relPath || d.name"
                   class="ui-row dir-tree-node sub-node"
                   :class="{ active: selectedDirRel === (d.relPath || d.name) }"
+                  role="button"
+                  :tabindex="0"
+                  :aria-label="`查看目录 ${d.name}`"
                   @click="selectedDirRel = (d.relPath || d.name)"
+                  @keydown.enter.prevent="selectedDirRel = (d.relPath || d.name)"
+                  @keydown.space.prevent="selectedDirRel = (d.relPath || d.name)"
                 >
                   <el-icon class="dir-ico"><Folder /></el-icon>
                   <span class="dir-name-text">{{ d.name }}</span>
@@ -1450,7 +1648,8 @@ async function handleCreateCase(formData) {
               <div class="ui-row ui-row--between ui-row--wrap files-tab-toolbar" style="gap:16px">
                 <div class="ui-row ui-row--wrap files-toolbar-left" style="gap:16px">
                   <div class="ui-row files-path-breadcrumb" style="gap:6px">
-                    <span class="crumb-link" @click="selectedDirRel = ''">案件卷宗</span>
+                    <!-- 修前 <span @click>：面包屑回根目录键盘走不到。 -->
+                    <span class="crumb-link" role="button" tabindex="0" @click="selectedDirRel = ''" @keydown.enter.prevent="selectedDirRel = ''" @keydown.space.prevent="selectedDirRel = ''">案件卷宗</span>
                     <el-icon class="crumb-sep" :size="10"><ArrowRightBold /></el-icon>
                     <strong class="crumb-current">{{ selectedDirRel ? selectedDirRel : '全部穿透模式' }}</strong>
                     <span class="crumb-mode-tag">({{ selectedDirRel ? '仅当前目录' : '穿透全部子目录' }})</span>
@@ -1473,7 +1672,12 @@ async function handleCreateCase(formData) {
                 </div>
               </div>
               <div class="ui-grid files-grid-container" style="gap:10px" v-loading="filesLoading">
-                <el-alert v-if="caseFilesError" :title="`案件文件读取失败：${caseFilesError}`" type="error" :closable="false"><el-button text @click="loadCaseFiles">重试</el-button></el-alert>
+                <!-- 修前这个 alert 是 .files-grid-container 的直接子元素，
+                     而容器是 repeat(auto-fill, minmax(260px,1fr))——
+                     没有 grid-column:1/-1，于是一条长错误串被塞进一个 260px
+                     的格子里竖向折行，而旁边的 .empty-files-hint 却规规矩矩
+                     横跨全宽。同一个容器里两种待遇。 -->
+                <el-alert v-if="caseFilesError" style="grid-column: 1 / -1" :title="`案件文件读取失败：${caseFilesError}`" type="error" :closable="false"><el-button text @click="loadCaseFiles">重试</el-button></el-alert>
                 <div
                   v-for="file in sortedCaseFiles"
                   :key="file.id"
@@ -1531,9 +1735,20 @@ async function handleCreateCase(formData) {
           </div>
         </div>
       </main>
+      <!-- 修前不管什么模式都叫"请在左侧选择一个案件"。可完整工作区模式下
+           左侧 aside 是 v-if="!isFullWorkspace" ——**根本没有左侧**。
+           触发路径：isFullWorkspace 为 true 时别的视图删掉了最后一个案件，
+           case:deleted 把列表清空（:804-808），selectedCase 变 null。
+           用户读到一句指向不存在之物的指令。 -->
       <div v-else class="ui-col empty-selection-view" style="gap:12px">
         <el-icon :size="48" color="var(--slate-gray-light)"><Briefcase /></el-icon>
-        <p>请在左侧选择一个案件</p>
+        <template v-if="isFullWorkspace">
+          <p>当前没有案件</p>
+          <button class="ui-row btn-jump-files-ws" style="gap:6px" @click="exitFullWorkspace">
+            <el-icon><ArrowLeft /></el-icon><span>返回案件列表</span>
+          </button>
+        </template>
+        <p v-else>请在左侧选择一个案件</p>
       </div>
     </div>
     <!-- ═══ 任务详情编辑抽屉 (直连 SQLite 与任务系统) ═══ -->
@@ -1557,9 +1772,9 @@ async function handleCreateCase(formData) {
           <div class="ui-col form-field-group" style="gap:6px">
             <label>优先级</label>
             <el-select v-model="editingTask.priority" style="width: 100%">
-              <el-option label="普通 (Medium)" value="medium" />
-              <el-option label="重要 (High)" value="high" />
-              <el-option label="重要且紧急 (Urgent)" value="urgent" />
+              <el-option label="普通" value="normal" />
+              <el-option label="重要" value="important" />
+              <el-option label="重要且紧急" value="urgent" />
             </el-select>
           </div>
           <div class="ui-col form-field-group" style="gap:6px">
@@ -1615,7 +1830,7 @@ async function handleCreateCase(formData) {
   font-weight: 600;
   cursor: pointer;
   box-shadow: var(--shadow-sm);
-  transition: all var(--motion-fast);
+  transition: color, background, border-color var(--motion-fast) var(--ease-out);
 }
 .btn-back-cases-list:hover {
   background: var(--c-bg-hover);
@@ -1647,7 +1862,7 @@ async function handleCreateCase(formData) {
   font-weight: 600;
   cursor: pointer;
   box-shadow: var(--shadow-sm);
-  transition: all var(--motion-fast);
+  transition: color, background, border-color, transform var(--motion-fast) var(--ease-out);
 }
 .btn-action-filter:hover {
   background: var(--c-bg-hover);
@@ -1668,7 +1883,7 @@ async function handleCreateCase(formData) {
   font-weight: 500;
   cursor: pointer;
   box-shadow: var(--shadow-xs);
-  transition: all var(--motion-fast);
+  transition: color, background, border-color, transform var(--motion-fast) var(--ease-out);
 }
 .btn-action-import:hover {
   background: var(--c-bg-hover);
@@ -1685,11 +1900,15 @@ async function handleCreateCase(formData) {
   font-weight: 600;
   cursor: pointer;
   box-shadow: var(--shadow-sm);
-  transition: all var(--motion-fast);
+  transition: filter var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast) var(--ease-out);
 }
 .btn-action-primary:hover {
   filter: brightness(1.08);
 }
+/* 修前全文件没有任何一处 :active——四个主按钮（这颗、.btn-submit-rec、
+   .btn-drawer-save、.btn-jump-files-ws）都只有 :hover。窄屏/触屏上根本没有
+   hover，按下去屏幕上零反馈，用户不确定自己点没点到。 */
+.btn-action-primary:active { transform: translateY(1px); box-shadow: none; }
 .btn-edit-all-facts {
   padding: 8px 16px;
   border-radius: var(--c-radius-lg);
@@ -1700,7 +1919,7 @@ async function handleCreateCase(formData) {
   font-weight: 600;
   cursor: pointer;
   box-shadow: var(--shadow-sm);
-  transition: all var(--motion-fast);
+  transition: color, background, border-color, transform var(--motion-fast) var(--ease-out);
 }
 .btn-edit-all-facts:hover {
   background: var(--c-primary-light);
@@ -1722,7 +1941,7 @@ async function handleCreateCase(formData) {
   gap: 20px;
   align-items: stretch;
   flex: 1;
-  transition: all var(--motion-base);
+  transition: grid-template-columns var(--motion-base) var(--ease-out);
 }
 .cases-master-detail.full-workspace-mode {
   grid-template-columns: 1fr;
@@ -1779,7 +1998,7 @@ async function handleCreateCase(formData) {
   padding: var(--density-row-pad-y) var(--density-row-pad-x);
   border-radius: var(--c-radius-lg);
   cursor: pointer;
-  transition: all var(--motion-fast);
+  transition: background, border-color, box-shadow, transform var(--motion-fast) var(--ease-out);
   width: 100%;
 }
 .case-index-card:hover {
@@ -1965,7 +2184,7 @@ async function handleCreateCase(formData) {
   background: var(--c-bg-card);
   border: 1px solid var(--c-border);
   cursor: pointer;
-  transition: all var(--motion-fast);
+  transition: background, border-color var(--motion-fast) var(--ease-out);
 }
 .upcoming-task-row:hover {
   background: var(--c-bg-hover);
@@ -1980,7 +2199,11 @@ async function handleCreateCase(formData) {
   cursor: pointer;
   display: grid;
   place-items: center;
-  color: #fff;
+  /* 修前 color:#fff：这颗勾在未选中态压在 --c-bg-card 上（无所谓），
+     选中态压在 --c-primary 上。三个暗色主题的主色各不相同
+     （#6487D4 / #2AA6D6 / #244481），白字不一定够 4.5:1。
+     用 --c-primary-contrast（每个主题块里按主色配对写好的）。 */
+  color: var(--c-primary-contrast);
   flex-shrink: 0;
 }
 .task-row-check.checked {
@@ -2063,7 +2286,7 @@ async function handleCreateCase(formData) {
   font-weight: 600;
   cursor: pointer;
   text-decoration: none;
-  transition: all var(--motion-fast);
+  transition: color, background, border-color var(--motion-fast) var(--ease-out);
 }
 .link-jump-workspace-head:hover {
   color: var(--c-primary);
@@ -2091,7 +2314,7 @@ async function handleCreateCase(formData) {
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  transition: all var(--motion-fast);
+  transition: color, background, border-color, transform var(--motion-fast) var(--ease-out);
 }
 .btn-edit-facts:hover {
   background: var(--c-primary-light);
@@ -2154,6 +2377,13 @@ async function handleCreateCase(formData) {
   font-size: 13px;
   font-weight: 600;
   color: var(--c-text-heading);
+  /* 修前没有 overflow-wrap：CJK 自己能折行，但一个长的 Latin 词
+     （英文案由、URL、分不开的编号）会把 1fr 栅格轨道撑开，
+     整个 .cases-detail-area 出现横向滚动。
+     同一个文件里 .matter-meta-lead 早就写了 overflow-wrap: break-word，
+     漏的正是案由/标的/对方当事人这三个最可能长的字段。 */
+  overflow-wrap: anywhere;
+  min-width: 0;
 }
 .fact-val.mono { font-family: var(--font-mono); font-size: 12px; }
 .fact-val.text-primary { color: var(--c-primary); }
@@ -2188,7 +2418,7 @@ async function handleCreateCase(formData) {
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
-  transition: all var(--motion-fast);
+  transition: color, background, box-shadow var(--motion-fast) var(--ease-out);
 }
 .t-filter-btn.active {
   background: var(--c-bg-card);
@@ -2238,7 +2468,11 @@ async function handleCreateCase(formData) {
   z-index: 2;
 }
 .timeline-event-card.task .timeline-node-bullet { border-color: var(--c-primary); color: var(--c-primary); }
-.timeline-event-card.event .timeline-node-bullet { border-color: #3b82f6; background: #eff6ff; color: #3b82f6; }
+/* 修前是 Tailwind 蓝三件套 #3b82f6 / #eff6ff：#eff6ff 接近纯白，
+   暗色三主题下每一行"诉讼事件"的节点圆点都是一块刺眼的亮蓝，
+   而 .doc / .deadline / .memo 几条兄弟规则早就用 --status-discovery /
+   --bg-discovery-weak 那套 token 了——只有 event 这条漏改。 */
+.timeline-event-card.event .timeline-node-bullet { border-color: var(--status-discovery); background: var(--bg-discovery-weak); color: var(--status-discovery); }
 .timeline-event-card.deadline .timeline-node-bullet { border-color: var(--status-risk); background: var(--bg-risk-weak); color: var(--status-risk); }
 .timeline-event-card.doc .timeline-node-bullet { border-color: var(--status-discovery); color: var(--status-discovery); }
 .timeline-event-card.memo .timeline-node-bullet { border-color: var(--status-warning); background: var(--bg-warning-weak); color: var(--status-warning); }
@@ -2258,7 +2492,7 @@ async function handleCreateCase(formData) {
   padding: 12px 16px;
   margin-bottom: 16px;
   margin-left: 20px;
-  transition: all var(--motion-fast);
+  transition: background, border-color, box-shadow var(--motion-fast) var(--ease-out);
 }
 .timeline-card-body:hover {
   background: var(--c-bg-hover);
@@ -2272,15 +2506,23 @@ async function handleCreateCase(formData) {
   text-transform: uppercase;
 }
 .t-type-tag.task { background: var(--c-primary-light); color: var(--c-primary); }
-.t-type-tag.event { background: #dbeafe; color: #1d4ed8; }
+.t-type-tag.event { background: color-mix(in srgb, var(--status-discovery) 15%, transparent); color: var(--status-discovery); }
 .t-type-tag.deadline { background: var(--bg-risk-weak); color: var(--status-risk); }
 .t-type-tag.doc { background: color-mix(in srgb, var(--status-discovery) 15%, transparent); color: var(--status-discovery); }
-.t-type-tag.memo { background: var(--bg-warning-weak); color: #d97706; }
+.t-type-tag.memo { background: var(--bg-warning-weak); color: var(--status-warning); }
 .t-card-title {
   font-size: 13.5px;
   font-weight: 600;
   color: var(--c-text-heading);
   flex: 1;
+  /* 修前 flex:1 但 min-width 用默认的 auto：任务名/备忘标题里含一个分不开的
+     Latin 长词（URL、编号）时，会把 .t-card-header 撑破，整张时间轴卡片溢出。
+     ui-utils.css 里的 .ui-truncate 干的就是这件事，这里手写一遍是为了
+     同时保留 flex:1。 */
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .t-card-desc {
   font-size: 12px;
@@ -2353,7 +2595,7 @@ async function handleCreateCase(formData) {
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
-  transition: all var(--motion-fast);
+  transition: color, background, border-color var(--motion-fast) var(--ease-out);
 }
 .rec-type-btn.active {
   background: var(--c-bg-card);
@@ -2419,7 +2661,7 @@ async function handleCreateCase(formData) {
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
-  transition: all var(--motion-fast);
+  transition: color, background, border-color, transform var(--motion-fast) var(--ease-out);
 }
 .btn-ai-extract:hover {
   background: var(--c-primary);
@@ -2435,10 +2677,18 @@ async function handleCreateCase(formData) {
   font-weight: 600;
   cursor: pointer;
   box-shadow: var(--shadow-sm);
-  transition: all var(--motion-fast);
+  transition: filter var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast) var(--ease-out);
 }
 .btn-submit-rec:hover {
   filter: brightness(1.08);
+}
+.btn-submit-rec:active { transform: translateY(1px); box-shadow: none; }
+/* 提交中的禁用态：原生 button 的 :disabled 不自带视觉反馈，
+   不给个样子用户会以为按钮坏了然后继续点。 */
+.btn-submit-rec:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+  filter: none;
 }
 /* D. 通用并行程序 */
 .proceedings-list-stack {
@@ -2595,7 +2845,7 @@ async function handleCreateCase(formData) {
   padding: 8px 10px;
   border-radius: var(--c-radius-md);
   cursor: pointer;
-  transition: all var(--motion-fast);
+  transition: background, color var(--motion-fast) var(--ease-out);
   color: var(--c-text);
   font-size: 12.5px;
 }
@@ -2642,7 +2892,7 @@ async function handleCreateCase(formData) {
   font-size: 10.5px;
   color: var(--c-text-secondary);
   cursor: pointer;
-  transition: all var(--motion-fast);
+  transition: color, background, border-color var(--motion-fast) var(--ease-out);
 }
 .cat-filter-pill:hover {
   color: var(--c-text);
@@ -2651,7 +2901,7 @@ async function handleCreateCase(formData) {
 .cat-filter-pill.active {
   background: var(--c-primary);
   border-color: var(--c-primary);
-  color: #ffffff;
+  color: var(--c-primary-contrast);
   font-weight: 600;
 }
 .files-content-main {
@@ -2724,7 +2974,9 @@ async function handleCreateCase(formData) {
   font-weight: 600;
   cursor: pointer;
   box-shadow: var(--shadow-sm);
+  transition: filter var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out);
 }
+.btn-jump-files-ws:active { transform: translateY(1px); }
 .files-grid-container {
   grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
   gap: 10px;
@@ -2736,7 +2988,7 @@ async function handleCreateCase(formData) {
   border: 1px solid var(--c-border);
   background: var(--c-bg-page);
   cursor: pointer;
-  transition: all var(--motion-fast);
+  transition: background, border-color, box-shadow, transform var(--motion-fast) var(--ease-out);
 }
 .case-file-item-card:hover {
   background: var(--c-bg-hover);
@@ -2823,7 +3075,9 @@ async function handleCreateCase(formData) {
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
+  transition: filter var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out);
 }
+.btn-drawer-save:active { transform: translateY(1px); }
 .empty-selection-view {
   align-items: center;
   justify-content: center;

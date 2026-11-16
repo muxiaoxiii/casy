@@ -105,9 +105,23 @@ pub async fn send(request: reqwest::RequestBuilder) -> Result<reqwest::Response>
             record_success().await;
             Ok(response)
         }
-        Err(_) => {
+        Err(error) => {
             record_failure().await;
-            Err(anyhow::anyhow!("AI 接口连接失败或超时"))
+            // 完整错误只进日志。reqwest::Error 的 Display 会带上请求 URL，
+            // 而部分服务商会在错误体里回显提交的 Authorization 头
+            // （tests/ai_profiles_test.rs 断言错误文案不含密钥），
+            // 所以 UI 与 ai_runs 审计里只放分类后的人话。
+            log::warn!("AI 请求发送失败: {error:#}");
+            let reason = if error.is_timeout() {
+                "超时"
+            } else if error.is_connect() {
+                "无法连接"
+            } else if error.is_request() {
+                "请求被拒绝"
+            } else {
+                "连接失败"
+            };
+            Err(anyhow::anyhow!("AI 接口{reason}，请检查网络与接口地址"))
         }
     }
 }

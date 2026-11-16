@@ -20,7 +20,8 @@ import BackupSettings from './components/BackupSettings.vue'
 import BriefingStyleSettings from './components/BriefingStyleSettings.vue'
 import AboutSettings from './components/AboutSettings.vue'
 import { casyContext } from '../../core/plugin/context'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
+import { confirmAction } from '../../shared/composables/useConfirmAction'
 import {
   User, Setting, Cpu, MagicStick, Folder, Bell,
   Cloudy, Link, Message, Connection, Briefcase, InfoFilled, AlarmClock, SetUp, Document
@@ -38,6 +39,10 @@ const mobileTabs = [
   ['reminder', '智能提醒'], ['deadline-rules', '期限规则'], ['smart-rules', '智能规则'],
   ['webdav', 'WebDAV 备份'], ['feishu', '飞书集成'], ['imap', '邮箱监听'],
   ['smtp-mcp', 'SMTP / MCP'], ['backup', '数据备份'], ['about', '关于 Casy'],
+  // doc-engine 必须在列：左侧导航有这一项，mobileTabs 里没有时，
+  // /settings?tab=doc-engine 落到 else 分支被改写成 'profile'——深链和
+  // 「从案件页跳去配置引擎」的入口全都静默落在律师画像上。
+  ['doc-engine', '文档引擎'],
 ]
 
 watch(() => route.query.tab, tab => {
@@ -52,28 +57,36 @@ watch(activeTab, tab => {
 const seeding = ref(false)
 const seedDisabled = ref(false)
 
+const seedCheckError = ref('')
+
 async function checkSeedDisabled() {
+  seedCheckError.value = ''
   try {
     const cases = await casyContext.cases.list()
     if (cases.ok && cases.data) {
       const items = Array.isArray(cases.data) ? cases.data : (cases.data as any).items || []
       seedDisabled.value = items.length > 0
+    } else {
+      // 读不到案件列表时不能保持 false（=按钮可点）：那是 fail-open，
+      // 用户会在非空库上载入演示数据，把真实案件和演示案件混在一起。
+      seedDisabled.value = true
+      seedCheckError.value = cases.error || '无法确认库中是否已有案件'
     }
   } catch (e) {
-    console.warn('Failed to check seed status', e)
+    seedDisabled.value = true
+    seedCheckError.value = String(e) || '无法确认库中是否已有案件'
   }
 }
 
 async function onSeedDemo() {
-  try {
-    await ElMessageBox.confirm(
-      '将注入一套演示数据（案件/任务/项目/知识）。仅可在空库使用；如已有真实数据请勿操作。',
-      '载入演示数据',
-      { confirmButtonText: '载入', cancelButtonText: '取消', type: 'info' },
-    )
-  } catch {
-    return
-  }
+  // 原来是 catch{ return }，注释没写但效果等同于"用户取消"：确认框
+  // 没能打开时按钮看着死了。注入演示数据会写库，更要说明白。
+  if (!await confirmAction(
+    '将注入一套演示数据（案件/任务/项目/知识）。仅可在空库使用；如已有真实数据请勿操作。',
+    '载入演示数据',
+    { confirmButtonText: '载入', cancelButtonText: '取消', type: 'info',
+      failureHint: '演示数据确认未能打开，请重试' },
+  )) return
   seeding.value = true
   const result = await casyContext.settings.seedDemoData()
   seeding.value = false
@@ -183,6 +196,12 @@ onMounted(async () => {
     <div class="settings-content">
       <el-alert v-if="settingsStore.loadError" :title="settingsStore.loadError" type="error" :closable="false"><el-button text @click="settingsStore.load()">重新读取设置</el-button></el-alert>
       <p v-if="settingsStore.isDirty()" role="status">有未保存的设置。请在对应分类中保存，切换分类会保留输入。</p>
+      <!-- 修前只有 v-if="settingsStore.loaded"，没有 v-else：初次
+           settingsStore.load() 在飞的时候，右侧内容区是一片纯白/纯黑，
+           侧栏和标题却在——看着像页面渲染坏了而不是正在读。 -->
+      <div v-else-if="!settingsStore.loadError" class="settings-loading" role="status">
+        正在读取设置…
+      </div>
       <template v-if="settingsStore.loaded">
       <div v-if="visitedTabs.has('profile')" v-show="activeTab === 'profile'"><ProfileSettings /></div>
       <div v-if="visitedTabs.has('general')" v-show="activeTab === 'general'">
@@ -192,6 +211,7 @@ onMounted(async () => {
           <div class="ds-text">
             <b>演示数据</b>
             <span>空库时可用：一键注入测试数据。已有真实数据时按钮不可用。</span>
+            <small v-if="seedCheckError" class="ds-error">{{ seedCheckError }}</small>
           </div>
           <el-button type="warning" plain :disabled="seedDisabled" :loading="seeding" @click="onSeedDemo">
             载入演示数据
@@ -199,6 +219,11 @@ onMounted(async () => {
         </div>
       </div>
       <div v-if="visitedTabs.has('ai')" v-show="activeTab === 'ai'"><AISettings /></div>
+      <!-- 唯一用裸 v-if 而不是 visitedTabs + v-show 的分栏：它自己在 setup 作用域
+           注册了 casyContext.on('plugins:ready') 并在 onBeforeUnmount 里 stop()，
+           留在树上会让这个监听器在用户看别的分栏时也触发 load()。
+           代价是每次进入都重新挂载、重新拉一次工具列表——对这个页面是好事
+           （拿到的始终是最新的已注册工具）。 -->
       <ToolPolicySettings v-if="activeTab === 'tools'" />
       <div v-if="visitedTabs.has('briefing-styles')" v-show="activeTab === 'briefing-styles'"><BriefingStyleSettings /></div>
       <div v-if="visitedTabs.has('folder-template')" v-show="activeTab === 'folder-template'"><FolderTemplateSettings /></div>
@@ -284,7 +309,12 @@ onMounted(async () => {
   font-size: 13px;
   color: var(--c-text-regular);
   cursor: pointer;
-  transition: all var(--motion-fast);
+  /* 修前 transition: all：任何属性变化都走同一条 120ms 曲线，
+     包括不该被动画的布局属性。显式列出真正要过渡的三个。 */
+  transition:
+    background var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    font-weight var(--motion-fast) var(--ease-out);
   font-weight: 500;
 }
 
@@ -312,6 +342,13 @@ onMounted(async () => {
   background: var(--c-bg-page);
 }
 
+.settings-loading {
+  padding: 48px 0;
+  text-align: center;
+  font-size: 13px;
+  color: var(--c-text-secondary);
+}
+
 .demo-seed {
   display: flex;
   align-items: center;
@@ -337,6 +374,18 @@ onMounted(async () => {
   font-size: 13px;
 }
 
+.ds-error {
+  color: var(--el-color-danger);
+  font-size: 11.5px;
+}
+
+/* 窄屏用下拉框替代侧边导航。原来这条规则没有任何 @media 包裹，
+   下拉框在任何宽度下都不渲染——等于白写了一整套 mobileTabs。 */
 .settings-mobile-nav { display: none; }
+
+@media (max-width: 1100px) {
+  .settings-mobile-nav { display: block; }
+  .settings-sidebar { display: none; }
+}
 
 </style>

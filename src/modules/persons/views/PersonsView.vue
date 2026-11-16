@@ -4,9 +4,10 @@ import { useContextActions } from "../../../shared/composables/useContextActions
 const { contextMenu, showContextMenu } = useContextActions()
 
 import { ref, computed, onMounted, onBeforeUnmount, watch } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Search, Edit, Delete, Phone, Message, User } from '../../../shared/icons'
+import { ElMessage } from 'element-plus'
+import { Plus, Search, Edit, Delete, Phone, Message } from '../../../shared/icons'
 import { tauriCallSafe } from '../../../core/tauriBridge'
+import { confirmAction } from '../../../shared/composables/useConfirmAction'
 import UiDataState from '../../../shared/ui/UiDataState.vue'
 import PersonFormDrawer from '../components/PersonFormDrawer.vue'
 import PersonDetailDrawer from '../components/PersonDetailDrawer.vue'
@@ -77,15 +78,12 @@ async function onSaved() {
 
 // ---------- 删除 ----------
 async function remove(p: PersonDto) {
-  try {
-    await ElMessageBox.confirm(
-      `确定删除「${p.name}」吗？将同时解除其在全部案件中的挂载，此操作不可恢复。`,
-      '删除实体',
-      { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' }
-    )
-  } catch {
-    return
-  }
+  const ok = await confirmAction(
+    `确定删除「${p.name}」吗？将同时解除其在全部案件中的挂载，此操作不可恢复。`,
+    '删除实体',
+    { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消', failureHint: '删除确认未能打开，请重试' },
+  )
+  if (!ok) return
   const res = await tauriCallSafe('delete_person', { id: p.id })
   if (!res.ok) {
     ElMessage.error(res.error || '删除失败')
@@ -287,13 +285,22 @@ async function onDetailChanged() {
   font-size: 12px;
   font-family: inherit;
   cursor: pointer;
-  transition: all var(--motion-fast, 0.15s ease);
+  /* 修前 transition: all + 0.15s ease 回退：all 会把 height/padding/border-radius
+     一起插值，0.15s 和裸 ease 都不是本系统的令牌（120/180/240ms + 三条缓动）。 */
+  transition:
+    border-color var(--motion-fast) var(--ease-out),
+    background var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out);
 }
 
 .kind-tab:hover {
   border-color: var(--c-border-strong);
   background: var(--c-bg-hover);
 }
+
+.kind-tab:active { background: var(--c-bg-selected); }
+
+.kind-tab:focus-visible { outline: 2px solid var(--c-primary); outline-offset: 2px; }
 
 .kind-tab.active {
   border-color: currentColor;
@@ -351,13 +358,20 @@ async function onDetailChanged() {
   justify-content: center;
 }
 
+/* 修前只有 .person-card:hover 一条路，没有 @media (hover:none)、也没有 :focus-within。
+   后果：触屏设备上编辑/删除两枚按钮**永久不可见**（点卡片是打开详情抽屉），
+   键盘用户 Tab 进去也是聚焦两个看不见的按钮——而卡片本身是规范的
+   role="button" tabindex="0" + @keydown.enter/space，这个缺口就更刺眼。
+   全局 hover:none 兜底（workspace.css:107-110）本来就覆盖 .card-actions，
+   这里补 :focus-within 让键盘路径先成立。 */
 .card-actions {
   display: flex;
   opacity: 0;
-  transition: opacity var(--motion-fast, 0.15s ease);
+  transition: opacity var(--motion-fast) var(--ease-out);
 }
 
-.person-card:hover .card-actions {
+.person-card:hover .card-actions,
+.person-card:focus-within .card-actions {
   opacity: 1;
 }
 

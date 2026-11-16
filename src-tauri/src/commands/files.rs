@@ -95,11 +95,16 @@ pub async fn add_case_file(
 #[tauri::command]
 pub async fn delete_case_file(id: String) -> Result<(), String> {
     run_blocking(move || {
-        let conn = db::open_db()?;
-        if conn.execute(
+        let mut conn = db::open_db()?;
+        let tx = conn.transaction()?;
+        if tx.execute(
             "UPDATE case_files SET deleted_at=datetime('now','localtime') WHERE id=?1 AND deleted_at IS NULL",
             rusqlite::params![id],
         )? == 0 { anyhow::bail!("文件不存在或已移除"); }
+        // 断开这个案件文件的资产链接（只删链接，不删资产：截图可能同时挂在
+        // 知识条目和任务上）。
+        super::inbox_exports::unlink_entity(&tx, "case_file", &id)?;
+        tx.commit()?;
         Ok(())
     })
     .await

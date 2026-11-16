@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { reactive, ref, watch } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { tauriCallSafe } from '../../../core/tauriBridge'
+import { confirmAction } from '../../../shared/composables/useConfirmAction'
 import { KIND_META, KIND_OPTIONS, type PersonDto, type PersonKind } from '../types'
 
 const props = withDefaults(
@@ -68,7 +69,11 @@ watch(
 async function close() {
   if (saving.value) return
   if (JSON.stringify(form) !== savedForm) {
-    try { await ElMessageBox.confirm('尚未保存的修改会被丢弃。', '放弃修改？', { confirmButtonText: '放弃修改', cancelButtonText: '继续编辑', type: 'warning' }) } catch { return }
+    // 确认框没能打开要点出来，否则抽屉关不掉也说不出原因。
+    if (!await confirmAction('尚未保存的修改会被丢弃。', '放弃修改？', {
+      confirmButtonText: '放弃修改', cancelButtonText: '继续编辑', type: 'warning',
+      failureHint: '放弃确认未能打开，请重试',
+    })) return
   }
   emit('update:modelValue', false)
 }

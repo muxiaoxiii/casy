@@ -104,7 +104,8 @@ const {
   searchResults: copilotResults,
   searching: copilotSearching,
   generating: copilotGenerating,
-  aiSuggestion: copilotSuggestion,
+  searchError: copilotSearchError,
+  generateError: copilotGenerateError,
   aiDialogVisible: copilotDialogVisible,
   aiIntent: copilotIntent,
   expandedItemId: copilotExpandedId,
@@ -145,15 +146,19 @@ function handleKeydown(e) {
 
 // Copilot 事件处理
 async function onCopyKnowledge(item) {
+  // copyContent 两条剪贴板路径都失败时返回 false。原来 composable 无条件
+  // return true，于是在非安全上下文（http / 权限被拒）里也会弹"已复制"。
   const ok = await copilotCopy(item)
   if (ok) ElMessage.success('已复制到剪贴板')
+  else ElMessage.error('复制失败：浏览器拒绝了剪贴板访问')
 }
 
 async function onAiAction(intent) {
   const text = await copilotExecute(intent, aiStyle.value)
-  if (text) {
-    ElMessage.success('AI 建议已插入编辑器')
-  }
+  if (text) ElMessage.success('AI 建议已插入编辑器')
+  // 失败必须说出来。原来这里静默：对话框不关、没有任何提示，
+  // 用户连点多次都毫无变化，只会以为功能坏了。
+  else ElMessage.error(copilotGenerateError.value || 'AI 生成失败')
 }
 
 // 加载案件数据
@@ -453,6 +458,7 @@ onBeforeUnmount(() => {
         v-model:search-query="copilotQuery"
         :search-results="copilotResults"
         :searching="copilotSearching"
+        :search-error="copilotSearchError"
         :generating="copilotGenerating"
         :expanded-item-id="copilotExpandedId"
         :get-category-label="copilotCategoryLabel"
@@ -617,6 +623,20 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 
+/* 修前 .copilot-sidebar 是写死的 `width: 340px; flex-shrink: 0`，
+   窄窗口下编辑器被压成一条，没有任何降级。
+   DocWorkshopView 已经有 @container 的移动端双 Pane 方案，这里补一份
+   容器断点：窄容器时 Copilot 变成底部抽屉，编辑器拿满宽。 */
+@container (max-width: 900px) {
+  .writing-body { flex-direction: column; }
+  .copilot-sidebar {
+    width: 100%;
+    max-height: 45%;
+    border-left: 0;
+    border-top: 1px solid var(--c-border);
+  }
+}
+
 .editor-panel {
   flex: 1;
   display: flex;
@@ -627,7 +647,7 @@ onBeforeUnmount(() => {
 
 .field-panel {
   padding: 8px 0;
-  border-bottom: 1px solid #f0f0f0;
+  border-bottom: 1px solid var(--c-border);
 }
 
 .field-panel-title {
@@ -649,7 +669,7 @@ onBeforeUnmount(() => {
 
 .editor-menubar {
   padding: 8px 0;
-  border-bottom: 1px solid #f0f0f0;
+  border-bottom: 1px solid var(--c-border);
 }
 
 .editor-content {
@@ -685,22 +705,28 @@ onBeforeUnmount(() => {
 }
 
 .editor-content :deep(.tiptap blockquote) {
-  border-left: 3px solid #409eff;
+  border-left: 3px solid var(--c-primary);
   padding-left: 16px;
-  color: #606266;
+  /* 修前 #606266 是 EP 亮色正文灰，暗色主题下对比度不足。 */
+  color: var(--c-text-regular);
   margin: 1em 0;
 }
 
 .editor-content :deep(.tiptap mark) {
-  background-color: #fef08a;
+  /* 修前 #fef08a 是写死的亮黄：暗色主题下近白字压在亮黄底上。
+     高亮本来是"用主题主色淡一层"的语义，交给 color-mix。 */
+  background: color-mix(in srgb, var(--c-primary) 26%, transparent);
+  color: inherit;
   padding: 0 2px;
+  border-radius: 2px;
 }
 
 /* 右键知识入库菜单 */
 .knowledge-context-menu {
   position: fixed;
   z-index: 9999;
-  background: #fff;
+  /* 修前 background: #fff——暗色主题下右键菜单是一块白板。 */
+  background: var(--c-bg-card);
   border: 1px solid var(--c-border);
   border-radius: 8px;
   box-shadow: 0 6px 16px rgba(0, 0, 0, 0.12);
@@ -711,30 +737,36 @@ onBeforeUnmount(() => {
 .ctx-menu-header {
   padding: 8px 16px;
   font-size: 12px;
-  color: var(--gray-400);
-  border-bottom: 1px solid #f0f0f0;
+  color: var(--c-text-secondary);
+  border-bottom: 1px solid var(--c-border);
   font-weight: 600;
 }
 
 .ctx-menu-item {
   padding: 8px 16px;
   font-size: 13px;
-  color: #303133;
+  /* 修前 #303133 / #ecf5ff / #409eff / #f0f0f0 全是 EP 亮色默认值。 */
+  color: var(--c-text);
   cursor: pointer;
   display: flex;
   align-items: center;
   gap: 8px;
-  transition: background var(--motion-fast);
+  transition: background var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out);
 }
 
 .ctx-menu-item:hover {
-  background: #ecf5ff;
-  color: #409eff;
+  background: var(--c-primary-light);
+  color: var(--c-primary);
+}
+
+.ctx-menu-item:active {
+  transform: scale(0.98);
 }
 
 .ctx-menu-divider {
   height: 1px;
-  background: #f0f0f0;
+  background: var(--c-border);
   margin: 4px 0;
 }
 
@@ -782,10 +814,15 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
-/* AI 生成内容标记 */
+/* AI 生成内容标记。
+   注：useCopilot.js 插入的是 `{type:'highlight'}` 这个 mark，渲染出不带 class 的
+   裸 <mark>，所以下面这条 .ai-suggestion 规则实际永不命中——上面的通用 mark
+   规则才是真正生效的那条。这里保留规则但把颜色也统一掉，免得哪天真的接上
+   class 时又冒出一块不走主题的亮蓝。 */
 .editor-content :deep(.tiptap mark.ai-suggestion) {
-  background-color: #e6f1fc;
-  border-bottom: 2px dashed #409eff;
+  background: color-mix(in srgb, var(--c-primary) 26%, transparent);
+  color: inherit;
+  border-bottom: 2px dashed var(--c-primary);
   padding: 0 2px;
 }
 /* ============================================================
@@ -793,20 +830,32 @@ onBeforeUnmount(() => {
  * ============================================================ */
 :deep(.block-reference) {
   display: inline-block;
-  background: #f0f7ff;
-  border: 1px solid #b3d8ff;
+  /* 修前 #f0f7ff 底 + #b3d8ff 边，而且**没有设 color**——于是继承编辑器的
+     --c-text（暗色主题下接近纯白），近白字压在极浅蓝底上，块引用内容
+     基本看不见。这是本模块在暗色主题下最严重的一处。 */
+  background: var(--c-primary-light);
+  border: 1px solid var(--c-primary);
+  color: var(--c-text);
   border-radius: 4px;
   padding: 2px 8px;
   margin: 0 2px;
   cursor: pointer;
-  transition: all var(--motion-base) var(--ease-out);
+  /* 修前 transition: all：all 会把 padding/border-radius 一起插值，
+     一行里多个引用时边缘会"呼吸"。 */
+  transition: background var(--motion-base) var(--ease-out),
+    border-color var(--motion-base) var(--ease-out),
+    color var(--motion-base) var(--ease-out);
   vertical-align: baseline;
   font-size: 0.9em;
 }
 
 :deep(.block-reference:hover) {
-  background: #d9ecff;
-  border-color: #409eff;
+  background: var(--c-primary);
+  color: var(--c-primary-contrast, #fff);
+  border-color: var(--c-primary);
+}
+:deep(.block-reference:active) {
+  transform: scale(0.97);
 }
 
 :deep(.block-reference.is-loading) {
@@ -815,9 +864,10 @@ onBeforeUnmount(() => {
 }
 
 :deep(.block-reference.is-error) {
-  background: #fef0f0;
-  border-color: #fbc4c4;
-  color: #f56c6c;
+  /* 修前 #fef0f0 / #fbc4c4 / #f56c6c：暗色主题下一块发粉的亮板。 */
+  background: var(--c-danger-light);
+  border-color: var(--c-danger);
+  color: var(--c-danger);
 }
 
 :deep(.block-ref-loading),
@@ -845,7 +895,7 @@ onBeforeUnmount(() => {
 
 :deep(.block-ref-title) {
   font-weight: 500;
-  color: #409eff;
+  color: var(--c-primary);
 }
 
 :deep(.block-ref-type) {
@@ -860,59 +910,29 @@ onBeforeUnmount(() => {
   display: none; /* 内联引用不显示正文，悬浮时可扩展 */
 }
 
-/* ── WikiLink 自动补全样式 ── */
-:deep(.wiki-link-suggestions) {
-  position: absolute;
-  background: white;
-  border: 1px solid var(--c-border);
-  border-radius: 4px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.15);
-  max-height: 240px;
-  overflow-y: auto;
-  z-index: 1000;
-  min-width: 240px;
-  padding: 4px 0;
-}
-
-:deep(.wiki-link-item) {
-  padding: 8px 12px;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  transition: background var(--motion-fast);
-}
-
-:deep(.wiki-link-item:hover),
-:deep(.wiki-link-item.selected) {
-  background: var(--gray-50);
-}
-
-:deep(.wiki-link-item .title) {
-  font-weight: 500;
-  color: #303133;
-}
-
-:deep(.wiki-link-item .category) {
-  font-size: 12px;
-  color: var(--gray-400);
-  margin-left: auto;
-  background: var(--gray-50);
-  padding: 2px 6px;
-  border-radius: 2px;
-}
+/* WikiLink 自动补全 / 法条·案件字段·当事人 四个补全浮层的样式已移到
+   src/shared/ui/ui-utils.css（全局）。原因：这些浮层由 JS 挂到 document.body，
+   而 scoped 块里的 :deep() 会编译成 "[data-v-xxx] .docs-suggestion-popup"，
+   body 上没有 scope id，规则永远不匹配——浮层于是既没有 position:fixed
+   （内联 top/left 对 static 元素无效），也没有背景/边框/阴影/max-height，
+   一堆透明文字落在页面最底部、离光标几十屏。放全局才有唯一一份真相，
+   且三个入口视图都生效。 */
 
 /* ── wikiLink mark 样式 ── */
 :deep(.wiki-link) {
-  color: #409eff;
+  /* 修前 #409eff / #ecf5ff 是 Element Plus 默认蓝，不跟 8 套主题走；
+     transition: all 会把 mark 的 padding 一起插值，长段落里整行会呼吸。 */
+  color: var(--c-primary);
   text-decoration: none;
-  border-bottom: 1px dashed #409eff;
+  border-bottom: 1px dashed var(--c-primary);
   cursor: pointer;
-  transition: all var(--motion-base) var(--ease-out);
+  transition: background var(--motion-base) var(--ease-out),
+    color var(--motion-base) var(--ease-out),
+    border-bottom-color var(--motion-base) var(--ease-out);
 }
 
 :deep(.wiki-link:hover) {
-  background: #ecf5ff;
+  background: var(--c-primary-light);
   border-bottom-style: solid;
 }
 

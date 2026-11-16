@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, watch, onUnmounted } from 'vue'
 import { ArrowDown, Download, Search, Filter, FolderChecked, Plus } from '../../../shared/icons'
 import { ElMessage } from 'element-plus'
 import { casyContext } from '../../../core/plugin/context'
@@ -93,10 +93,70 @@ const savedFilterName = ref('')
 const savedFilters = computed(() => filtersStore.filters)
 
 // 搜索防抖
+//
+// 原实现是 `@input="(v) => { updateSearch(v); onSearchInput() }"`：
+// updateSearch 立刻 emit update:filter，而父级绑的是
+// `@update:filter="casesStore.setFilter"`（CaseListView.vue:852），
+// setFilter 里直接 await loadCases() —— 于是**每敲一个字就打一次全量案件查询**，
+// 300ms 防抖排出来的那一次纯粹是多余的第二次。
+// 症状：打字时列表狂闪、并发请求互相覆盖（后发的先回），
+// 大案量下每个字符都是一次 SQLite 全表扫描。
+//
+// 改成：输入只写本地 draft（保证打字跟手），update:filter 只在防抖落地时发一次。
+// 侧栏搜索早就这么干了（CaseListView.vue:756 onSidebarSearch）。
+const searchDraft = ref(props.filter.search || '')
 let searchTimer: ReturnType<typeof setTimeout> | null = null
-function onSearchInput() {
-  if (searchTimer) clearTimeout(searchTimer)
-  searchTimer = setTimeout(() => emit('search'), 300)
+
+function cancelPendingSearch() {
+  if (searchTimer) {
+    clearTimeout(searchTimer)
+    searchTimer = null
+  }
+}
+
+function commitSearch() {
+  cancelPendingSearch()
+  const next = searchDraft.value
+  // 文本没变就别触发一次全量查询（例如外部刚把它设成同一个值）
+  if ((props.filter.search || '') === next) return
+  emit('update:filter', { ...props.filter, search: next })
+}
+
+function onSearchInput(val: string) {
+  searchDraft.value = val
+  cancelPendingSearch()
+  searchTimer = setTimeout(commitSearch, 300)
+}
+
+// 外部改写 filter.search（清除全部 / 应用已存方案 / 侧栏搜索）时同步回来，
+// 并取消还没跑掉的防抖——否则它会把用户已经清掉的旧关键词又写回去。
+watch(
+  () => props.filter.search,
+  (v) => {
+    const next = v || ''
+    if (next === searchDraft.value) return
+    searchDraft.value = next
+    cancelPendingSearch()
+  },
+)
+onUnmounted(() => { cancelPendingSearch(); cancelPendingOperator() })
+
+/** 把一份 CaseFilter 同步到本组件的本地控件 ref（日期/期限/开庭选择器、办案人、搜索框） */
+function syncLocalControls(f: Partial<CaseFilter>) {
+  dateRange.value = f.dateFrom && f.dateTo ? [f.dateFrom, f.dateTo] : []
+  deadlineRange.value = f.deadlineFrom && f.deadlineTo ? [f.deadlineFrom, f.deadlineTo] : []
+  hearingRange.value = f.hearingFrom && f.hearingTo ? [f.hearingFrom, f.hearingTo] : []
+  operatorFilter.value = f.operator || ''
+  cancelPendingOperator()
+  searchDraft.value = f.search || ''
+  // 修前不同步 clientOptions：el-select 是 filterable + remote，应用一份
+  // 存着 client='甲公司' 的方案后，输入框里孤零零显示"甲公司"，下拉列表却是空的
+  // ——用户既看不到当前在按谁筛，也没法改（只能先清掉再重新搜）。
+  // 把方案里的客户名种回选项，至少让它在列表里可见、可点选、可清掉。
+  clientOptions.value = f.client ? [{ value: f.client, label: f.client }] : []
+  // 已存方案里的是一个具体区间，不是快捷预设，所以快捷选择器回到"不限"
+  deadlineQuick.value = ''
+  cancelPendingSearch()
 }
 
 function updateTrack(val: TrackType | null) {
@@ -125,10 +185,6 @@ function updateAdminStatus(val: AdminStatus | null) {
 
 function updateSortBy(val: string) {
   emit('update:filter', { ...props.filter, sortBy: val })
-}
-
-function updateSearch(val: string) {
-  emit('update:filter', { ...props.filter, search: val })
 }
 
 function updateClient(val: string | null) {
@@ -211,8 +267,34 @@ function onHearingRangeChange(val: string[] | null) {
 }
 
 // 办案人变化
+//
+// 修前是 `@input="onOperatorChange"` 直接 emit update:filter —— 而父级绑的是
+// `@update:filter="casesStore.setFilter"`（CaseListView），setFilter 里直接
+// `await loadCases()`。于是**每敲一个字就打一次全量案件查询**，和上面
+// 搜索框那个 300ms 防抖要修的是同一个 bug，只有搜索框被修了。
+// 症状：办案人栏打字时列表狂闪、并发请求互相覆盖、大案量下每个字符一次
+// SQLite 全表扫描。
+// 同一个药方：输入只写本地 draft，防抖落地时才 emit 一次。
+let operatorTimer: ReturnType<typeof setTimeout> | null = null
+
+function cancelPendingOperator() {
+  if (operatorTimer) {
+    clearTimeout(operatorTimer)
+    operatorTimer = null
+  }
+}
+
+function commitOperator() {
+  cancelPendingOperator()
+  const next = operatorFilter.value
+  if ((props.filter.operator || '') === next) return
+  emit('update:filter', { ...props.filter, operator: next || null })
+}
+
 function onOperatorChange(val: string) {
-  emit('update:filter', { ...props.filter, operator: val || null })
+  operatorFilter.value = val
+  cancelPendingOperator()
+  operatorTimer = setTimeout(commitOperator, 300)
 }
 
 // 远程搜索客户
@@ -222,18 +304,31 @@ async function remoteClientSearch(query: string) {
     return
   }
   clientLoading.value = true
-  const result = await casyContext.cases.search(query)
-  if (result.ok && result.data) {
-    // 从搜索结果中提取唯一的客户名
-    const clients = [...new Set(result.data.map((c) => c.clientName).filter(Boolean))]
-    clientOptions.value = clients.map((name) => ({ value: name, label: name }))
+  try {
+    const result = await casyContext.cases.search(query)
+    if (result.ok && result.data) {
+      // 从搜索结果中提取唯一的客户名
+      const clients = [...new Set(result.data.map((c) => c.clientName).filter(Boolean))]
+      clientOptions.value = clients.map((name) => ({ value: name, label: name }))
+    } else {
+      // 搜索失败不能静默：原来这里没有 else，clientOptions 保持上一次的值，
+      // 下拉框里列着一批和当前查询无关的客户名，用户选谁都是错的。
+      clientOptions.value = []
+      ElMessage.error(result.error || '客户检索失败')
+    }
+  } finally {
+    clientLoading.value = false
   }
-  clientLoading.value = false
 }
 
 // 保存当前筛选方案（存后端 saved_filters，entity_type='cases'）
 async function saveFilter() {
-  if (!savedFilterName.value.trim()) return
+  // 修前：名字为空就静静 return——点了「保存」屏幕上什么都不会发生，
+  // 用户只会以为是功能坏了。
+  if (!savedFilterName.value.trim()) {
+    ElMessage.warning('请先给这个筛选方案起个名字')
+    return
+  }
   const result = await filtersStore.saveFilter({
     module: 'cases',
     name: savedFilterName.value.trim(),
@@ -251,6 +346,11 @@ async function saveFilter() {
 
 // 加载已保存的筛选方案
 function loadFilter(filterConfig: SavedFilter) {
+  // 必须把本地控件 ref 也同步过来。原实现只 emit update:filter + search，
+  // 于是应用一个带 dateFrom/dateTo 的方案后，顶部的日期选择器**视觉上是空的**，
+  // 而筛选其实生效着——用户既看不到当前生效的范围，也没法通过清空选择器去掉它
+  // （清空会 emit 出另一份和生效中不一致的 filter）。
+  syncLocalControls(filterConfig.filter)
   emit('update:filter', { ...filterConfig.filter })
   emit('search')
 }
@@ -292,6 +392,10 @@ function clearFilters() {
   hearingRange.value = []
   deadlineQuick.value = ''
   operatorFilter.value = ''
+  // 不清掉挂起的防抖，它会把用户刚清空的办案人又写回 filter
+  cancelPendingOperator()
+  searchDraft.value = ''
+  cancelPendingSearch()
   emit('search')
 }
 
@@ -303,13 +407,13 @@ filtersStore.loadFilters('cases')
   <div class="filter-bar">
     <div class="ui-grid filter-primary-row">
       <el-input
-        :model-value="filter.search"
+        :model-value="searchDraft"
         placeholder="搜索案件名称、案号、当事人..."
         clearable
         class="case-search"
         :prefix-icon="Search"
-        @input="(v: string) => { updateSearch(v); onSearchInput() }"
-        @clear="() => { updateSearch(''); onSearchInput() }"
+        @input="onSearchInput"
+        @clear="searchDraft = ''; commitSearch()"
       />
       <el-select
         :model-value="filter.track"
@@ -364,7 +468,7 @@ filtersStore.loadFilters('cases')
         </el-select>
         <el-date-picker v-model="deadlineRange" type="daterange" range-separator="至" start-placeholder="期限起" end-placeholder="期限止" format="YYYY-MM-DD" value-format="YYYY-MM-DD" @change="onDeadlineRangeChange" />
         <el-date-picker v-model="hearingRange" type="daterange" range-separator="至" start-placeholder="开庭起" end-placeholder="开庭止" format="YYYY-MM-DD" value-format="YYYY-MM-DD" @change="onHearingRangeChange" />
-        <el-input v-model="operatorFilter" placeholder="办案人" clearable @input="onOperatorChange" />
+        <el-input v-model="operatorFilter" placeholder="办案人" clearable @input="onOperatorChange" @clear="commitOperator" @blur="commitOperator" />
         <el-select :model-value="filter.sortBy" placeholder="排序方式" @change="updateSortBy">
           <el-option v-for="opt in sortOptions" :key="opt.value" :label="opt.label" :value="opt.value" />
         </el-select>
@@ -375,8 +479,14 @@ filtersStore.loadFilters('cases')
           <el-button text :icon="FolderChecked">已保存方案 <el-icon><ArrowDown /></el-icon></el-button>
           <template #dropdown>
             <el-dropdown-menu>
-              <el-dropdown-item v-for="sf in savedFilters" :key="sf.id">
-                <div class="saved-filter-item" @click="loadFilter(sf)">
+              <!-- 修前 @click 挂在里面的 div 上，而 el-dropdown-item 渲染出的
+                   可聚焦元素是外层那个 role="menuitem" 的 <li>：Element Plus 自己
+                   处理 li 上的 Enter/Space，派发的是 li 的 click——DOM click
+                   从不会冒泡到子 div 的处理器。结果是已保存方案只能用鼠标点。
+                   现在把 @click 提到 el-dropdown-item 本身（键盘和鼠标都命中），
+                   删除按钮留在内部并用 .stop 防止误应用。 -->
+              <el-dropdown-item v-for="sf in savedFilters" :key="sf.id" @click="loadFilter(sf)">
+                <div class="saved-filter-item">
                   <span>{{ sf.name }}</span>
                   <el-button size="small" type="danger" text @click.stop="deleteFilter(sf.id)">删除</el-button>
                 </div>

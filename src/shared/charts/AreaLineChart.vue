@@ -95,7 +95,7 @@ function onMove(e: MouseEvent) {
         <line
           :x1="xAt(hoverIdx)" :x2="xAt(hoverIdx)"
           :y1="PAD_T" :y2="PAD_T + innerH"
-          stroke="var(--c-border-strong, #CCD0D8)" stroke-width="1" stroke-dasharray="3 3"
+          stroke="var(--c-border-strong)" stroke-width="1" stroke-dasharray="3 3"
         />
         <rect
           :x="Math.min(xAt(hoverIdx) + 6, W - 118)" :y="PAD_T"

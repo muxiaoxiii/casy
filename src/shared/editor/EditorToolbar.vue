@@ -145,6 +145,13 @@ function run(action: (typeof actions)[number]) {
   result?.run?.();
 }
 function active(id: string) {
+  // 修前对齐三兄弟走的是 `isActive(id)`——那是在找名叫 "left" 的
+  // 节点/标记，schema 里没有，于是恒为 false：点了"居中"，按钮从来
+  // 不高亮，用户不知道当前是对齐状态还是没点上。
+  // TextAlign 把 textAlign 挂成 paragraph/heading 的全局属性，
+  // 正确判据是 isActive({ textAlign: id })。
+  if (id === "left" || id === "center" || id === "right")
+    return props.editor.isActive({ textAlign: id });
   return id.startsWith("heading")
     ? props.editor.isActive("heading", { level: Number(id.slice(-1)) })
     : props.editor.isActive(id);
@@ -317,10 +324,25 @@ defineExpose({
   color: var(--c-text);
   cursor: pointer;
   font-size: 12px;
+  /* 修前没有 transition：28 颗工具按钮的悬停/激活态全是硬跳的，
+     和气泡菜单、斜杠菜单不同步。 */
+  transition: background var(--motion-fast) var(--ease-out, ease-out),
+    color var(--motion-fast) var(--ease-out, ease-out),
+    transform var(--motion-fast) var(--ease-out, ease-out);
 }
 .document-toolbar button:hover,
 .overflow-tools button:hover {
   background: var(--c-bg-hover);
+}
+.document-toolbar button:active:not(:disabled),
+.overflow-tools button:active {
+  transform: scale(0.92);
+}
+.document-toolbar button:focus-visible,
+.overflow-tools button:focus-visible,
+.table-grid button:focus-visible {
+  outline: 2px solid var(--c-primary);
+  outline-offset: -2px;
 }
 .document-toolbar button.active {
   color: var(--c-primary);
@@ -376,6 +398,8 @@ defineExpose({
   border: 1px solid var(--c-border);
   background: var(--c-bg-card);
   cursor: pointer;
+  transition: background var(--motion-fast) var(--ease-out, ease-out),
+    border-color var(--motion-fast) var(--ease-out, ease-out);
 }
 .table-grid .chosen {
   border-color: var(--c-primary);

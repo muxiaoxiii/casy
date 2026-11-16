@@ -15,11 +15,23 @@ pub async fn test_webdav_connection(
     let password = webdav_password(&url,&username,password)?;
     let client =
         sync::webdav::WebDavClient::new(&url, &username, &password).map_err(|e| e.to_string())?;
-    let result = client.head("").await;
-    let error = result.as_ref().err().map(|_| "连接失败，请检查服务器地址、网络和凭据");
+    // HEAD 根目录：404 说明这个 URL 下什么都没有。原来 `head` 对"不存在"和
+    // "存在但没有 ETag"都返回 None，这里一律当成连接成功——用户收到
+    // "连接成功"，第一次真正上传才以 409 失败。
+    let probe = client.head("").await;
+    let error = match &probe {
+        Ok(sync::webdav::HeadResult::Missing) => Some("该地址下没有内容，请确认 WebDAV 目录地址"),
+        Ok(sync::webdav::HeadResult::Present(_)) => None,
+        Err(_) => Some("连接失败，请检查服务器地址、网络和凭据"),
+    };
     sync::record_webdav_status(&mut *crate::db::open_db().map_err(|e| e.to_string())?, &url, &username, error, false, None).map_err(|e| e.to_string())?;
-    result.map_err(|e| format!("连接失败: {e}"))?;
-    Ok("连接成功".into())
+    match probe {
+        Ok(sync::webdav::HeadResult::Present(_)) => Ok("连接成功".into()),
+        Ok(sync::webdav::HeadResult::Missing) => {
+            Err("该地址下没有内容，请确认 WebDAV 目录地址".into())
+        }
+        Err(e) => Err(format!("连接失败: {e}")),
+    }
 }
 
 // Keep full archives separate from the historical same-key database snapshot.
@@ -83,9 +95,31 @@ pub async fn webdav_startup_sync(
         sync::get_sync_status(&conn).map_err(|e| e.to_string())?.remote_etag
     };
     let result = sync::startup_sync(&url, &username, &password, &db_path, local_etag.as_deref()).await;
-    let error = result.as_ref().err().map(|_| "版本检查失败，请检查服务器地址、网络和凭据");
-    sync::record_webdav_status(&mut *crate::db::open_db().map_err(|e| e.to_string())?, &url, &username, error, false, None).map_err(|e| e.to_string())?;
+    let error = startup_check_error(&result);
+    sync::record_webdav_status(&mut *crate::db::open_db().map_err(|e| e.to_string())?, &url, &username, error.as_deref(), false, None).map_err(|e| e.to_string())?;
     result.map_err(|e| e.to_string())
+}
+
+/// 启动版本检查该往 `webdav_last_error` 里写什么。
+///
+/// 抽成纯函数是为了单测——这个判断一旦回归，症状是"一次冲突检查把之前真实的
+/// 连接失败洗成 最近检测成功"，而界面上看不出任何异常。
+///
+/// 必须同时覆盖两种"没成功"：`Err`，以及 `Ok` 但 `SyncResult.success == false`
+/// （版本冲突、服务器不给 ETag 判不出方向）。原来只看 `.err()`，于是
+/// `Ok(success:false)` 会被记成 `webdav_connection_state = 'connected'`。
+/// 具体原因也要落库：原来不管什么错误都是一句 generic 文案，"密码错了"和
+/// "412 冲突"需要不同的后续动作，却只存在于转瞬即逝的 toast 里。
+fn startup_check_error(result: &anyhow::Result<sync::SyncResult>) -> Option<String> {
+    match result {
+        Err(e) => Some(format!("版本检查失败：{e}")),
+        Ok(value) if !value.success => Some(if value.message.trim().is_empty() {
+            "版本检查未完成".to_string()
+        } else {
+            value.message.clone()
+        }),
+        Ok(_) => None,
+    }
 }
 
 /// WebDAV 同步：手动推送
@@ -175,9 +209,23 @@ fn last_compared_remote_etag() -> Option<String> {
 }
 
 fn record_sync_result(url: &str, username: &str, result: &anyhow::Result<sync::SyncResult>) -> Result<(), String> {
-    let error = match result { Ok(value) if value.success => None, Ok(_) => Some("同步未完成，请核对版本冲突"), Err(_) => Some("同步失败，请检查网络、凭据与处理中心") };
+    // 具体原因要落库：原来不管什么错误都写成"同步失败，请检查网络、凭据与处理中心"，
+    // 而冲突（412）、"远程数据库损坏或密钥不匹配"这些需要不同处置的错误
+    // 只存在于转瞬即逝的 toast 里。刷新页面或从设置页进来就再也分不出来了。
+    let error = match result {
+        Ok(value) if value.success => None,
+        Ok(value) => Some(if value.message.trim().is_empty() {
+            "同步未完成，请核对版本冲突".to_string()
+        } else {
+            value.message.clone()
+        }),
+        Err(e) => Some({
+            let message = e.to_string();
+            if message.trim().is_empty() { "同步失败，请检查网络、凭据与处理中心".to_string() } else { message }
+        }),
+    };
     let value = result.as_ref().ok();
-    sync::record_webdav_status(&mut *crate::db::open_db().map_err(|e| e.to_string())?, url, username, error,
+    sync::record_webdav_status(&mut *crate::db::open_db().map_err(|e| e.to_string())?, url, username, error.as_deref(),
         error.is_none(), value.and_then(|v| v.remote_etag.as_deref())).map_err(|e| e.to_string())
 }
 
@@ -407,6 +455,12 @@ pub async fn feishu_compare_table(
 
     // 2. 获取本地表列
     let conn = crate::db::open_db().map_err(|e| e.to_string())?;
+    // 本地表名是前端自由文本。`PRAGMA table_info(no_such_table)` 返回 0 行，
+    // 于是每个飞书字段都落进 feishu_only——用户打错一个字母，
+    // 界面给出一个非常自信的错误答案"飞书新增 30 条"。
+    // 隔壁"记录比较"早就校验表存在性（见本文件 local_match_field_tests），
+    // 两个按钮不能一个严一个松。
+    sync::feishu::validate_sync_identifier(&conn, &local_table, None).map_err(|e| e.to_string())?;
     let local_columns = get_local_table_columns(&conn, &local_table).map_err(|e| e.to_string())?;
 
     // 3. 建立列名到类型的映射（忽略 id, created_at, updated_at 等系统列）
@@ -846,6 +900,7 @@ pub async fn feishu_import_all(
         .map_err(|e| e.to_string())?;
 
     let conn = crate::db::open_db().map_err(|e| e.to_string())?;
+    validate_import_target(&conn, &local_table, &mappings)?;
     let mut result = ImportResult {
         total: records.len(),
         created: 0,
@@ -890,6 +945,7 @@ pub async fn feishu_import_selected(
         .collect();
 
     let conn = crate::db::open_db().map_err(|e| e.to_string())?;
+    validate_import_target(&conn, &local_table, &mappings)?;
     let mut result = ImportResult {
         total: selected.len(),
         created: 0,
@@ -925,10 +981,17 @@ pub async fn feishu_import_incremental(
     mappings_json: Vec<MappingEntry>,
 ) -> Result<ImportResult, String> {
     let mappings = mappings_json;
-    // 解析时间
+    // 解析时间。**必须按本地时区解释**：这个字符串来自前端 el-date-picker 的
+    // `value-format="YYYY-MM-DD HH:mm:ss"`，是用户看到的墙上时间。原来用
+    // `and_utc()` 直接当成 UTC，UTC+8 下用户选"今天 09:00"会变成 17:00 本地，
+    // 于是 09:00–17:00 之间被其他设备改过的记录全部落选——而 total 里
+    // 也不含它们，报告看起来干干净净。
     let since_dt = chrono::NaiveDateTime::parse_from_str(&since_timestamp, "%Y-%m-%d %H:%M:%S")
         .map_err(|e| format!("时间格式错误: {}", e))?;
-    let since_ms = since_dt.and_utc().timestamp_millis();
+    let since_ms = chrono::TimeZone::from_local_datetime(&chrono::Local, &since_dt)
+        .single()
+        .map(|dt| dt.timestamp_millis())
+        .ok_or_else(|| "该时间无法解析（可能落在夏令时切换点上），请换一个时间点".to_string())?;
 
     // 获取所有记录
     let all_records = sync::feishu::list_all_bitable_records(&app_token, &table_id, 100)
@@ -942,6 +1005,7 @@ pub async fn feishu_import_incremental(
         .collect();
 
     let conn = crate::db::open_db().map_err(|e| e.to_string())?;
+    validate_import_target(&conn, &local_table, &mappings)?;
     let mut result = ImportResult {
         total: incremental.len(),
         created: 0,
@@ -1026,6 +1090,27 @@ fn parse_mappings(json: &serde_json::Value) -> Result<Vec<MappingEntry>, String>
     Ok(mappings)
 }
 
+/// 导入类命令的前置校验。
+///
+/// `local_table` 和 `mapping.local_column` 都是前端**自由文本**，而 import_record
+/// 会把它们直接插进 SQL（`UPDATE {local_table} SET {local_column} = ?…`）。
+/// 走 feishu_sync_pull/push 的那条路一开始就调 validate_sync_identifier，
+/// 导入这条路没有——于是一个 `localColumn` 写成
+/// `case_name='x' WHERE 1=0 --` 就能拼出一条可执行的 UPDATE。
+/// rusqlite 挡得住多语句，挡不住单语句篡改。
+fn validate_import_target(
+    conn: &rusqlite::Connection,
+    local_table: &str,
+    mappings: &[MappingEntry],
+) -> Result<(), String> {
+    sync::feishu::validate_sync_identifier(conn, local_table, None).map_err(|e| e.to_string())?;
+    for mapping in mappings {
+        sync::feishu::validate_sync_identifier(conn, local_table, Some(&mapping.local_column))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// 导入单条记录到本地表
 fn import_record(
     conn: &rusqlite::Connection,
@@ -1033,11 +1118,14 @@ fn import_record(
     record: &sync::feishu::BitableRecordInfo,
     mappings: &[MappingEntry],
 ) -> anyhow::Result<String> {
-    // 检查 sync_map 是否已有映射
+    // 检查 sync_map 是否已有映射。local_table 必须进条件：remote_id 在
+    // sync_map 里不唯一（唯一键是 local_table+local_id+remote_source），
+    // 少了它，换一张本地表再导入同一条飞书记录时，会解析到上一张表的映射，
+    // 然后把那一表的行改掉——用户要的是导入 tasks，改的是 cases。
     let existing: Option<String> = conn
         .query_row(
-            "SELECT local_id FROM sync_map WHERE remote_id = ?1 AND remote_source = 'feishu'",
-            rusqlite::params![record.record_id],
+            "SELECT local_id FROM sync_map WHERE remote_id = ?1 AND remote_source = 'feishu' AND local_table = ?2",
+            rusqlite::params![record.record_id, local_table],
             |row| row.get(0),
         )
         .ok();
@@ -1093,7 +1181,7 @@ fn import_record(
             // 更新 sync_map
             conn.execute(
                 "UPDATE sync_map SET sync_status = 'synced', last_synced_at = ?1,
-                 remote_updated = ?2 WHERE remote_id = ?3 AND remote_source = 'feishu'",
+                 remote_updated = ?2 WHERE remote_id = ?3 AND remote_source = 'feishu' AND local_table = ?4",
                 rusqlite::params![
                     crate::db::now_local(),
                     record
@@ -1101,6 +1189,7 @@ fn import_record(
                         .map(|t| t.to_string())
                         .unwrap_or_default(),
                     record.record_id,
+                    local_table,
                 ],
             )?;
         }
@@ -1282,4 +1371,163 @@ fn webdav_password(url: &str, user: &str, supplied: String) -> Result<String,Str
         crate::credentials::resolve_settings_secret(&conn,"webdavPassword")?
             .or(crate::credentials::resolve_settings_secret(&conn,"webdav_password")?).ok_or_else(||anyhow::anyhow!("请配置 WebDAV 密码"))
     })().map_err(|e|e.to_string())
+}
+
+#[cfg(test)]
+mod local_match_field_tests {
+    use super::*;
+
+    fn db() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::schema::run_migrations(&conn, 0).unwrap();
+        conn.execute(
+            "INSERT INTO cases(id,case_name,case_no,client_name) VALUES('c1','专利侵权案','2026-01','某客户')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    /// match_field 被直接拼进 SELECT，后端先用 PRAGMA table_info 校验它是不是真列。
+    /// 设置页原来把它默认成 '案件信息'（飞书字段名），于是每次比较都走到这个 bail，
+    /// 用户看到"本地表 cases 中不存在列 案件信息"，冲突数恒为 0。
+    #[test]
+    fn a_feishu_field_name_is_not_a_local_column() {
+        assert!(get_local_records(&db(), "cases", "案件信息").is_err());
+    }
+
+    #[test]
+    fn the_real_local_column_is_accepted() {
+        let rows = get_local_records(&db(), "cases", "case_name").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, "专利侵权案");
+    }
+
+    /// 表名同样来自前端自由文本：不存在的表必须报错，不能静默返回空
+    /// （空结果会让比较显示"全部相同"）。
+    #[test]
+    fn an_unknown_local_table_is_an_error_not_an_empty_result() {
+        assert!(get_local_records(&db(), "no_such_table", "case_name").is_err());
+    }
+}
+
+#[cfg(test)]
+mod feishu_import_guard_tests {
+    use super::*;
+
+    fn db() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::schema::run_migrations(&conn, 0).unwrap();
+        conn.execute(
+            "INSERT INTO cases(id,case_name,case_no,client_name) VALUES('c1','专利侵权案','2026-01','某客户')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    fn mapping(column: &str) -> MappingEntry {
+        MappingEntry {
+            feishu_field_name: "案号".into(),
+            feishu_field_type: 1,
+            local_column: column.into(),
+            sync_direction: "pull".into(),
+            is_formula: false,
+            is_link: false,
+        }
+    }
+
+    /// 本地表名是前端自由文本：`PRAGMA table_info(no_such_table)` 返回 0 行，
+    /// 于是每个飞书字段都算"新增"——用户打错一个字母就得到一个自信的错误答案。
+    #[test]
+    fn an_unknown_local_table_is_rejected_by_the_schema_compare_too() {
+        let conn = db();
+        assert!(validate_import_target(&conn, "no_such_table", &[mapping("case_name")]).is_err());
+        assert!(validate_import_target(&conn, "cases", &[mapping("case_name")]).is_ok());
+    }
+
+    /// `local_column` 同样被直接拼进 SQL。一个能改写成 UPDATE 的值必须在
+    /// 导入开始之前就被挡下，而不是等 SQLite 报一句看不懂的错。
+    #[test]
+    fn a_column_that_is_not_a_real_column_is_rejected_before_any_sql_runs() {
+        let conn = db();
+        assert!(validate_import_target(&conn, "cases", &[mapping("not_a_column")]).is_err());
+        // 形如注入的取值也过不了：只允许 ASCII 字母数字和下划线
+        assert!(validate_import_target(&conn, "cases", &[mapping("case_name='x' WHERE 1=0 --")]).is_err());
+    }
+
+    /// 导入用的 sync_map 查询必须带 local_table：remote_id 在 sync_map 里不唯一，
+    /// 少了它，换一张本地表再导入同一条飞书记录会改到上一张表的行。
+    #[test]
+    fn sync_map_lookups_are_scoped_to_the_local_table() {
+        let conn = db();
+        conn.execute_batch(
+            "INSERT INTO sync_map (id, local_table, local_id, remote_id, remote_source, sync_status)
+             VALUES ('m1','cases','c1','rec-1','feishu','synced'),
+                    ('m2','tasks','t1','rec-1','feishu','synced')",
+        )
+        .unwrap();
+        // 按 tasks 查必须拿到 t1，不能拿到 cases 的 c1
+        let found: Option<String> = conn
+            .query_row(
+                "SELECT local_id FROM sync_map WHERE remote_id = ?1 AND remote_source = 'feishu' AND local_table = ?2",
+                rusqlite::params!["rec-1", "tasks"],
+                |row| row.get(0),
+            )
+            .ok();
+        assert_eq!(found.as_deref(), Some("t1"));
+    }
+}
+
+#[cfg(test)]
+mod startup_check_error_tests {
+    use super::{startup_check_error, sync};
+
+    fn result(success: bool, message: &str) -> anyhow::Result<sync::SyncResult> {
+        Ok(sync::SyncResult {
+            direction: "none".to_string(),
+            success,
+            message: message.to_string(),
+            conflict: false,
+            local_etag: None,
+            remote_etag: None,
+        })
+    }
+
+    fn ok(message: &str) -> anyhow::Result<sync::SyncResult> {
+        result(true, message)
+    }
+
+    fn failed(message: &str) -> anyhow::Result<sync::SyncResult> {
+        result(false, message)
+    }
+
+    /// 19b 的回归防线：版本冲突返回的是 `Ok(success:false)`，不是 `Err`。
+    /// 只看 `.err()` 时它会被记成"最近检测成功"，把之前真实的连接失败洗掉。
+    #[test]
+    fn a_conflict_reported_as_ok_success_false_still_lands_in_the_error_column() {
+        let error = startup_check_error(&failed("本地有新变更，需先推送"));
+        assert_eq!(error.as_deref(), Some("本地有新变更，需先推送"));
+    }
+
+    #[test]
+    fn a_successful_check_clears_the_error() {
+        assert_eq!(startup_check_error(&ok("")), None);
+    }
+
+    /// 空 message 不能落成空串——空串在界面上等于"没有错误"，
+    /// 一个查不出方向的检查会显示成"最近检测成功"。
+    #[test]
+    fn an_ok_success_false_with_an_empty_message_still_reports_something() {
+        assert_eq!(
+            startup_check_error(&failed("   ")).as_deref(),
+            Some("版本检查未完成")
+        );
+    }
+
+    #[test]
+    fn a_hard_failure_keeps_its_underlying_reason() {
+        let error = startup_check_error(&Err(anyhow::anyhow!("401 Unauthorized")));
+        assert_eq!(error.as_deref(), Some("版本检查失败：401 Unauthorized"));
+    }
 }

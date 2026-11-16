@@ -30,10 +30,14 @@ onMounted(async () => {
   } catch { /* Progress events are optional; command errors are shown below. */ }
 })
 onUnmounted(() => { disposed = true; revision++; unlisten?.() })
+// `immediate: true` 是必须的：原来这个 watch 不是 immediate，于是抽屉在
+// **已经打开**的状态下被挂载（父级用 v-if 包着、或初始就把 modelValue 设成
+// true）时，selectedFileIds 停在 []——检索范围一个都没选上，
+// 一按检索就是"请选择需要检索的卷宗文件"，而选择框看起来是全选的。
 watch(() => [props.modelValue,props.caseId], () => {
   revision++; busy.value = false; passages.value = []; answer.value = null; error.value = ''; searched.value = false; logs.value = []
   selectedFileIds.value = props.files.map(file => file.id)
-})
+}, { immediate: true })
 watch([mode,selectedFileIds], () => {
   revision++; busy.value = false; passages.value = []; answer.value = null; error.value = ''; searched.value = false; logs.value = []
 })
@@ -54,7 +58,18 @@ async function search() {
       const result = await tauriCallSafe('reasoning_search',{query:query.value,scope:selectedFileIds.value})
       if (current !== revision) return
       if (!result.ok || !result.data) throw new Error(result.error || '问答失败')
-      const parsed = JSON.parse(result.data)
+      // AI 网关回的不一定是 JSON（模型把结论包在散文里、上游返回一段错误
+      // 文本、网关超时占位符）。原来裸 JSON.parse，抛出的
+      // `SyntaxError: Unexpected token '答' ...` 会原样显示在错误条上——
+      // 一句原始的解析器报错摆给律师看。这里换成用户能懂的话，
+      // 并把原始响应留在 console 里供排查。
+      let parsed
+      try {
+        parsed = JSON.parse(result.data)
+      } catch (e) {
+        console.error('[Casy] reasoning_search returned non-JSON:', e, result.data)
+        throw new Error('模型返回的内容无法解析，请重试或改用原文检索')
+      }
       if (parsed.status !== 'success' || !parsed.data?.[0]?.answer) throw new Error('没有收到有效回答')
       answer.value = parsed.data[0]
     }
@@ -80,7 +95,7 @@ async function openSource(passage:DocumentPassage) {
       <p v-if="busy" role="status" class="progress ui-text ui-text--secondary">{{ logs[logs.length-1] || (mode === 'source' ? '正在查找原文…' : '正在读取文档证据…') }}</p>
       <div class="results">
         <p v-if="searched && !answer" class="result-count ui-text ui-text--secondary">{{ passages.length }} 处命中</p>
-        <article v-for="passage in passages" :key="passage.citation" class="passage">
+        <article v-for="(passage,index) in passages" :key="`${passage.citation}#${index}`" class="passage">
           <div class="passage-heading"><Document /><strong>{{ passage.fileName }}</strong><span>第 {{ [...new Set([passage.number,...(passage.locations||[]).map(l=>l.pageNumber)])].join('、') }} {{ passage.locationKind === 'segment' ? '段' : '页' }}</span><el-button :icon="FolderOpened" title="定位原文" aria-label="定位原文" @click="openSource(passage)" /></div>
           <pre>{{ passage.content.slice(0,800) }}</pre>
           <details v-if="passage.content.length > 800"><summary>展开原文片段</summary><pre>{{ passage.content }}</pre></details>

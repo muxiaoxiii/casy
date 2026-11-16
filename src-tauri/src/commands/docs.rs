@@ -465,3 +465,205 @@ fn json_within_limit(value: &serde_json::Value, limit: usize) -> bool {
     }
     serde_json::to_writer(Counter { bytes:0, limit }, value).is_ok()
 }
+
+#[cfg(test)]
+mod editor_export_guard_tests {
+    use super::*;
+    use serde_json::json;
+    use std::path::Path;
+
+    fn doc(text: &str) -> serde_json::Value {
+        json!({"type":"doc","content":[{"type":"paragraph","content":[{"type":"text","text":text}]}]})
+    }
+
+    /// `export_editor_document` 是编辑器唯一的原生导出入口，而 `commands/docs.rs`
+    /// 此前 0 条测试。入口的三道校验（根节点必须是 doc、JSON ≤ 40 MiB、
+    /// markdown ≤ 40 MiB）是后面排版引擎之前唯一的防线，必须逐条钉住。
+    #[tokio::test]
+    async fn rejects_a_document_whose_root_is_not_doc() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("r.docx");
+        let result = export_editor_document(
+            json!({"type":"paragraph","content":[]}),
+            "正文".to_string(),
+            "标题".to_string(),
+            "docx".to_string(),
+            out.to_string_lossy().into_owned(),
+            None,
+        )
+        .await;
+        assert!(result.is_err(), "根节点不是 doc 必须被拒");
+        assert!(!out.exists(), "被拒时不许留下任何文件");
+    }
+
+    #[tokio::test]
+    async fn rejects_markdown_over_the_size_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("r.docx");
+        let huge = "x".repeat(40 * 1024 * 1024 + 16);
+        let result = export_editor_document(
+            doc("正文"),
+            huge,
+            "标题".to_string(),
+            "docx".to_string(),
+            out.to_string_lossy().into_owned(),
+            None,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("40 MiB"));
+        assert!(!out.exists());
+    }
+
+    /// 计数必须是流式的：一个 41 MiB 的文本节点如果先整体序列化再比对长度，
+    /// 等于把上限乘以 2。Counter 在超限的那一次 write 就返回 Err。
+    #[tokio::test]
+    async fn rejects_an_oversized_document_without_buffering_it_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("r.docx");
+        let huge = "y".repeat(41 * 1024 * 1024);
+        let result = export_editor_document(
+            doc(&huge),
+            String::new(),
+            "标题".to_string(),
+            "docx".to_string(),
+            out.to_string_lossy().into_owned(),
+            None,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("40 MiB"));
+        assert!(!out.exists());
+    }
+
+    #[tokio::test]
+    async fn rejects_an_unsupported_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("r.rtf");
+        let result = export_editor_document(
+            doc("正文"),
+            "正文".to_string(),
+            "标题".to_string(),
+            "rtf".to_string(),
+            out.to_string_lossy().into_owned(),
+            None,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("不支持的导出格式"));
+    }
+
+    /// 输出路径必须过 output_path::resolve_explicit_output_path：绝对路径、
+    /// 扩展名白名单、无 `..` 穿越、目标不是符号链接。相对路径在这里就必须被拒，
+    /// 否则 rich_export 会 create_dir_all 出一个相对目录。
+    #[tokio::test]
+    async fn rejects_a_relative_output_path() {
+        let result = export_editor_document(
+            doc("正文"),
+            "正文".to_string(),
+            "标题".to_string(),
+            "docx".to_string(),
+            "relative/report.docx".to_string(),
+            None,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("绝对路径"));
+    }
+
+    #[tokio::test]
+    async fn rejects_an_output_extension_outside_the_allowlist() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("payload.command");
+        let result = export_editor_document(
+            doc("正文"),
+            "正文".to_string(),
+            "标题".to_string(),
+            "docx".to_string(),
+            out.to_string_lossy().into_owned(),
+            None,
+        )
+        .await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("扩展名"));
+        assert!(!out.exists());
+    }
+
+    /// 正常路径要走通：docx 落盘、返回的 output_path 与 file_size 对得上。
+    #[tokio::test]
+    async fn exports_a_valid_docx_and_reports_its_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("report.docx");
+        let result = export_editor_document(
+            doc("这是一段正文。"),
+            "这是一段正文。".to_string(),
+            "起诉状".to_string(),
+            "docx".to_string(),
+            out.to_string_lossy().into_owned(),
+            None,
+        )
+        .await
+        .expect("合法文档应当导出成功");
+        // 注意：返回值是 canonicalize 之后的路径。macOS 上 tempdir 在 /var，
+        // canonicalize 会解到 /private/var，所以期望值也要先解一遍
+        // （output_path.rs 的测试里有同一条注释）。
+        let expected = std::fs::canonicalize(dir.path()).unwrap().join("report.docx");
+        assert_eq!(Path::new(&result.output_path), expected);
+        assert_eq!(result.file_size, std::fs::metadata(&out).unwrap().len());
+        assert!(result.file_size > 0);
+    }
+
+    /// `docx-annotated` 是标准导出失败后的降级格式（前端 exportDocument.ts 会在
+    /// 遇到"图片/公式无法嵌入"时询问用户改走这条路）。extension 必须仍是 docx，
+    /// 否则同一个 outputPath 会被扩展名白名单拒掉，降级路径直接死。
+    #[tokio::test]
+    async fn docx_annotated_keeps_the_docx_extension_for_path_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("annotated.docx");
+        let result = export_editor_document(
+            doc("含公式的正文"),
+            "含公式的正文".to_string(),
+            "代理词".to_string(),
+            "docx-annotated".to_string(),
+            out.to_string_lossy().into_owned(),
+            None,
+        )
+        .await
+        .expect("docx-annotated 必须走通");
+        assert!(out.exists());
+        assert_eq!(result.file_size, std::fs::metadata(&out).unwrap().len());
+    }
+
+    /// markdown 导出要把外链图片落成伴生文件；空 markdown 也要能出文件，
+    /// 不能因为没有任何图片就抛错。
+    #[tokio::test]
+    async fn exports_markdown_without_exploding_on_an_empty_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("note.md");
+        let result = export_editor_document(
+            doc(""),
+            String::new(),
+            "空笔记".to_string(),
+            "md".to_string(),
+            out.to_string_lossy().into_owned(),
+            None,
+        )
+        .await
+        .expect("空正文的 markdown 导出不该失败");
+        assert!(out.exists());
+        let expected = std::fs::canonicalize(dir.path()).unwrap().join("note.md");
+        assert_eq!(Path::new(&result.output_path), expected);
+    }
+
+    /// json_within_limit 的计数器要在超限那一刻就停，而不是等整个 value 序列化完。
+    /// 用一个嵌套很深但总体积很小的文档确认它不会误报。
+    #[test]
+    fn json_within_limit_accepts_documents_under_the_limit() {
+        assert!(json_within_limit(&doc("短文档"), 40 * 1024 * 1024));
+        assert!(!json_within_limit(&doc(&"z".repeat(1024)), 16));
+        // 非字符串的大体积：数组里塞 1024 个短串
+        let many = json!({"type":"doc","content":(0..1024).map(|i| json!({"type":"text","text":format!("t{i}")})).collect::<Vec<_>>()});
+        assert!(json_within_limit(&many, 40 * 1024 * 1024));
+        assert!(!json_within_limit(&many, 128));
+    }
+}

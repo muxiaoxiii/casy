@@ -231,9 +231,19 @@ watch(options, (newOpts) => {
 
 /* .option-main 的布局（display/align-items/gap:8px）已由共享 .ui-row 提供，见模板 */
 
+/* 修前 color: #303133 —— Element Plus 亮色主题的正文色。这两行住在
+   .el-select-dropdown 的 popper 里，其背景是 --el-bg-color-overlay ->
+   --c-bg-elevated。.option-label[data-v-x] 的特异性度是 (0,2,0)，
+   压过 EP 自己的 .el-select-dropdown__item (0,1,0)，所以主题感知的
+   --el-text-color-regular 根本赢不了这颗写死的 hex。三套暗色主题实测：
+     dark           #1D2330 → 1.21 : 1
+     docket-dark    #1b2940 → 1.12 : 1
+     solarized-dark #0A3C48 → 1.09 : 1
+   整行（标签 + 副标）在三套暗色主题下全部不可读。
+   今天就能从案件信息栏的"搜索客户名称"复现。 */
 .option-label {
   font-size: 13px;
-  color: #303133;
+  color: var(--c-text-regular);
 }
 
 .option-tag {
@@ -244,6 +254,6 @@ watch(options, (newOpts) => {
 
 .option-sublabel {
   font-size: 11px;
-  color: var(--gray-400);
+  color: var(--c-text-secondary);
 }
 </style>

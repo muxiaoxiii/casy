@@ -1,13 +1,16 @@
 <template>
   <div class="document-gen-view">
+    <!-- 修前 el-col 是写死的 :span="8" / :span="16"，没有任何响应式断点——
+         窄窗口下模板浏览器列仍占 33%，右侧的案件选择 + 预览被压成一条。
+         el-col 的 :span 支持 {xs/sm/md/lg} 响应式对象。 -->
     <el-row :gutter="16" class="gen-layout">
       <!-- 左侧：模板浏览器 -->
-      <el-col :span="8" class="gen-left">
+      <el-col :xs="24" :sm="24" :md="10" :lg="8" class="gen-left">
         <TemplateBrowser v-model="selectedTemplate" @select="onTemplateSelect" />
       </el-col>
 
       <!-- 右侧：案件选择 + 预览 + 操作 -->
-      <el-col :span="16" class="gen-right">
+      <el-col :xs="24" :sm="24" :md="14" :lg="16" class="gen-right">
         <div class="gen-content">
           <!-- 案件选择 -->
           <div class="case-selector">
@@ -26,12 +29,29 @@
                 :label="`${c.caseName || c.caseNo || '未命名案件'}`"
                 :value="c.id"
               >
-                <span>{{ c.caseName || c.caseNo || '未命名案件' }}</span>
-                <span style="float: right; color: #8492a6; font-size: 12px">
-                  {{ c.clientName }}
+                <!-- 修前是 `<span>案名</span><span style="float:right;color:#8492a6">客户</span>`：
+                     #8492a6 是写死的冷灰，暗色主题下几乎读不到；float 会让长客户名
+                     把 el-option 撑破、横向溢出。改成同一个 span 内的弱化后缀——
+                     不需要 float/flex，el-option 自带的省略号就能兜住。 -->
+                <span>
+                  {{ c.caseName || c.caseNo || '未命名案件' }}<small
+                    v-if="c.clientName"
+                    class="case-option-client"
+                  >{{ c.clientName }}</small>
                 </span>
               </el-option>
             </el-select>
+            <!-- 案件读取失败必须说出来。没有这条 alert 时，下拉框只剩
+                 "选择案件"占位符，和"你还没有案件"完全同形。 -->
+            <el-alert
+              v-if="caseError"
+              :title="`案件读取失败：${caseError}`"
+              type="error"
+              :closable="false"
+              class="gen-case-error"
+            >
+              <el-button text @click="loadCases">重试</el-button>
+            </el-alert>
           </div>
 
           <!-- 模板信息 -->
@@ -44,7 +64,9 @@
               {{ selectedTemplate.description }}
             </p>
             <div class="info-stats">
-              <span>{{ selectedTemplate.fieldCount }} 个字段</span>
+              <!-- 同 TemplateBrowser：DocsyTemplate 下行是 field_count，
+                   读 fieldCount 会渲染成空白。 -->
+              <span>{{ selectedTemplate.field_count ?? selectedTemplate.fieldCount }} 个字段</span>
               <span v-if="renderResult">
                 已填充 {{ Object.keys(renderResult.usedFields || {}).length }} 个
               </span>
@@ -261,6 +283,10 @@ const exporting = ref(false)
 const savingDraft = ref(false)
 const draftId = ref(null)
 const lastSavedHtml = ref('')
+// 乐观锁版本号。update_draft 支持 expectedVersion；不传就等于放弃并发保护——
+// 同一个草稿在文书工坊里被改过一版之后，这里再保存会把那版静默覆盖掉。
+// 与 DocWorkshopView 的 saveDraft 同一套口径。
+const draftVersion = ref(null)
 const renderIdentity = ref(null)
 const legalEditorRef = ref(null)
 
@@ -317,6 +343,15 @@ const displayText = computed(() => {
 watch(renderResult, (val) => {
   editedHtml.value = val?.html || ''
   lastSavedHtml.value = val?.html || ''
+  // 修前这里只清 draftId 不清 draftVersion，而 clearRenderedDocument()
+  // 两个都清——同一份状态在两处被两套口径收拾。后果是一条假冲突路径：
+  //   保存为草稿 → draftVersion = 3 → 换模板 → runPreview → 这里把 draftId
+  //   清成 null、version 留着 3 → 生成文书创建新草稿 D2（后端 version: 1）
+  //   → 再点保存为草稿 → updateDraft(D2, { expectedVersion: 3 }) → 3 != 1
+  //   → EDIT_CONFLICT → 弹"该草稿已在别处被修改过"。
+  // 用户面对一个自己三秒前才创建的草稿被告知它被别人改过了，
+  // 而且没有任何可行的"重新打开"入口。渲染结果是新的，version 必须跟着归零。
+  draftVersion.value = null
   draftId.value = null
 })
 
@@ -331,11 +366,24 @@ const fieldRows = computed(() => {
 const filteredFieldRows = computed(() => filterFieldRows(fieldRows.value, fieldFilter.value))
 
 // 加载案件列表
+//
+// 两处修复：
+//   1. 原来是 `perPage: 500`，而后端 `list_cases` 硬性 `clamp(1, 200)`
+//      （src-tauri/src/db/cases.rs:284）。超过 200 个案件时下拉框静默少一批，
+//      没有任何"显示 200 / 共 N"的提示。更糟的是它还会往下传：
+//      `linkedCaseData` 是 `cases.value.find(...) || {}`，关联到第 251 号案件的
+//      草稿会安静地拿到 `{}`，案件字段/当事人补全和依赖案件数据的界面一起失灵。
+//      改用 listAll()——它按 200 一页翻完，和另外 5 个视图同一条路径。
+//   2. 原来没有 else：读取失败时下拉框只剩"选择案件"占位符，
+//      和"你还没有案件"长得一模一样。DocWorkshopView / WritingView 都有
+//      这条 alert，这里补上。
+const caseError = ref('')
 async function loadCases() {
-  const result = await casyContext.cases.list({ page: 1, perPage: 500 })
+  const result = await casyContext.cases.listAll()
   if (result.ok) {
-    cases.value = result.data?.items || []
-  }
+    cases.value = result.data || []
+    caseError.value = ''
+  } else caseError.value = result.error || '案件列表加载失败'
 }
 
 function rollbackSelectionToRenderedIdentity() {
@@ -350,6 +398,7 @@ function clearRenderedDocument() {
   renderIdentity.value = null
   editedHtml.value = ''
   lastSavedHtml.value = ''
+  draftVersion.value = null
   draftId.value = null
 }
 
@@ -455,6 +504,14 @@ async function handleGenerate() {
 
   if (draftResult.ok) {
     draftId.value = draftResult.data?.id || null
+    // 修前只回写 id 不回写 version。后端 create_draft 建出来就是 version: 1
+    // （src-tauri/src/commands/drafts.rs:52），而 update_draft 的乐观锁是
+    // `expected_version.is_none_or(|v| v == current.4)`——None 直接跳过校验。
+    // 于是「生成文书」→ 直接「保存为草稿」时 draftVersion 仍是 null，
+    // expectedVersion 传 undefined，后端静默跳过版本校验，
+    // 这正是 :277-279 和 :583-584 两条注释声称要防的"同一个草稿在文书工坊里
+    // 被改过一版之后，这里再保存会把那版静默覆盖掉"，实际防不住。
+    draftVersion.value = draftResult.data?.version ?? null
     lastSavedHtml.value = renderResult.value.html
     ElMessage.success('文书已生成并保存为草稿')
   } else {
@@ -497,15 +554,31 @@ async function handleExportResult(result) {
     return
   }
   ElMessage.success(`DOCX 已导出: ${result.data.outputPath}`)
+
+  let confirmed = false
   try {
     await ElMessageBox.confirm('是否打开导出的文件？', '导出成功', {
       confirmButtonText: '打开',
       cancelButtonText: '关闭',
       type: 'success',
     })
-    await casyContext.files.open(result.data.outputPath)
+    confirmed = true
   } catch {
-    // 用户取消，忽略
+    // 用户取消——这是唯一应该静默的路径
+    return
+  }
+
+  // 打开失败必须与"用户点了取消"分开。原来两者共用一个 catch：
+  // 用户在非安全上下文 / 系统没有关联程序 / 权限被拒时点了"打开"，
+  // 什么都没发生也没有任何提示，只会以为按钮是坏的，反复点。
+  if (confirmed) {
+    try {
+      await casyContext.files.open(result.data.outputPath)
+    } catch (e) {
+      ElMessage.error(
+        '文件已导出，但打开失败：' + (e instanceof Error && e.message ? e.message : '未知错误')
+      )
+    }
   }
 }
 
@@ -524,22 +597,38 @@ async function handleSaveDraft() {
     caseId: renderIdentity.value.caseId,
     templatePath: renderIdentity.value.template.path,
   }
-  const draftResult = draftId.value
-    ? await casyContext.docs.updateDraft(draftId.value, {
-        title: payload.title,
-        content: payload.content,
-        caseId: payload.caseId,
-      })
-    : await casyContext.docs.createDraft(payload)
 
-  savingDraft.value = false
+  // 没有 try/finally 时，任一条 IPC 抛错会让 savingDraft 永真——
+  // "保存草稿"按钮永久转圈并禁用。
+  try {
+    const draftResult = draftId.value
+      ? await casyContext.docs.updateDraft(draftId.value, {
+          title: payload.title,
+          content: payload.content,
+          caseId: payload.caseId,
+          // 乐观锁：版本对不上就让保存失败，而不是静默覆盖别处的更新
+          expectedVersion: draftVersion.value ?? undefined,
+        })
+      : await casyContext.docs.createDraft(payload)
 
-  if (draftResult.ok) {
-    draftId.value = draftResult.data?.id || draftId.value
-    lastSavedHtml.value = editedHtml.value
-    ElMessage.success('草稿已保存，可在文书工坊中继续编辑')
-  } else {
-    ElMessage.error('保存草稿失败: ' + draftResult.error)
+    if (draftResult.ok) {
+      draftId.value = draftResult.data?.id || draftId.value
+      draftVersion.value = draftResult.data?.version ?? draftVersion.value
+      lastSavedHtml.value = editedHtml.value
+      ElMessage.success('草稿已保存，可在文书工坊中继续编辑')
+    } else {
+      // 版本冲突要有可操作的提示。原来只印一串后端错误文本，
+      // 用户不知道该怎么办，只会反复点同一个按钮。
+      if (/version|版本/i.test(draftResult.error || '')) {
+        ElMessage.error('该草稿已在别处被修改过，保存被拒绝。请重新打开草稿后再保存，以免覆盖他处改动。')
+      } else {
+        ElMessage.error('保存草稿失败: ' + draftResult.error)
+      }
+    }
+  } catch (e) {
+    ElMessage.error('保存草稿失败: ' + (e instanceof Error && e.message ? e.message : '未知错误'))
+  } finally {
+    savingDraft.value = false
   }
 }
 
@@ -611,13 +700,15 @@ onMounted(() => {
 .info-header h3 {
   margin: 0;
   font-size: 16px;
-  color: #303133;
+  /* 修前 #303133 是 EP 亮色标题字色。 */
+  color: var(--c-text-heading);
 }
 
 .info-desc {
   margin: 0 0 8px;
   font-size: 13px;
-  color: #606266;
+  /* 修前 #606266 是 EP 亮色正文灰。 */
+  color: var(--c-text-regular);
 }
 
 .info-stats {
@@ -638,7 +729,7 @@ onMounted(() => {
 .preview-header h4 {
   margin: 0;
   font-size: 14px;
-  color: #303133;
+  color: var(--c-text-heading);
 }
 
 .field-table {
@@ -652,7 +743,7 @@ onMounted(() => {
 
 .render-preview {
   margin-bottom: 16px;
-  border: 1px solid #ebeef5;
+  border: 1px solid var(--c-border);
   border-radius: 8px;
   overflow: hidden;
 }
@@ -660,7 +751,7 @@ onMounted(() => {
 .render-preview :deep(.el-tabs__header) {
   margin: 0;
   padding: 0 16px;
-  background: #fafafa;
+  background: var(--c-bg-subtle);
 }
 
 .html-preview {
@@ -727,6 +818,13 @@ onMounted(() => {
   gap: 8px;
 }
 
+/* el-option 内部：案件名 + 客户名左右排，长客户名截断而不是撑破选项 */
+.case-option-client {
+  margin-left: 8px;
+  font-size: 12px;
+  /* 修前内联 #8492a6：写死的冷灰，暗色主题下几乎读不到。 */
+  color: var(--c-text-secondary);
+}
 .generated-editor-wrapper {
   height: 480px;
   overflow: hidden;
@@ -745,7 +843,17 @@ onMounted(() => {
   display: flex;
   gap: 12px;
   padding: 16px 0;
-  border-top: 1px solid #ebeef5;
+  border-top: 1px solid var(--c-border);
+}
+
+/* 案件读取失败横幅。没有这条规则时 el-alert 用默认 margin，
+   在紧凑的表单行里会贴住上面的 el-select。 */
+.gen-case-error {
+  margin-top: 8px;
+}
+
+.gen-case-error :deep(.el-alert__title) {
+  font-size: 12.5px;
 }
 
 .empty-state {

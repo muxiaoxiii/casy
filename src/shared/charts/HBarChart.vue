@@ -37,6 +37,8 @@ const maxValue = computed(() => Math.max(1, props.max || Math.max(...props.data.
 .hbar { gap: 10px; } /* 布局走共享 .ui-col，此处只保留本文件特有的 10px 间距 */
 .hb-row { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 0; border: 0; background: transparent; text-align: left; font: inherit; cursor: pointer; }
 .hb-row:hover { background: var(--c-bg-hover); }
+.hb-row:active { background: var(--c-bg-selected); }
+.hb-row:focus-visible { outline: 2px solid var(--c-primary); outline-offset: -2px; border-radius: 4px; }
 .hb-label {
   width: 76px; flex-shrink: 0;
   font-size: var(--text-base); color: var(--c-text-regular);

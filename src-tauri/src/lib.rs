@@ -3,11 +3,13 @@ mod app_log;
 pub mod background_jobs;
 pub mod processing;
 pub mod commands;
+pub mod capture_assets;
 mod credentials;
 pub mod db;
 mod deadline;
 mod docsy_engine;
 pub mod document_pipeline;
+pub mod dossier;
 mod email;
 mod error_code;
 mod files;
@@ -15,7 +17,11 @@ mod formula;
 mod mcp;
 pub mod ocr_provider;
 mod parse;
-mod runtime_paths;
+// 公开是为了让集成测试能断言"资料真的落在 CASY_TEST_DATA_DIR 指向的隔离目录里"。
+// data_root()/documents_root() 是备份恢复、资产路径、迁移升级的共同前提，
+// 而这个前提以前只能靠间接推断（比如从 db::get_db_path() 反推），
+// 反推式断言在目录结构一变时就悄悄失效——那种失效不报错，只是不再有约束力。
+pub mod runtime_paths;
 pub mod sync;
 mod tray;
 pub mod types;
@@ -71,15 +77,13 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(
-            tauri_plugin_global_shortcut::Builder::new()
-                .with_handler(|_app, _shortcut, event| {
-                    if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
-                        if let Some(handle) = crate::get_app_handle() {
-                            let _ = tauri::Emitter::emit(handle, "tray:clipboard_to_inbox", ());
-                        }
-                    }
-                })
-                .build(),
+            // **不要在这里挂 `with_handler` 兜底。** 插件对每个已注册快捷键都是
+            // "先派发自己的 handler，再派发这个全局 handler"（tauri-plugin-global-shortcut
+            // 2.3.2 的 GlobalHotKeyEvent::set_event_handler 里两段都调）。原来这里有一个
+            // 无条件发 `tray:clipboard_to_inbox` 的兜底，于是 Cmd+I/E/N/T 每按一次都额外
+            // 触发一轮剪贴板捕获 + 跳 /inbox——用户只想记一笔，系统去读了他的剪贴板。
+            // 现在每个快捷键只挂自己那一个 handler（见下方 setup 里的注册块）。
+            tauri_plugin_global_shortcut::Builder::new().build(),
         )
         .manage(conversion_state)
         .setup(|app| {
@@ -89,7 +93,22 @@ pub fn run() {
             // 初始化数据库
             let conn = db::open_db()?;
             db::init_db(&conn)?;
-
+            // 捕获资产启动恢复：上次进程留下的一半状态（未提交的暂存文件、
+            // 已提交但文件不见的资产）在这里收口。放在 init_db 之后——
+            // 表可能刚被这次迁移建出来，空库恢复是 no-op。
+            if let Err(error) = db::with_conn(capture_assets::recover_interrupted_captures) {
+                log::warn!("捕获资产启动恢复失败（不影响启动）：{error}");
+            }
+            // 桌面便签窗口恢复（V2 规格 §6.1）。只在用户开了"启动时恢复便签"
+            // 时才建窗——默认关，用户没要求过就弹一堆窗是违背产品意图的。
+            // Casy 退出后系统不会单独跑便签：这里恢复的窗属于本进程，
+            // 进程一退全部消失（规格 §6.1 最后一条）。
+            {
+                let restored = commands::sticky::restore_sticky_windows_on_launch(app.handle());
+                if restored > 0 {
+                    log::info!("已恢复 {restored} 个便签窗口");
+                }
+            }
             // 启动闲时后台任务处理器 (Phase 3 Rust)
             background_jobs::start_background_worker(app.handle().clone());
 
@@ -97,10 +116,24 @@ pub fn run() {
             tray::setup_tray(app.handle())?;
 
             // 全局热键: Cmd+Shift+V → 剪贴板到收件箱
+            //
+            // 用 `on_shortcut` 而不是 `register`：`register(...)?` 在组合键被占用或
+            // 没有辅助功能权限时会让整个 setup 失败、主程序起不来（规格 §2.4 明确
+            // 不允许）。失败只记日志，热键不生效，程序照常跑。
             {
                 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut};
                 let shortcut = Shortcut::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::KeyV);
-                app.global_shortcut().register(shortcut)?;
+                let handle = app.handle().clone();
+                if let Err(error) = app.global_shortcut().on_shortcut(
+                    shortcut,
+                    move |_app, _shortcut, event| {
+                        if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                            let _ = tauri::Emitter::emit(&handle, "tray:clipboard_to_inbox", ());
+                        }
+                    },
+                ) {
+                    log::warn!("注册全局热键 Cmd+Shift+V 失败（不影响启动）：{error}");
+                }
             }
 
             // 全局热键: Cmd+I → 速记入袋（设计哲学 §10）
@@ -583,7 +616,13 @@ async fn insights_scheduler() {
         let result=result.map_err(|e|anyhow::anyhow!(e)).and_then(|r|r);
         activity.finish(&result);
         match result {
-            Ok(n) => log::info!("隐性关联学习完成：新增洞察 {} 条", n),
+            Ok((n, degraded)) => {
+                if degraded {
+                    log::warn!("隐性关联学习降级完成（AI 未配置或调用失败）：新增洞察 {} 条", n);
+                } else {
+                    log::info!("隐性关联学习完成：新增洞察 {} 条", n);
+                }
+            }
             Err(e) => log::error!("隐性关联学习失败: {}", e),
         }
     }

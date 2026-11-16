@@ -2,17 +2,19 @@
 import { useViewMemory } from '../../../composables/useViewMemory'
 import SaveConflictDialog from '../../../shared/components/SaveConflictDialog.vue'
 import EmptyState from '../../../shared/components/EmptyState.vue'
-import { formatTimestamp, relativeTimestamp } from '../../../shared/utils/date'
+import { formatTimestamp } from '../../../shared/utils/date'
 import ContextMenu from "../../../shared/components/ContextMenu.vue"
 import { useContextActions } from "../../../shared/composables/useContextActions"
 const { contextMenu: objectMenu, showContextMenu: showObjectMenu } = useContextActions()
 
 import "../../../shared/editor/checklist.css"
 import {exportDocument} from '../../../shared/editor/exportDocument'
+import { KNOWLEDGE_CATEGORIES } from '../lib/knowledgeCategories'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { onBeforeRouteLeave } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
+import { confirmAction } from '../../../shared/composables/useConfirmAction'
 import { observeChanges } from '../../../core/observeChanges'
 import { casyContext } from '../../../core/plugin/context'
 import {
@@ -57,8 +59,7 @@ async function loadSources() {
     sources.value = result.data || []
     if (selectedSource.value) selectedSource.value = sources.value.find(s => s.fileId === selectedSource.value.fileId) || null
   }
-}
-async function changeCaseScope(ids) {
+}async function changeCaseScope(ids) {
   if (!(await flushSave())) return
   selectedCaseIds.value = ids
   await loadSources()
@@ -77,7 +78,11 @@ const visibleSources = computed(() => {
   return sources.value.filter(s => !q || s.fileName.toLowerCase().includes(q))
 })
 async function refreshNoteList() {
-  const result = await casyContext.knowledge.list({})
+  // 修前只有 result.ok 分支：casyContext.knowledge 缺失时抛 TypeError，
+  // 被 observeChanges 的默认 onError（console.error）吞掉，用户侧零反馈。
+  let result
+  try { result = await casyContext.knowledge.list({}) }
+  catch (e) { if (!unmounted) loadError.value = e instanceof Error ? e.message : '无法读取笔记列表'; return }
   if (!unmounted && !dirty.value && !saving.value && result.ok) notes.value = normalizeList(result.data)
   else if (!result.ok) loadError.value = result.error || '无法读取笔记列表'
 }
@@ -147,15 +152,12 @@ const persistence = useNotebookSave({
 })
 const { dirty, saving, error: saveError } = persistence
 
+// 修前这里第三份职能分类配色（#7c6cae/#3e5c9a/…），与 KnowledgeView、
+// useKnowledgeCapture 那两份又都不一样。统一走 lib/knowledgeCategories.ts，
+// 只保留本视图特有的"全部笔记"和"卷宗沉淀"两项。
 const categories = [
   { value: 'all', label: '全部笔记', color: '#64748b' },
-  { value: 'inspiration', label: '灵感', color: '#7c6cae' },
-  { value: 'method', label: '方法', color: '#3e5c9a' },
-  { value: 'reference', label: '参考', color: '#4c8067' },
-  { value: 'question', label: '问题', color: '#b4554f' },
-  { value: 'experience', label: '经验', color: '#b0823a' },
-  { value: 'log', label: '日志', color: '#7b8492' },
-  { value: 'document_summary', label: '卷宗', color: '#9b5c52' },
+  ...KNOWLEDGE_CATEGORIES,
 ]
 
 function emptyDraft() {
@@ -211,6 +213,29 @@ const counts = computed(() => {
 })
 
 const selectedNote = computed(() => notes.value.find(n => n.id === selectedId.value && (!selectedCaseIds.value.length || selectedCaseIds.value.includes(n.linkedCaseId))) || null)
+
+// 上级笔记下拉的候选：排除自己、排除块、**也排除自己的全部子孙**。
+// 后端 validate_parent 会以「该上级笔记会形成循环层级」拒绝子孙级上级，
+// 于是选中的那一秒起自动保存就永久失败（dirty 永不清除、每次 flush 都弹同一个错、
+// 关闭窗口也开始拦截），而下拉框里仍然显示着那个非法选择。
+const descendantIds = computed(() => {
+  const children = new Map()
+  for (const note of notes.value) {
+    if (!note.parentId) continue
+    if (!children.has(note.parentId)) children.set(note.parentId, [])
+    children.get(note.parentId).push(note.id)
+  }
+  const out = new Set()
+  const stack = children.get(selectedId.value) || []
+  while (stack.length) {
+    const id = stack.pop()
+    if (out.has(id)) continue
+    out.add(id)
+    for (const child of children.get(id) || []) stack.push(child)
+  }
+  return out
+})
+const parentCandidates = computed(() => notes.value.filter(n => n.id !== draft.value.id && n.blockType !== 'block' && !descendantIds.value.has(n.id)))
 const selectedCaseName = computed(() => {
   const found = cases.value.find(c => c.id === draft.value.linkedCaseId)
   return found?.caseName || found?.displayName || found?.caseNo || ''
@@ -221,10 +246,6 @@ function noteSummary(note) {
 }
 
 const displayTime = formatTimestamp
-
-function safeFileName(value) {
-  return String(value || '无标题笔记').replace(/[\\/:*?"<>|]/g, '_').replace(/[. ]+$/g, '').slice(0, 120) || '无标题笔记'
-}
 
 function onOutlineChange(items) {
   outlineItems.value = Array.isArray(items) ? items : []
@@ -268,6 +289,17 @@ async function readNoteAsset(assetId) {
   return result.data;
 }
 
+// 富文本编辑器用的解析器。AssetResolver 的契约是"映射为**可显示的 URL**"
+// （src/shared/editor/ResizableImage.ts），而 read_knowledge_asset 返回的是裸
+// base64，ImageView 又把它直接赋给 <img :src>——浏览器会把 base64 当成相对路径
+// 去请求，于是导入快照里所有 assets/<sha>.png 配图在 WYSIWYG 编辑器里全是破图，
+// 而同一份笔记在只读预览里显示正常（DocumentMarkdown 自己做 atob→Blob）。
+// 两个消费方契约不同：预览要裸 base64，编辑器要 URL，所以分开而不是改一个函数。
+async function resolveNoteAssetUrl(assetId) {
+  const encoded = await readNoteAsset(assetId)
+  return `data:image/png;base64,${encoded}`
+}
+
 // wiki 补全/源码补全共用的标题源
 const noteTitleOptions = computed(() =>
   notes.value.map(item => ({
@@ -276,13 +308,27 @@ const noteTitleOptions = computed(() =>
     categoryLabel: categories.find(c => c.value === item.category)?.label,
   })),
 )
+// 标题 → 笔记。大小写不敏感、忽略首尾空白（后端 sync_wiki_links 也是
+// LOWER(title) 匹配），同名取最早创建的那个，与后端一致。
+const noteByTitle = computed(() => {
+  const map = new Map()
+  for (const note of [...notes.value].sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')))) {
+    const key = String(note.title || '').trim().toLowerCase()
+    if (key && !map.has(key)) map.set(key, note)
+  }
+  return map
+})
 
-// 编辑器内点击 wiki 双链 → 按标题跳转到对应笔记
+// 编辑器内点击 wiki 双链 → 按标题跳转到对应笔记。
+// 只按精确标题匹配：改过名的笔记在别人正文里仍是旧标题，后端 sync_wiki_links
+// 又只按"当前内容能解析到的标题"回收链接，所以改名后这条链接必然断。
+// 要真正修好得在改名时重写其他笔记的正文——那是改用户内容的语义决定，不在本轮范围内。
 async function onWikiLinkClick({ title }) {
-  if (!title) return
-  const target = notes.value.find(n => n.title === title)
+  const key = String(title || '').trim().toLowerCase()
+  if (!key) return
+  const target = noteByTitle.value.get(key)
   if (target) await selectNote(target)
-  else ElMessage.info(`未找到标题为「${title}」的笔记`)
+  else ElMessage.info(`未找到标题为「${title}」的笔记；若该笔记已改名，请用知识库检索定位`)
 }
 
 /** 插入文书引用（K2 反向）：从卷宗选一份文件，插入带出处的引用块 */
@@ -291,6 +337,9 @@ const citeCaseId = ref('')
 const citeCases = ref([])
 const citeFiles = ref([])
 const citeLoading = ref(false)
+/** 引用对话框自己的错误：原来只有"正在读取卷宗…"和"该案件下还没有登记文件"两种态，
+    读取失败时表现为后者——用户以为案件下真没文件，其实是接口挂了。 */
+const citeError = ref('')
 const citeFileId = ref('')
 
 async function openCiteDialog() {
@@ -298,8 +347,13 @@ async function openCiteDialog() {
   citeFileId.value = ''
   // 默认用笔记已关联的案件
   citeCaseId.value = draft.value.linkedCaseId || ''
-  const caseRes = await casyContext.cases.listAll()
-  if (caseRes.ok && Array.isArray(caseRes.data)) citeCases.value = caseRes.data
+  // 修前没有 try/catch：抛错时 citeCases 保持空、案件下拉一个选项都没有，
+  // 也没有任何错误提示——用户以为"没有案件"。
+  try {
+    const caseRes = await casyContext.cases.listAll()
+    if (caseRes.ok && Array.isArray(caseRes.data)) citeCases.value = caseRes.data
+    else citeError.value = caseRes.error || '案件列表读取失败'
+  } catch (e) { citeError.value = e instanceof Error ? e.message : '案件列表读取失败' }
   if (!citeCaseId.value && citeCases.value.length) citeCaseId.value = citeCases.value[0].id
   await loadCiteFiles()
 }
@@ -307,9 +361,14 @@ async function openCiteDialog() {
 async function loadCiteFiles() {
   if (!citeCaseId.value) { citeFiles.value = []; return }
   citeLoading.value = true
-  const result = await casyContext.files.list(citeCaseId.value)
-  citeLoading.value = false
-  citeFiles.value = result.ok && Array.isArray(result.data) ? result.data : []
+  // 修前 citeLoading 只有成功路径上的 false：抛错时对话框永久停在
+  // "正在读取卷宗…"，卷宗文件下拉永久禁用，"插入"按钮也点不动。
+  try {
+    const result = await casyContext.files.list(citeCaseId.value)
+    if (result.ok && Array.isArray(result.data)) { citeFiles.value = result.data; citeError.value = '' }
+    else { citeFiles.value = []; citeError.value = result.error || '卷宗文件读取失败' }
+  } catch (e) { citeFiles.value = []; citeError.value = e instanceof Error ? e.message : '卷宗文件读取失败' }
+  finally { citeLoading.value = false }
 }
 
 /** 生成引用块：出处四要素 + 正文位置提示（与卷宗页"存为知识"的引用块同格式） */
@@ -346,10 +405,20 @@ async function loadAll(preferredId = '') {
   if (!(await flushSave())) return
   const request = ++loadRevision
   loading.value = true
-  const [noteRes, caseRes] = await Promise.all([
-    casyContext.knowledge.list({}),
-    loadCaseOptions(),
-  ])
+  // 修前整个函数没有 try/catch：Promise.all 任一抛错，下面的
+  // `loading.value = false` 就被跳过 → v-loading 遮罩永不清除，
+  // 空态（v-if="!loading"）永远渲染不出来，用户看不到任何出口。
+  // loadAll 是 onMounted / createNote / deleteNote 的公共路径。
+  let noteRes, caseRes
+  try {
+    ;[noteRes, caseRes] = await Promise.all([
+      casyContext.knowledge.list({}),
+      loadCaseOptions(),
+    ])
+  } catch (e) {
+    if (request === loadRevision) { loading.value = false; loadError.value = e instanceof Error ? e.message : '无法读取笔记列表' }
+    return
+  }
   if (request !== loadRevision) return
   loading.value = false
   loadError.value = noteRes.ok ? '' : noteRes.error || '无法读取笔记列表'
@@ -365,7 +434,10 @@ async function loadAll(preferredId = '') {
 async function loadCaseOptions() {
   const items = []
   for (let page = 1; !unmounted; page++) {
-    const result = await casyContext.cases.list({ page, perPage: 200 })
+    // 修前循环体内没有保护，抛错直接冒泡到 loadAll（它原来也不接）。
+    let result
+    try { result = await casyContext.cases.list({ page, perPage: 200 }) }
+    catch (e) { return { ok: false, error: e instanceof Error ? e.message : '案件选项读取失败' } }
     if (!result.ok) return result
     const batch = normalizeList(result.data)
     items.push(...batch)
@@ -424,9 +496,13 @@ async function createNote(parentId = '') {
   if (documentBusy.value) return
   parentId = typeof parentId === 'string' ? parentId : ''
   if (!(await flushSave())) return
+  // 案件筛选生效时新建的笔记必须带上筛选范围内的案件，否则 filteredNotes 会把它
+  // 立刻过滤掉：侧栏依旧空着、没有卡片被选中、空态和编辑器并排显示，
+  // 反复点击只会造出一串谁也不会看到的孤立笔记。
+  const linkedCaseId = selectedCaseIds.value.length ? selectedCaseIds.value[0] : null
   const result = await casyContext.knowledge.create({
     title: '无标题笔记', content: '', category: 'reference',
-    tags: '', linkedCaseId: null, parentId: parentId || null, sourceType: 'notebook', status: 'current', blockType: 'page',
+    tags: '', linkedCaseId, parentId: parentId || null, sourceType: 'notebook', status: 'current', blockType: 'page',
     lawName: null, articleNo: null, effectiveDate: null,
   })
   if (!result.ok) return ElMessage.error(result.error || '新建失败')
@@ -475,9 +551,10 @@ onBeforeRouteLeave(async () => {
 async function deleteNote() {
   if (!draft.value.id || documentBusy.value) return
   const id = draft.value.id
-  try {
-    await ElMessageBox.confirm(`删除笔记「${draft.value.title || '无标题笔记'}」？`, '删除确认', { type: 'warning' })
-  } catch { /* 用户取消：属预期 */ return }
+  // 注释写着"用户取消：属预期"，但裸 catch 也吃掉确认框没能打开。
+  if (!await confirmAction(`删除笔记「${draft.value.title || '无标题笔记'}」？`, '删除确认', {
+    type: 'warning', failureHint: '删除确认未能打开，请重试',
+  })) return
   if (draft.value.id !== id) return
   documentBusy.value = true
   try {
@@ -501,7 +578,11 @@ async function restoreVersion(noteId, versionId) {
     const refreshed = await casyContext.knowledge.getWithBlocks(noteId)
     if (!refreshed.ok || !refreshed.data?.item) return { ok: false, error: '版本已恢复，但重新读取失败，请重新打开笔记' }
     const note = refreshed.data.item
-    Object.assign(notes.value.find(item => item.id === noteId), note)
+    const existing = notes.value.find(item => item.id === noteId)
+    // find 可能为空：笔记数超过 list_knowledge 的 LIMIT 2000，或后台刷新刚换过数组。
+    // Object.assign(undefined) 会抛 TypeError，而版本其实已经恢复成功了。
+    if (existing) Object.assign(existing, note)
+    else notes.value.unshift(note)
     persistence.hydrate({ ...emptyDraft(), ...note, tags: note.tags || '', linkedCaseId: note.linkedCaseId || '', parentId: note.parentId || '' })
     await nextTick()
     refreshRelations()
@@ -570,10 +651,27 @@ async function openSearch() {
   if (await flushSave()) searchOpen.value = true
 }
 // Refresh the catalog only: never replace a dirty or focused editor on background writes.
+// 守卫不能省：每次自动保存都会 emit knowledge:changed（Service.mutation），
+// 没有守卫时每敲一段字就触发一次全量 list_knowledge + 一遍 loadCaseOptions 分页扫描。
+// 另外按 id 就地更新，避免整体替换数组把正在编辑的笔记挤出去（selectedNote 变 null → 编辑器整块卸载）。
 onBeforeUnmount(observeChanges(casyContext, ['knowledge', 'case', 'inbox'], async () => {
-  const [noteRes, caseRes] = await Promise.all([casyContext.knowledge.list({}), loadCaseOptions()])
+  if (unmounted || dirty.value || saving.value) return
+  // 修前这个回调没有保护：抛错时由 core/observeChanges.ts:21 的默认 onError
+  // （console.error）吞掉，用户侧没有任何反馈。
+  let noteRes, caseRes
+  try {
+    ;[noteRes, caseRes] = await Promise.all([casyContext.knowledge.list({}), loadCaseOptions()])
+  } catch (e) { if (!unmounted) loadError.value = e instanceof Error ? e.message : '无法读取笔记列表'; return }
   if (unmounted) return
-  if (noteRes.ok) notes.value = normalizeList(noteRes.data)
+  if (noteRes.ok) {
+    const incoming = normalizeList(noteRes.data)
+    const byId = new Map(incoming.map(item => [item.id, item]))
+    notes.value = notes.value
+      .map(item => byId.get(item.id) || item)
+      .filter(item => byId.has(item.id))
+    const missing = incoming.filter(item => !notes.value.some(existing => existing.id === item.id))
+    if (missing.length) notes.value = [...missing, ...notes.value]
+  }
   else loadError.value = noteRes.error || '无法读取笔记列表'
   if (caseRes.ok) { cases.value = normalizeList(caseRes.data); caseOptionError.value = '' }
   else caseOptionError.value = caseRes.error || '案件选项读取失败'
@@ -598,7 +696,7 @@ async function openSearchHit(id) {
       <div class="vault-head">
         <div class="vault-title"><Collection /><span>知识笔记</span></div>
         <button class="new-note new-note-icon" title="知识库检索" aria-label="知识库检索" @click="openSearch"><Search /></button>
-        <button class="new-note new-note-icon" title="新建笔记" @click="createNote"><Plus /></button>
+        <button class="new-note new-note-icon" title="新建笔记" aria-label="新建笔记" @click="createNote"><Plus /></button>
       </div>
       <div class="list-head">
         <h2>{{ categories.find(c => c.value === category)?.label }}</h2>
@@ -616,7 +714,7 @@ async function openSearchHit(id) {
         <el-alert v-if="loadError" :title="loadError" type="error" :closable="false"><el-button text @click="loadAll()">重试</el-button></el-alert>
         <el-alert v-if="sourceError" :title="sourceError" type="error" :closable="false" />
         <div v-if="visibleSources.length" class="source-group-title">案卷正文</div>
-        <button v-for="source in visibleSources" :key="source.fileId" class="note-card" :class="{ active: selectedSource?.fileId === source.fileId }" @click="selectSource(source)"><div class="note-card-top ui-row"><strong>{{ source.fileName }}</strong><span class="note-category">案卷</span></div><p>{{ source.missing ? '原件缺失' : source.status === 'completed' ? 'Markdown' : source.status === 'running' ? '正文提取中' : source.status === 'queued' ? '等待提取正文' : source.status === 'failed' ? '提取失败' : '待提取正文' }}</p></button>
+        <button v-for="source in visibleSources" :key="source.fileId" class="note-card" :class="{ active: selectedSource?.fileId === source.fileId }" @click="selectSource(source)"><div class="note-card-top ui-row"><strong>{{ source.fileName }}</strong><span class="note-category">案卷</span></div><p>{{ source.missing ? '原件缺失' : source.status === 'completed' ? 'Markdown' : source.status === 'running' ? '正文提取中' : source.status === 'queued' ? '等待提取正文' : source.status === 'failed' ? '提取失败' : '待提取正文' }}</p><!-- N5：回退到旧的已完成任务时，后端单独给出最新一次任务的状态；不显示的话卡片会一直写着"Markdown"，看着像好的 --><p v-if="source.latestJobStatus && source.latestJobStatus !== 'completed'" class="source-stale-note">最近一次提取{{ source.latestJobStatus === 'failed' ? '失败' : source.latestJobStatus === 'cancelled' ? '已取消' : '未完成' }}：{{ source.latestJobError || '请重新提取' }}</p></button>
         <div v-if="visibleSources.length && visibleNotes.length" class="source-group-title">知识笔记与快照</div>
         <button v-for="note in visibleNotes" :key="note.id" class="note-card" :disabled="documentBusy" :class="{ active: !selectedSource && note.id === selectedId }" :style="{ '--tree-depth': note.depth }" @click="selectNote(note)" @contextmenu="showObjectMenu($event, note.title, [{ label: '打开笔记', disabled: documentBusy, run: () => selectNote(note) }, { label: '新建子笔记', disabled: documentBusy, run: () => createNote(note.id) }])">
           <div class="note-card-top ui-row"><strong>{{ note.title || '无标题笔记' }}</strong><span class="note-category">{{ categories.find(c => c.value === note.category)?.label || '其他' }}</span></div>
@@ -659,7 +757,7 @@ async function openSearchHit(id) {
           </el-dropdown>
           <button class="save-button" @click="saveNow(false)">保存</button>
           <button class="child-button" title="在当前笔记下新建子笔记" aria-label="新建子笔记" @click="createChildNote"><Plus /></button>
-          <button class="delete-button btn-danger" title="删除笔记" @click="deleteNote"><Delete /></button>
+          <button class="delete-button btn-danger" title="删除笔记" aria-label="删除笔记" @click="deleteNote"><Delete /></button>
         </header>
         <section class="editor-document">
         <div class="note-fields">
@@ -667,7 +765,7 @@ async function openSearchHit(id) {
           <details class="note-properties" :open="!writingFocus"><summary>笔记属性 <span>{{ selectedCaseName || '独立笔记' }}</span></summary><div class="property-row">
             <label>分类<select v-model="draft.category"><option v-for="item in categories.slice(1)" :key="item.value" :value="item.value">{{ item.label }}</option></select></label>
             <label>关联案件<select v-model="draft.linkedCaseId"><option value="">未关联案件</option><option v-for="c in cases" :key="c.id" :value="c.id">{{ c.caseName || c.displayName || c.caseNo }}</option></select></label>
-            <label>上级笔记<select v-model="draft.parentId"><option value="">知识库根目录</option><option v-for="item in notes.filter(n => n.id !== draft.id && n.blockType !== 'block')" :key="item.id" :value="item.id">{{ item.title || '无标题笔记' }}</option></select></label>
+            <label>上级笔记<select v-model="draft.parentId"><option value="">知识库根目录</option><option v-for="item in parentCandidates" :key="item.id" :value="item.id">{{ item.title || '无标题笔记' }}</option></select></label>
             <label class="tags-field">标签<input v-model="draft.tags" placeholder="用逗号分隔" /></label>
             <!-- K1：法律字段（法条笔记用；旧 UI 有、新 Notebook 曾丢失） -->
             <label>法律名称<input v-model="draft.lawName" placeholder="如：民法典" /></label>
@@ -679,7 +777,7 @@ async function openSearchHit(id) {
         </div>
         <div class="markdown-workspace" :class="`mode-${mode}`">
           <!-- :key 随笔记切换重建编辑器，撤销历史不跨笔记残留（对齐 CodeMirror 重建 state 的语义） -->
-          <MarkdownWysiwygEditor v-if="mode === 'rich' || mode === 'split'" :key="`rich-${selectedId}`" ref="editorRef" v-model="draft.content" class="markdown-rich" :note-titles="noteTitleOptions" source-type="knowledge" :source-id="draft.id" :resolve-asset="draft.id ? readNoteAsset : undefined" :case-id="draft.linkedCaseId || null" @change="persistence.changed" @save="saveNow(false)" @wiki-link-click="onWikiLinkClick" @outline-change="onOutlineChange" />
+          <MarkdownWysiwygEditor v-if="mode === 'rich' || mode === 'split'" :key="`rich-${selectedId}`" ref="editorRef" v-model="draft.content" class="markdown-rich" :note-titles="noteTitleOptions" source-type="knowledge" :source-id="draft.id" :resolve-asset="draft.id ? resolveNoteAssetUrl : undefined" :case-id="draft.linkedCaseId || null" @change="persistence.changed" @save="saveNow(false)" @wiki-link-click="onWikiLinkClick" @outline-change="onOutlineChange" />
           <MarkdownCodeMirror v-if="mode === 'edit'" :key="`src-${selectedId}`" ref="editorRef" v-model="draft.content" class="markdown-source" :note-titles="noteTitleOptions" @save="saveNow(false)" />
           <article v-if="mode === 'split' || mode === 'preview'" class="markdown-preview">
             <DocumentMarkdown :markdown="draft.content" :read="draft.id ? readNoteAsset : undefined" />
@@ -721,7 +819,8 @@ async function openSearchHit(id) {
           <option v-for="f in citeFiles" :key="f.id" :value="f.id">{{ f.fileName }}</option>
         </select>
       </label>
-      <p v-if="citeLoading" class="cite-hint">正在读取卷宗…</p>
+      <p v-if="citeError" class="cite-hint cite-error" role="alert">{{ citeError }}<button type="button" class="cite-retry" @click="loadCiteFiles">重试</button></p>
+      <p v-else-if="citeLoading" class="cite-hint">正在读取卷宗…</p>
       <p v-else-if="!citeFiles.length" class="cite-hint">该案件下还没有登记文件。</p>
       <p v-else class="cite-hint">引用块会附在笔记末尾，含文件出处（路径 / 分类 / 登记日）；分析写在引用块下方。</p>
     </div>
@@ -736,8 +835,13 @@ async function openSearchHit(id) {
 <style scoped>
 .notebook-shell{height:calc(100dvh - var(--app-topbar-height));min-height:0;display:grid;grid-template-columns:300px minmax(520px,1fr) 280px;background:var(--c-bg-page);overflow:hidden;color:var(--c-text)}
 .notebook-sidebar{padding:22px 14px;border-right:1px solid var(--c-border);background:color-mix(in srgb,var(--c-bg-card) 86%,var(--c-bg-page));display:flex;flex-direction:column;gap:5px}.vault-title{display:flex;align-items:center;gap:9px;font-size:17px;font-weight:750;padding:0 8px 16px}.vault-title svg,.side-link svg,.new-note svg{width:16px}.new-note{display:flex;align-items:center;justify-content:center;gap:7px;border:0;border-radius:9px;padding:10px;background:var(--c-primary);color:var(--c-primary-contrast);font-weight:650;cursor:pointer;margin-bottom:16px}.side-label{padding:8px 10px 5px;text-transform:uppercase;letter-spacing:.08em;font-size:10px;color:var(--c-text-secondary)}.relation-label{margin-top:12px}.category-item,.side-link{width:100%;border:0;background:transparent;color:var(--c-text);display:flex;align-items:center;gap:8px;text-align:left;padding:8px 10px;border-radius:8px;cursor:pointer}.category-item:hover,.side-link:hover,.category-item.active{background:var(--c-bg-subtle)}.category-item.active{font-weight:650}.category-item b{margin-left:auto;font-size:11px;color:var(--c-text-secondary)}.category-dot{width:8px;height:8px;border-radius:50%}.license-note{margin-top:auto;padding:12px 9px;font-size:10px;line-height:1.5;color:var(--c-text-secondary)}
-.note-list-panel{border-right:1px solid var(--c-border);background:var(--c-bg-card);display:flex;flex-direction:column;min-width:0}.list-head{padding:21px 18px 12px;display:flex;align-items:baseline;justify-content:space-between}.list-head h2{font-size:18px;margin:0}.list-head span{font-size:12px;color:var(--c-text-secondary)}.search-box{margin:0 14px 12px;display:flex;align-items:center;gap:7px;padding:8px 10px;border:1px solid var(--c-border);border-radius:8px;background:var(--c-bg-page)}.search-box svg{width:14px;color:var(--c-text-secondary)}.search-box input{min-width:0;flex:1;border:0;outline:0;background:transparent;color:inherit}.note-scroll{overflow:auto;padding:0 9px 20px}.note-card{width:100%;padding:14px 12px;border:1px solid transparent;border-bottom-color:var(--c-border);background:transparent;text-align:left;color:inherit;cursor:pointer}.note-card:hover{background:var(--c-bg-subtle)}.note-card.active{border-color:color-mix(in srgb,var(--c-primary) 35%,transparent);background:color-mix(in srgb,var(--c-primary) 8%,var(--c-bg-card));border-radius:10px}.note-card-top{gap:10px;align-items:flex-start}.note-card-top strong{flex:1;font-size:14px;line-height:1.45}.note-category{font-size:10px;color:var(--c-primary);background:color-mix(in srgb,var(--c-primary) 10%,transparent);padding:2px 5px;border-radius:5px}.note-card p{font-size:12px;color:var(--c-text-secondary);line-height:1.55;margin:7px 0 10px}.note-meta{gap:10px;flex-wrap:wrap;font-size:12px;color:var(--c-text-secondary)}.note-meta span{gap:3px}.note-meta svg{width:11px}.empty-notes,.editor-empty{display:grid;place-items:center;text-align:center;color:var(--c-text-secondary);padding:50px 20px}.empty-notes svg,.editor-empty svg{width:36px}.empty-notes button,.editor-empty button{border:0;background:var(--c-primary);color:var(--c-primary-contrast);border-radius:8px;padding:9px 13px;cursor:pointer}
-.editor-panel{min-width:0;display:flex;flex-direction:column;background:var(--c-bg-page)}.editor-toolbar{height:56px;padding:0 16px;border-bottom:1px solid var(--c-border);display:flex;align-items:center;gap:10px;background:color-mix(in srgb,var(--c-bg-card) 92%,var(--c-bg-page))}.save-state{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--c-text-secondary);margin-right:auto;white-space:nowrap;flex-shrink:0}.save-state>span{width:8px;height:8px;border-radius:50%;background:#67c23a}.save-state>span.dirty{background:#e6a23c}.mode-switch{display:flex;padding:3px;gap:2px;background:var(--c-bg-subtle);border-radius:9px}.mode-switch button{display:flex;align-items:center;gap:5px;border:0;background:transparent;color:var(--c-text-secondary);padding:6px 10px;border-radius:7px;cursor:pointer;font-size:11.5px;font-weight:550;transition:all var(--motion-fast);white-space:nowrap;flex-shrink:0}.mode-switch button:hover{color:var(--c-text)}.mode-switch button.active{background:var(--c-bg-card);color:var(--c-text);box-shadow:var(--shadow-sm)}.mode-switch svg,.delete-button svg{width:13px}.save-button{border:0;background:var(--c-primary);color:var(--c-primary-contrast);border-radius:7px;padding:7px 13px;cursor:pointer;font-weight:600;white-space:nowrap;flex-shrink:0}.save-button:hover{filter:brightness(1.06)}.delete-button{border:0;background:transparent;color:var(--c-text-secondary);padding:6px;cursor:pointer;border-radius:6px}.delete-button:hover{color:var(--status-risk);background:color-mix(in srgb,var(--status-risk) 10%,transparent)}.note-fields{padding:24px 28px 14px;border-bottom:1px solid var(--c-border)}.title-editor{width:100%;border:0;outline:0;background:transparent;color:var(--c-text-heading);font-size:28px;font-weight:750;margin-bottom:16px}.property-row{display:flex;gap:16px;align-items:end;flex-wrap:wrap}.property-row label{display:flex;flex-direction:column;gap:5px;font-size:10px;text-transform:uppercase;letter-spacing:.05em;color:var(--c-text-secondary)}.property-row select,.property-row input{border:1px solid var(--c-border);border-radius:7px;background:var(--c-bg-page);color:var(--c-text);padding:7px 8px;min-width:145px}.tags-field{flex:1}.tags-field input{width:100%;box-sizing:border-box}.case-chip{display:inline-flex;align-items:center;gap:5px;margin-top:10px;padding:4px 8px;border-radius:6px;background:color-mix(in srgb,var(--c-primary) 9%,transparent);color:var(--c-primary);font-size:11px}.case-chip svg{width:12px}.markdown-workspace{flex:1;min-height:0;display:grid;overflow:hidden}.markdown-workspace.mode-split{grid-template-columns:1fr 1fr}.markdown-source,.markdown-preview{box-sizing:border-box;width:100%;height:100%;min-height:0;overflow:auto;padding:26px 32px;border:0;outline:0;background:var(--c-bg-card);color:var(--c-text);font-size:15px;line-height:1.75}.markdown-source{resize:none;font-family:'SFMono-Regular',Consolas,'Liberation Mono',monospace}.mode-split .markdown-source{border-right:1px solid var(--c-border)}.markdown-preview{font-family:var(--font-family);max-width:none}.markdown-preview :deep(h1){font-size:28px;border-bottom:1px solid var(--c-border);padding-bottom:8px}.markdown-preview :deep(h2){font-size:22px}.markdown-preview :deep(p){margin:0 0 13px}.markdown-preview :deep(blockquote){border-left:3px solid var(--c-primary);margin:12px 0;padding:5px 14px;color:var(--c-text-secondary);background:var(--c-bg-subtle)}.markdown-preview :deep(pre){background:#18202b;color:#e7edf5;padding:14px;border-radius:8px;overflow:auto}.markdown-preview :deep(code){font-family:monospace;background:var(--c-bg-subtle);padding:2px 4px;border-radius:4px}.markdown-preview :deep(pre code){background:transparent;padding:0}.markdown-preview :deep(a){color:var(--c-primary)}.editor-empty{height:100%;align-content:center}.editor-empty h3{color:var(--c-text-heading);margin:14px 0 4px}.editor-empty p{margin:0 0 18px}
+.note-list-panel{border-right:1px solid var(--c-border);background:var(--c-bg-card);display:flex;flex-direction:column;min-width:0}.list-head{padding:21px 18px 12px;display:flex;align-items:baseline;justify-content:space-between}.list-head h2{font-size:18px;margin:0}.list-head span{font-size:12px;color:var(--c-text-secondary)}.search-box{margin:0 14px 12px;display:flex;align-items:center;gap:7px;padding:8px 10px;border:1px solid var(--c-border);border-radius:8px;background:var(--c-bg-page)}.search-box svg{width:14px;color:var(--c-text-secondary)}.search-box input{min-width:0;flex:1;border:0;outline:0;background:transparent;color:inherit}.note-scroll{overflow:auto;padding:0 9px 20px}.note-card{width:100%;padding:14px 12px;border:1px solid transparent;border-bottom-color:var(--c-border);background:transparent;text-align:left;color:inherit;cursor:pointer}.note-card:hover{background:var(--c-bg-subtle)}.note-card.active{border-color:color-mix(in srgb,var(--c-primary) 35%,transparent);background:color-mix(in srgb,var(--c-primary) 8%,var(--c-bg-card));border-radius:10px}.note-card-top{gap:10px;align-items:flex-start}.note-card-top strong{flex:1;min-width:0;font-size:14px;line-height:1.45;overflow-wrap:anywhere}.note-category{font-size:10px;color:var(--c-primary);background:color-mix(in srgb,var(--c-primary) 10%,transparent);padding:2px 5px;border-radius:5px}.source-stale-note{color:var(--status-risk)}.note-card p{font-size:12px;color:var(--c-text-secondary);line-height:1.55;margin:7px 0 10px}.note-meta{gap:10px;flex-wrap:wrap;font-size:12px;color:var(--c-text-secondary)}.note-meta span{gap:3px}.note-meta svg{width:11px}.empty-notes,.editor-empty{display:grid;place-items:center;text-align:center;color:var(--c-text-secondary);padding:50px 20px}.empty-notes svg,.editor-empty svg{width:36px}.empty-notes button,.editor-empty button{border:0;background:var(--c-primary);color:var(--c-primary-contrast);border-radius:8px;padding:9px 13px;cursor:pointer}
+.editor-panel{min-width:0;display:flex;flex-direction:column;background:var(--c-bg-page)}.editor-toolbar{height:56px;padding:0 16px;border-bottom:1px solid var(--c-border);display:flex;align-items:center;gap:10px;background:color-mix(in srgb,var(--c-bg-card) 92%,var(--c-bg-page))}.save-state{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--c-text-secondary);margin-right:auto;white-space:nowrap;flex-shrink:0}.save-state>span{width:8px;height:8px;border-radius:50%;background:var(--c-success)}.save-state>span.dirty{background:var(--c-warning)}.mode-switch{display:flex;padding:3px;gap:2px;background:var(--c-bg-subtle);border-radius:9px}.mode-switch button{display:flex;align-items:center;gap:5px;border:0;background:transparent;color:var(--c-text-secondary);padding:6px 10px;border-radius:7px;cursor:pointer;font-size:11.5px;font-weight:550;
+  /* 修前 transition:all var(--motion-fast)：all 会把 padding/border-radius
+     一起插值，三颗模式切换按钮切换时边缘会"呼吸"；而且缺 ease 函数。
+     :active 也补上——这是本模块少数几个完全没有任何按压反馈的地方。 */
+  transition:background var(--motion-fast) var(--ease-out),color var(--motion-fast) var(--ease-out),transform var(--motion-fast) var(--ease-out);white-space:nowrap;flex-shrink:0}
+.mode-switch button:active{transform:scale(0.96)}.mode-switch button:hover{color:var(--c-text)}.mode-switch button.active{background:var(--c-bg-card);color:var(--c-text);box-shadow:var(--shadow-sm)}.mode-switch svg,.delete-button svg{width:13px}.save-button{border:0;background:var(--c-primary);color:var(--c-primary-contrast);border-radius:7px;padding:7px 13px;cursor:pointer;font-weight:600;white-space:nowrap;flex-shrink:0}.save-button:hover{filter:brightness(1.06)}.delete-button{border:0;background:transparent;color:var(--c-text-secondary);padding:6px;cursor:pointer;border-radius:6px}.delete-button:hover{color:var(--status-risk);background:color-mix(in srgb,var(--status-risk) 10%,transparent)}.note-fields{padding:24px 28px 14px;border-bottom:1px solid var(--c-border)}.title-editor{width:100%;border:0;outline:0;background:transparent;color:var(--c-text-heading);font-size:28px;font-weight:750;margin-bottom:16px}.property-row{display:flex;gap:16px;align-items:end;flex-wrap:wrap}.property-row label{display:flex;flex-direction:column;gap:5px;font-size:10px;text-transform:uppercase;letter-spacing:.05em;color:var(--c-text-secondary)}.property-row select,.property-row input{border:1px solid var(--c-border);border-radius:7px;background:var(--c-bg-page);color:var(--c-text);padding:7px 8px;min-width:145px}.tags-field{flex:1}.tags-field input{width:100%;box-sizing:border-box}.case-chip{display:inline-flex;align-items:center;gap:5px;margin-top:10px;padding:4px 8px;border-radius:6px;background:color-mix(in srgb,var(--c-primary) 9%,transparent);color:var(--c-primary);font-size:11px}.case-chip svg{width:12px}.markdown-workspace{flex:1;min-height:0;display:grid;overflow:hidden}.markdown-workspace.mode-split{grid-template-columns:1fr 1fr}.markdown-source,.markdown-preview{box-sizing:border-box;width:100%;height:100%;min-height:0;overflow:auto;padding:26px 32px;border:0;outline:0;background:var(--c-bg-card);color:var(--c-text);font-size:15px;line-height:1.75}.markdown-source{resize:none;font-family:var(--font-mono)}.mode-split .markdown-source{border-right:1px solid var(--c-border)}.markdown-preview{font-family:var(--font-family);max-width:none}.markdown-preview :deep(h1){font-size:28px;border-bottom:1px solid var(--c-border);padding-bottom:8px}.markdown-preview :deep(h2){font-size:22px}.markdown-preview :deep(p){margin:0 0 13px}.markdown-preview :deep(blockquote){border-left:3px solid var(--c-primary);margin:12px 0;padding:5px 14px;color:var(--c-text-secondary);background:var(--c-bg-subtle)}.markdown-preview :deep(pre){background:var(--c-bg-subtle);color:var(--c-text);padding:14px;border-radius:8px;overflow:auto}.markdown-preview :deep(code){font-family:var(--font-mono);background:var(--c-bg-subtle);padding:2px 4px;border-radius:4px}.markdown-preview :deep(pre code){background:transparent;padding:0}.markdown-preview :deep(a){color:var(--c-primary)}.editor-empty{height:100%;align-content:center}.editor-empty h3{color:var(--c-text-heading);margin:14px 0 4px}.editor-empty p{margin:0 0 18px}
 .note-card{width:calc(100% - var(--tree-depth,0) * 12px);margin-left:calc(var(--tree-depth,0) * 12px);position:relative}
 .child-button{display:flex;align-items:center;gap:3px;border:1px solid var(--c-border);background:transparent;color:var(--c-text);border-radius:7px;padding:6px 8px;cursor:pointer;font-size:11px}.child-button svg{width:12px}
 .markdown-source{min-width:0;height:100%;overflow:hidden;padding:0;font-family:inherit}
@@ -818,6 +922,11 @@ async function openSearchHit(id) {
 }
 .cite-button{border:1px solid var(--c-border);border-radius:7px;padding:6px 10px;background:var(--c-bg-card);color:var(--c-text-regular);font-size:11.5px;font-weight:600;cursor:pointer;white-space:nowrap;flex-shrink:0}.cite-button:hover{border-color:var(--c-primary);color:var(--c-primary)}
 .cite-dialog{gap:14px}.cite-field{display:flex;flex-direction:column;gap:5px;font-size:11px;color:var(--c-text-secondary)}.cite-field select{border:1px solid var(--c-border);border-radius:7px;background:var(--c-bg-page);color:var(--c-text);padding:8px}.cite-hint{margin:0;font-size:11px;color:var(--c-text-secondary);line-height:1.6}
+.cite-error{color:var(--c-danger)}
+.cite-retry{margin-left:8px;border:1px solid currentColor;border-radius:5px;background:transparent;color:inherit;cursor:pointer;font:inherit;padding:1px 8px;
+  transition:background var(--motion-fast) var(--ease-out),opacity var(--motion-fast) var(--ease-out)}
+.cite-retry:hover{background:var(--c-bg-hover)}
+.cite-retry:active{opacity:.7}
 </style>
 
 <style scoped>

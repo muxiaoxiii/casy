@@ -5,7 +5,7 @@ import { useContextActions } from "../../../shared/composables/useContextActions
 import { useListNavigation } from "../../../shared/composables/useListNavigation"
 const { contextMenu: objectMenu, showContextMenu: showObjectMenu } = useContextActions()
 
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, computed, nextTick, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute, useRouter, onBeforeRouteLeave } from 'vue-router'
 import { observeChanges } from '../../../core/observeChanges'
 import { casyContext } from '../../../core/plugin/context'
@@ -200,13 +200,19 @@ const todayStr = computed(() => {
 
 const gtdStats = computed(() => buildGtdStats(tasks.value, todayStr.value))
 
+/** 页眉日期标签（跟随 clockNow，跨午夜自动翻页） */
+const headerDateLabel = computed(() => clockNow.value.toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' }))
+
 // ============================================================
 // 4. 当前透视任务流过滤 (Dynamic Filtering)
 // ============================================================
 const filteredTasks = computed(() => applyTaskCardFilters(
   tasksForPerspective(tasks.value, activePerspective.value, {
     todayStr: todayStr.value,
-    getCustomTasks: (id) => tasksStore.getTasksByCustomPerspective(id),
+    // 自定义透视过滤的必须是本视图正在渲染的这份列表。
+    // 之前没传，store 只能过滤它自己那份从来没被 TasksView 填过的 tasks，
+    // 结果自定义透视恒显示"暂无任务"。
+    getCustomTasks: (id) => tasksStore.getTasksByCustomPerspective(id, tasks.value),
   }),
   {
     searchQuery: searchQuery.value,
@@ -220,7 +226,11 @@ const filteredTasks = computed(() => applyTaskCardFilters(
 ))
 
 // Preserve independently actionable children when their parent is outside this perspective/filter.
-const taskListEl = ref<HTMLElement | null>(null)
+// 这个文件是 <script setup>（没有 lang="ts"），TS 泛型标注不会被解析：
+// `ref<HTMLElement | null>(null)` 会按 JS 求值成 `(ref < HTMLElement) | (null > null)` === 0，
+// taskListEl 于是是数字 0 而不是 ref，Vue 每次挂载都警告
+// "Template ref used on a non-ref value"。要用类型就先把文件改成 lang="ts"。
+const taskListEl = ref(null)
 /** T1b：任务多选批量（完成 / 改案件） */
 const checkedTaskIds = ref([])
 const batchTaskBusy = ref(false)
@@ -303,7 +313,10 @@ function sortTasks(list) {
   } else if (taskSort.value === 'case') {
     sorted.sort((a, b) => String(getCaseName(a) || '').localeCompare(String(getCaseName(b) || '')))
   } else if (taskSort.value === 'created') {
-    sorted.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
+    // 字段名是 createdDate（见 types/index.ts 的 Task）。原实现写 createdAt——
+    // 那个字段不存在，于是每个任务的排序值都是 ''，这个排序选项等于没选，
+    // 而下拉框里它一直亮着，用户以为列表真的按创建时间排过。
+    sorted.sort((a, b) => String(b.createdDate || '').localeCompare(String(a.createdDate || '')))
   } else {
     // 智能：逾期 → 今日 → 优先级 → 截止日
     const rank = (t) => {
@@ -334,7 +347,10 @@ const taskNav = useListNavigation(gtdTasks, {
 const caseGroupSections = computed(() => buildCaseGroupSections(gtdTasks.value, getCaseName))
 
 // 四象限看板数据
-const matrixQuadrants = computed(() => buildMatrixQuadrants(tasks.value))
+// 必须吃 filteredTasks 而不是 tasks：原实现直接喂全量列表，于是四象限视图里
+// 搜索框、案件筛选、领域筛选、首页带过来的 ?metric= 全部失效——
+// 在列表视图搜"证据"只剩 2 条，切到四象限还是全量，用户会以为筛选被重置了。
+const matrixQuadrants = computed(() => buildMatrixQuadrants(filteredTasks.value))
 
 // 子任务映射
 const childrenMap = computed(() => buildChildrenMap(tasks.value))
@@ -345,11 +361,14 @@ const childrenMap = computed(() => buildChildrenMap(tasks.value))
 onMounted(async () => {
   dayTimer = window.setInterval(() => { clockNow.value = new Date() }, 60000)
   // 自定义透视此前只写不读（stores/tasks.ts loadCustomPerspectives 零调用），重启即丢（审查 P1-18d）
-  tasksStore.loadCustomPerspectives()
+  // localStorage 读失败（隐私模式/数据损坏）时必须说出来，不能静默显示成"没有自定义透视"。
+  const perspectiveLoadError = tasksStore.loadCustomPerspectives()
+  if (perspectiveLoadError) ElMessage.error(`自定义透视读取失败：${perspectiveLoadError}`)
   await loadData()
   filtersStore.loadFilters('tasks')
 
   openTaskFromRoute()
+  applyCaptureIntent()
 
   unregisterKeys.push(
     registerShortcut('meta+t', () => captureInputRef.value?.focus(), { description: '聚焦快速捕获' }),
@@ -362,7 +381,15 @@ onMounted(async () => {
 
 function openTaskFromRoute() {
   const editId = route.query.edit
-  if (typeof editId !== 'string' || loading.value || loadError.value) return
+  // 修前 `|| loadError.value` 是静默 return：列表读失败时（loadError 有值），
+  // 用户从 ⌘K 点一个任务过来，落在任务页、看到一条列表读失败的红条，
+  // 而任务抽屉始终不打开，也没有任何解释。说清楚是"列表没读成所以没法定位"，
+  // 并把 edit 参数留在 URL 上——修好列表后用户刷新即可恢复意图。
+  if (typeof editId !== 'string' || loading.value) return
+  if (loadError.value) {
+    ElMessage.warning('任务列表读取失败，暂时无法打开该任务；请先重试加载列表')
+    return
+  }
   const target = tasks.value.find(t => t.id === editId)
   if (target) openDrawer(target)
   else ElMessage.warning('未找到对应任务（可能已被删除）')
@@ -371,6 +398,45 @@ function openTaskFromRoute() {
 }
 watch(() => route.query.edit, openTaskFromRoute)
 
+/**
+ * 从案件详情"新建任务"跳过来时的路由意图。
+ *
+ * `CaseDetailView.addNewTask()` 推的是 `/tasks?capture=task&caseId=<id>`，而这里修前
+ * **一个参数都不读**——点完"新建任务"落到任务页，左侧案件筛选还是上一次留下的
+ * （甚至停在"全部案件"），快速捕获框也没有焦点，用户得自己再找一遍这个案件。
+ * 与 `?edit=` / `?select=` / `?event=` 同一套口径：**生产者必须用目标视图真的会读的参数。**
+ *
+ * 两个参数各有明确语义，且消费完就摘掉（`router.replace`），刷新不会重复生效：
+ *  · `caseId` —— 把左侧案件筛选切到这个案件（找不到该案件时不动，并说一句）
+ *  · `capture=task` —— 聚焦顶部快速捕获框，让用户直接开始打字
+ */
+function applyCaptureIntent() {
+  const wantedCaseId = route.query.caseId
+  const captureKind = route.query.capture
+  if (typeof wantedCaseId !== 'string' && captureKind !== 'task') return
+  const { caseId, capture, ...query } = route.query
+  void router.replace({ query })
+  if (typeof wantedCaseId === 'string' && wantedCaseId) {
+    if (cases.value.some((item) => item.id === wantedCaseId)) {
+      // 走 selectCase 而不是直接改 ref：那条路还会把透视拨回"全部"并 flush 快速编辑器，
+      // 与用户在左侧栏点这个案件完全一致（直接改 ref 会停在"已完成"之类的透视里）。
+      void selectCase(wantedCaseId)
+    } else {
+      // 案件列表读失败（caseLoadError）时同样会走到这里——不能静默停在"全部案件"，
+      // 那会让用户以为这个案件下真的没有任务。
+      ElMessage.warning(
+        caseLoadError.value
+          ? `案件列表读取失败：${caseLoadError.value}`
+          : '未找到对应案件（可能已被删除），已按全部案件显示',
+      )
+    }
+  }
+  if (capture === 'task') {
+    nextTick(() => captureInputRef.value?.focus())
+  }
+}
+watch(applyCaptureIntent)
+
 onUnmounted(() => {
   if (dayTimer) window.clearInterval(dayTimer)
   unregisterKeys.forEach(fn => fn())
@@ -378,12 +444,18 @@ onUnmounted(() => {
 
 async function loadData() {
   loading.value = true
-  await Promise.all([
-    loadTasks(),
-    loadCases(),
-    loadAreas(),
-  ])
-  loading.value = false
+  try {
+    await Promise.all([
+      loadTasks(),
+      loadCases(),
+      loadAreas(),
+    ])
+  } finally {
+    // 三个 loader 各自兜了底不会抛，但 Promise.all 之外的一切（含将来新增的 loader）
+    // 若抛出，没有 finally 就会把 loading 永久钉在 true：界面停在骨架屏，
+    // 而 el-alert 的"重试"按钮点的正是这个函数。
+    loading.value = false
+  }
 }
 onUnmounted(observeChanges(casyContext, ['task', 'case', 'inbox'], loadData))
 
@@ -511,9 +583,18 @@ async function onDropToQuadrant(e, priorityKey) {
   e.preventDefault()
   let task = null
   if (e.dataTransfer) {
-    try {
-      task = JSON.parse(e.dataTransfer.getData('application/json'))
-    } catch {}
+    const raw = e.dataTransfer.getData('application/json')
+    if (raw) {
+      try {
+        task = JSON.parse(raw)
+      } catch {
+        // 解析失败必须说出来。原实现是裸 `catch {}` 后紧跟 `if (!task) return`，
+        // 结果是拖进来的东西不是本视图放的任务（比如从案件卡片拖了段文本）时，
+        // 用户松手后毫无反应，也不会知道为什么。
+        ElMessage.error('无法识别拖入的内容，请从任务列表重新拖拽')
+        return
+      }
+    }
   }
   if (!task || !task.id) return
 
@@ -652,6 +733,10 @@ async function deleteTask(task) {
   if (!confirmed) return
 
   const wasEditing = editingTask.value?.id === task.id
+  // 记下原下标：删除失败/撤销删除时按原位插回。原实现的 restore 是 push 到末尾，
+  // 于是一次失败的删除会把任务默默挪到列表底部，且不会触发 loadTasks，
+  // 这个错位会一直留着，用户以为"排序自己变了"。
+  const originalIndex = tasks.value.findIndex(t => t.id === task.id)
   const ok = await deleteTaskOptimistic(task, {
     // 乐观阶段：从当前列表移除；若是抽屉中正在编辑的任务，同时关闭抽屉
     remove: () => {
@@ -661,9 +746,9 @@ async function deleteTask(task) {
     },
     // 回滚（删除失败）或撤销（Undo）时：把任务还原进列表
     restore: () => {
-      if (!tasks.value.some(t => t.id === task.id)) {
-        tasks.value.push(task)
-      }
+      if (tasks.value.some(t => t.id === task.id)) return
+      if (originalIndex >= 0 && originalIndex <= tasks.value.length) tasks.value.splice(originalIndex, 0, task)
+      else tasks.value.push(task)
     },
   })
 
@@ -805,6 +890,18 @@ async function addChild(parentTask) {
   await loadTasks()
 }
 
+/**
+ * 子步骤输入框的回车。
+ *
+ * `@keyup.enter` 在 IME 合成期间也会因为"确认候选字"而触发——中文用户在这个框里
+ * 选完字，Enter 一举建出一条半截拼音的子任务，而且输入框被清空，打的字全没了。
+ * 与同文件 `onCaptureKeydown` 同一口径：`isComposing` 时原样放行。
+ */
+function onChildEnter(event, parentTask) {
+  if (event.isComposing) return
+  addChild(parentTask)
+}
+
 // 自定义透视操作
 function openCreatePerspective() {
   editingPerspective.value = null
@@ -817,8 +914,11 @@ function handlePerspectiveCommand(command, perspective) {
     showPerspectiveManager.value = true
   } else if (command === 'delete') {
     ElMessageBox.confirm('确定删除此透视？', '确认', { type: 'warning' }).then(() => {
-      tasksStore.deleteCustomPerspective(perspective.id)
-      ElMessage.success('透视已删除')
+      const persistError = tasksStore.deleteCustomPerspective(perspective.id)
+      // 内存里删掉了，但 localStorage 写失败（隐私模式/配额满）时不能报成功：
+      // 刷新后透视又回来了，而用户以为已经删掉。
+      if (persistError) ElMessage.error(`透视未持久化删除：${persistError}`)
+      else ElMessage.success('透视已删除')
       activePerspective.value = 'all'
     }).catch(() => {})
   }
@@ -826,18 +926,21 @@ function handlePerspectiveCommand(command, perspective) {
 
 function handlePerspectiveSave(data) {
   if (editingPerspective.value) {
-    tasksStore.updateCustomPerspective(editingPerspective.value.id, data)
-    ElMessage.success('透视已更新')
+    const persistError = tasksStore.updateCustomPerspective(editingPerspective.value.id, data)
+    if (persistError) ElMessage.error(`透视未保存：${persistError}`)
+    else ElMessage.success('透视已更新')
   } else {
-    tasksStore.saveCustomPerspective(data)
-    ElMessage.success('透视已创建')
+    const { persistError } = tasksStore.saveCustomPerspective(data)
+    if (persistError) ElMessage.error(`透视未保存：${persistError}`)
+    else ElMessage.success('透视已创建')
   }
   showPerspectiveManager.value = false
   editingPerspective.value = null
 }
 
 function getCustomPerspectiveCount(perspectiveId) {
-  return tasksStore.getTasksByCustomPerspective(perspectiveId).length
+  // 同样要传本视图的列表，否则角标永远是 0（与 filteredTasks 同一根因）。
+  return tasksStore.getTasksByCustomPerspective(perspectiveId, tasks.value).length
 }
 </script>
 
@@ -874,7 +977,9 @@ function getCustomPerspectiveCount(perspectiveId) {
     <!-- ═══ 1. 顶部 Header 栏 ═══ -->
     <div class="tasks-top-header ui-row ui-row--between ui-row--wrap">
       <div class="header-titles">
-        <p class="task-page-eyebrow">{{ new Date().toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' }) }}</p><h1 class="tasks-heading">{{ currentPerspective.label }}</h1><p class="task-page-description">{{ currentPerspective.desc }}</p>
+        <!-- 用 clockNow 而不是裸 new Date()：dayTimer 每分钟推它一把，
+             跨过午夜后日期标签会跟着翻页；裸 new Date() 只在重渲染时才变。 -->
+        <p class="task-page-eyebrow">{{ headerDateLabel }}</p><h1 class="tasks-heading">{{ currentPerspective.label }}</h1><p class="task-page-description">{{ currentPerspective.desc }}</p>
       </div>
 
       <div class="header-actions ui-row">
@@ -1007,6 +1112,10 @@ function getCustomPerspectiveCount(perspectiveId) {
         </div>
 
         <div class="cg-tasks-list ui-col">
+          <!-- bycase 是刻意的平铺视图：子任务已经作为独立行列在各自案件分组里。
+               `childrenMap` 吃的是全量 tasks，所以父任务行上照样会画出展开箭头，
+               而这一分支根本不渲染 `.subtasks-container`——点了没有任何反应
+               （而且子任务本来就看得见，箭头是在骗人）。 -->
           <template v-for="task in cg.tasks" :key="task.id"><TaskRow
             :task="task"
             @contextmenu="showObjectMenu($event, task.taskName, [{ label: '编辑任务', run: () => openDrawer(task) }, { label: task.completed ? '重新打开' : '完成任务', run: () => toggleComplete(task) }, { label: '删除任务', danger: true, separator: true, run: () => deleteTask(task) }])"
@@ -1014,8 +1123,8 @@ function getCustomPerspectiveCount(perspectiveId) {
             :snooze-options="snoozeOptions"
             :resolve-case-name="getCaseName"
             :resolve-area-name="getAreaName"
-            :has-children="childrenMap.has(task.id)"
-            :expanded="expandedParents.has(task.id)"
+            :has-children="false"
+            :expanded="false"
             @toggle="toggleComplete"
             @open="inspectTask"
             @delete="deleteTask"
@@ -1069,7 +1178,7 @@ function getCustomPerspectiveCount(perspectiveId) {
       <div ref="taskListEl" class="task-rows-stack ui-col" tabindex="0" @keydown="taskNav.onKeydown">
         <template v-for="task in gtdTasks" :key="task.id">
           <div class="task-row-with-check ui-row">
-            <el-checkbox :model-value="checkedTaskIds.includes(task.id)" size="small" aria-label="`选择 ${task.taskName}`" @click.stop @change="toggleTaskCheck(task)" />
+            <el-checkbox :model-value="checkedTaskIds.includes(task.id)" size="small" :aria-label="'选择 ' + task.taskName" @click.stop @change="toggleTaskCheck(task)" />
             <TaskRow
             :task="task"
             :data-nav-id="task.id"
@@ -1119,7 +1228,7 @@ function getCustomPerspectiveCount(perspectiveId) {
                 v-model="newChildText[task.id]"
                 placeholder="+ 添加子步骤/待办，按 Enter 提交"
                 class="subtask-input"
-                @keyup.enter="addChild(task)"
+                @keyup.enter="onChildEnter($event, task)"
               />
             </div>
           </div>
@@ -1329,7 +1438,10 @@ function getCustomPerspectiveCount(perspectiveId) {
     </el-dialog>
 
     <!-- 弹窗组件 -->
-    <AreasDialog v-model="showAreasDialog" />
+    <!-- ⚠️ 必须接 @changed：领域增改删后立刻刷新侧栏筛选与 TaskRow 的领域名。
+         （observeChanges 的 task:changed 也会兜住，但要等 80ms 防抖，且那是
+         全量 loadData；这里是只刷 areas 的直路，对话框自己声明的契约也更诚实。） -->
+    <AreasDialog v-model="showAreasDialog" @changed="loadAreas" />
     <PerspectiveManager
       v-model="showPerspectiveManager"
       :perspective="editingPerspective"
@@ -1460,7 +1572,9 @@ function getCustomPerspectiveCount(perspectiveId) {
   font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
-  transition: all var(--motion-fast);
+  /* 不写 `all`：这颗 pill 上只有颜色在变，`all` 会把 width/padding 也插值，
+     拖动和窄窗重排时出现糊边。 */
+  transition: color var(--motion-fast) var(--ease-out), background var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out);
 }
 
 .perspective-tab-pill:hover {
@@ -1601,7 +1715,8 @@ function getCustomPerspectiveCount(perspectiveId) {
   border: 1px solid var(--c-border);
   background: var(--c-bg-page);
   cursor: grab;
-  transition: all var(--motion-fast);
+  /* 这个卡片是 draggable 的：`all` 会在拖拽时把 width/padding 一起插值。 */
+  transition: background var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out);
 }
 
 .quad-task-item:hover {
@@ -1619,7 +1734,9 @@ function getCustomPerspectiveCount(perspectiveId) {
   cursor: pointer;
   display: grid;
   place-items: center;
-  color: #fff;
+  /* 对勾画在 .checked 的 --c-primary 填充上。写死 #fff 在三个暗色主题下是
+     2.2:1（docket-dark primary #8aafff）——勾选了却看不太清。 */
+  color: var(--c-primary-contrast);
   flex-shrink: 0;
 }
 
@@ -1753,7 +1870,7 @@ function getCustomPerspectiveCount(perspectiveId) {
   cursor: pointer;
   display: grid;
   place-items: center;
-  color: #fff;
+  color: var(--c-primary-contrast);
 }
 
 .sub-check-btn.checked {
@@ -1946,7 +2063,10 @@ function getCustomPerspectiveCount(perspectiveId) {
 .task-nav-brand small { display: block; font-size: 10px; color: var(--c-text-secondary); margin-top: 5px; }
 .task-navigation button { font: inherit; color: var(--c-text); background: transparent; border: 0; cursor: pointer; border-radius: 6px; }
 .task-primary-nav { gap: 3px; }
-.task-primary-nav button { width: 100%; gap: 10px; text-align: left; padding: 10px 12px; font-size: 13px; }
+/* `display:flex` 不能省：这条规则自己写了 `gap:10px` 和 `> span { flex:1 }`，
+   而 button 默认是 inline-block，gap 与子元素 flex 全部不生效——图标和文字
+   紧紧地贴在一起，`<small>` 计数也被挤到同一行末尾没有间距。 */
+.task-primary-nav button { display: flex; align-items: center; width: 100%; gap: 10px; text-align: left; padding: 10px 12px; font-size: 13px; }
 .task-primary-nav button > span { flex: 1; }
 .task-primary-nav button > small { color: var(--c-text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
 .task-primary-nav button:hover { background: var(--c-bg-hover); }
@@ -1987,7 +2107,20 @@ function getCustomPerspectiveCount(perspectiveId) {
 @media (max-width: 1100px){ .stitch-tasks-workspace { grid-template-columns: 184px minmax(0, 1fr); } .task-focus-pane { padding: 28px 24px; } .header-actions { margin-left: 0; } }
 
 </style>
+
 <style scoped>
-.task-mobile-filters { display: none; }
+/* 窄窗：两个下拉框接管侧边栏。原来这条规则没有任何 @media 包裹，
+   下拉框在任何宽度下都不渲染——等于白写了一整套 mobile filters
+   （SettingsView 的 settings-mobile-nav 同一个坑，已经修过一轮）。
+   口径与 SettingsView 一致：1100px 以下隐藏侧栏、显示下拉。 */
+.task-mobile-filters { display: none; gap: 10px; flex-wrap: wrap; padding: 0 0 14px; }
+.task-mobile-filters select { flex: 1; min-width: 0; font: inherit; font-size: 12px; color: var(--c-text); background: var(--c-bg-card); border: 1px solid var(--c-border); border-radius: var(--c-radius); padding: 7px 8px; }
+.task-mobile-filters select:focus-visible { outline: 2px solid var(--c-primary); outline-offset: 1px; }
+
+@media (max-width: 1100px) {
+  .stitch-tasks-workspace { grid-template-columns: minmax(0, 1fr); }
+  .task-navigation { display: none; }
+  .task-mobile-filters { display: flex; }
+}
 
 </style>

@@ -15,8 +15,10 @@ html[data-theme="docket-light"] {
   --c-warning: #906000; --c-warning-light: #fff6df; --status-warning: #906000;
   --c-waiting: #2f7a8c; --c-waiting-light: #e8f4f6;
   --c-success: #277858; --c-success-light: #eaf5ef; --status-success: #277858;
+  --c-success-contrast: #FFFFFF;
   --c-info: #5b6b7f; --c-info-light: #edf1f7;
-  --focus-ring: #1a4fd622; --c-primary-contrast: #fff;
+  --c-info-contrast: #FFFFFF;
+  --focus-ring: #1a4fd622; --c-primary-contrast: #fff; --c-danger-contrast: #FFFFFF;
 }
 html[data-theme="docket-dark"] {
   --c-primary: #8aafff; --c-primary-hover: #a9c4ff; --c-primary-light: #1a2946;
@@ -33,8 +35,14 @@ html[data-theme="docket-dark"] {
   --c-warning: #f1c76e; --c-warning-light: #342d1f; --status-warning: #f1c76e;
   --c-waiting: #7bc5d6; --c-waiting-light: #18323e;
   --c-success: #83d3ae; --c-success-light: #18372e; --status-success: #83d3ae;
+  --c-success-contrast: #0c1526;
   --c-info: #a2b5d0; --c-info-light: #22314a;
-  --focus-ring: #8aafff30; --c-primary-contrast: #0c1526;
+  --c-info-contrast: #0c1526;
+  --focus-ring: #8aafff30; --c-primary-contrast: #0c1526; --c-danger-contrast: #0c1526;
+  /* 便签纸在暗色主题里换成深纸，墨色跟着翻成浅墨（见 theme.css 的同名注释）。 */
+  --sticky-paper-amber: #2a2418; --sticky-paper-sky: #152232;
+  --sticky-paper-mint: #16261f; --sticky-paper-lilac: #231d33;
+  --sticky-paper-slate: #1b2231; --sticky-ink: #e7edf5; --sticky-ink-secondary: #9dacbf;
 }
 html[data-theme="rice-paper"] {
   --c-primary: #924536; --c-primary-hover: #773628; --c-primary-light: #f5e4d6;
@@ -51,8 +59,10 @@ html[data-theme="rice-paper"] {
   --c-warning: #825a19; --c-warning-light: #f3e4b9;
   --c-waiting: #426b69; --c-waiting-light: #e2e9d9;
   --c-success: #466346; --c-success-light: #e5ebd5;
+  --c-success-contrast: #FFFFFF;
   --c-info: #6e607b; --c-info-light: #ece3e9;
-  --c-primary-contrast: #fff8e9; --c-overlay: #342e2580;
+  --c-info-contrast: #FFFFFF;
+  --c-primary-contrast: #fff8e9; --c-overlay: #342e2580; --c-danger-contrast: #FFFFFF;
 }
 /* Derive legacy aliases on the active root too; otherwise they inherit Slate colors. */
 html:is([data-theme="docket-light"], [data-theme="docket-dark"], [data-theme="rice-paper"]) {

@@ -20,7 +20,9 @@ import { useProfileStore } from './stores/profile'
 import { useSettingsStore } from './stores/settings'
 import { useAiSettingsStore } from './stores/aiSettings'
 import { applyThemePreference, disposeThemeListener } from './shared/theme'
+import { readStorage, writeStorage } from './shared/utils/safeStorage'
 import { isTauriRuntime } from './core/mockData'
+import { isDropInsideInboxZone } from './core/dropRouting'
 import './shared/markdown/legal-document.css'
 import {
   BrandSeal,
@@ -37,11 +39,20 @@ import {
   Expand,
   Fold,
   Folder,
+  FolderAdd,
   Bell,
   Cpu,
   User,
   Sunny,
   Switch,
+  Grid,
+  Download,
+  Lock,
+  Timer,
+  CopyDocument,
+  Refresh,
+  FolderChecked,
+  Edit,
 } from './shared/icons'
 
 import { useI18n } from 'vue-i18n'
@@ -70,7 +81,7 @@ watch(() => settingsStore.theme, (newTheme) => {
 watch(() => settingsStore.language, (newLang) => {
   if (newLang) {
     locale.value = newLang
-    localStorage.setItem('casy_language', newLang)
+    writeStorage('casy_language', newLang)
   }
 })
 
@@ -82,19 +93,20 @@ const showOnboarding = ref(false)
 
 async function checkOnboarding() {
   await profileStore.load()
-  if (!profileStore.onboardingCompleted && !localStorage.getItem('casy_onboarding_dismissed')) {
+  if (!profileStore.onboardingCompleted && !readStorage('casy_onboarding_dismissed')) {
     showOnboarding.value = true
   }
 }
 
 function onOnboardingDismiss() {
-  localStorage.setItem('casy_onboarding_dismissed', '1')
+  writeStorage('casy_onboarding_dismissed', '1')
 }
 
 // ============================================================
 // 侧栏折叠
 // ============================================================
-const sidebarCollapsed = ref(localStorage.getItem('casy_sidebar_collapsed') === '1')
+// setup 期就读 localStorage：隐私模式下裸读会抛，整个 App 渲染不出来。
+const sidebarCollapsed = ref(readStorage('casy_sidebar_collapsed') === '1')
 const mobileNavOpen = ref(false)
 const navMedia = window.matchMedia('(max-width: 900px)')
 const compactNav = ref(navMedia.matches)
@@ -141,7 +153,7 @@ function toggleSidebar() {
     return
   }
   sidebarCollapsed.value = !sidebarCollapsed.value
-  localStorage.setItem('casy_sidebar_collapsed', sidebarCollapsed.value ? '1' : '0')
+  writeStorage('casy_sidebar_collapsed', sidebarCollapsed.value ? '1' : '0')
 }
 watch(() => route.fullPath, () => { if (mobileNavOpen.value) closeMobileNav() })
 const showGlobalSearch = ref(false)
@@ -160,6 +172,8 @@ const navGroups = [
     items: [
       { name: 'home', label: '今日', sublabel: 'Today', icon: Sunny, routePrefix: '/' },
       { name: 'inbox', label: '收件箱', sublabel: 'Inbox', icon: Box, routePrefix: '/inbox' },
+      // 便签（V2 规格 §6.1）：主窗口这里是列表/搜索/送入口；独立小窗另走 sticky.html。
+      { name: 'sticky', label: '便签', sublabel: 'Sticky', icon: Edit, routePrefix: '/sticky' },
     ],
   },
   {
@@ -176,6 +190,24 @@ const navGroups = [
     items: [
       { name: 'knowledge', label: '知识库', sublabel: 'Vault', icon: Collection, routePrefix: '/knowledge' },
       { name: 'files', label: '卷宗', sublabel: 'Dossier', icon: Folder, routePrefix: '/files' },
+      { name: 'dossier', label: '资料库', sublabel: 'Library', icon: Collection, routePrefix: '/dossier' },
+      { name: 'dossier-intake', label: '拖入整理与骨架', sublabel: 'Intake', icon: FolderAdd, routePrefix: '/dossier/intake' },
+      { name: 'dossier-projection', label: '视图与投影', sublabel: 'Projection', icon: Grid, routePrefix: '/dossier/projection' },
+      // 修前这一条不在列里：router/index.js:111 有 name:'dossier-naming' 的路由，
+      // 侧边栏 12 条 dossier 条目里没有它——518 行的「命名策略与术语表」
+      // 只能手打 URL 进入。而 Export 视图的「命名策略」下拉读的正是
+      // namingPolicies()，术语表核定（confirmTerm）是这个下拉唯一的质量来源：
+      // 看不到入口，就不知道该去哪里核定术语。
+      { name: 'dossier-naming', label: '命名策略与术语', sublabel: 'Naming', icon: Edit, routePrefix: '/dossier/naming' },
+      { name: 'dossier-export', label: '导出', sublabel: 'Export', icon: Download, routePrefix: '/dossier/export' },
+      { name: 'dossier-disclosure', label: '披露历史', sublabel: 'Disclosure', icon: Document, routePrefix: '/dossier/disclosure' },
+      { name: 'dossier-collections', label: '集合级视图', sublabel: 'Collections', icon: Grid, routePrefix: '/dossier/collections' },
+      { name: 'dossier-revisions', label: '版本与定稿', sublabel: 'Revisions', icon: Document, routePrefix: '/dossier/revisions' },
+      { name: 'dossier-locks', label: '文件锁', sublabel: 'Locks', icon: Lock, routePrefix: '/dossier/locks' },
+      { name: 'dossier-retention', label: '保留与销毁', sublabel: 'Retention', icon: Timer, routePrefix: '/dossier/retention' },
+      { name: 'dossier-diff', label: '变更摘要', sublabel: 'Diff', icon: CopyDocument, routePrefix: '/dossier/diff' },
+      { name: 'dossier-sync', label: '远程同步', sublabel: 'Sync', icon: Refresh, routePrefix: '/dossier/sync' },
+      { name: 'dossier-snapshot', label: '快照与备份', sublabel: 'Snapshot', icon: FolderChecked, routePrefix: '/dossier/snapshot' },
       { name: 'docs', label: '文书工坊', sublabel: 'Drafting', icon: Document, routePrefix: '/docs' },
     ],
   },
@@ -255,11 +287,19 @@ async function setupQuickCaptureListener() {
     }))
 
     // 全局拖拽文件支持 (Tauri 原生事件)
+    // 落点在收件箱页内拖放区时不消费：那一次拖放已经由 InboxView 自己处理了。
+    // 判定依据是坐标而不是"谁先到"——DOM drop 和 tauri://drag-drop 的到达
+    // 顺序不固定，靠时序会随机多出一条 Inbox（V2 规格 §3.1「只能有一个消费者」）。
     unlistenFileDrop = safeListen('tauri://drag-drop', async (event) => {
+      if (isDropInsideInboxZone(event.payload?.position)) return
       openUnifiedCapture()
       await nextTick()
       // payload 包含 paths (文件路径数组)
       window.dispatchEvent(new CustomEvent('casy:file-drop', { detail: event.payload }))
+    })
+    // 拖出窗口：清掉收件箱页的高亮，否则指针已经走了，"松开即导入"还挂在那儿。
+    safeListen('tauri://drag-leave', () => {
+      window.dispatchEvent(new Event('casy:drag-cancelled'))
     })
   } catch (e) {
     console.warn('[Casy] 全局事件监听建立失败:', e)
@@ -281,7 +321,12 @@ onMounted(async () => {
   applyTheme(settingsStore.theme)
   if (settingsStore.webdavAutoSync && settingsStore.webdavUrl && settingsStore.webdavUsername) {
     void casyContext.sync.startupSync(settingsStore.webdavUrl, settingsStore.webdavUsername, '').then(result => {
-      if (!result.ok || result.data?.conflict) ElMessage.warning('WebDAV 版本检查需要处理，请前往同步中心')
+      // 必须同时看 SyncResult.success：`direction: 'unknown'`（服务器不给 ETag，
+      // 判不出远程版本）和冲突分支都是 Ok 但 success=false，只看 conflict 的话
+      // 这两种情况一声不响——用户以为启动时检查过了，其实没有结论。
+      if (!result.ok || result.data?.conflict || result.data?.success === false) {
+        ElMessage.warning(result.data?.message || 'WebDAV 版本检查需要处理，请前往同步中心')
+      }
     })
   }
   checkOnboarding()
@@ -464,9 +509,13 @@ function onMenuSelect(name) {
   </div>
 
   <!-- 全局浮层与对话框 -->
+  <!-- 两条全局横幅的左偏移必须按侧栏折叠态下发：它们是 .app-shell 的兄弟节点，
+       拿不到 .app-sidebar.collapsed 这个类，CSS 里无论写哪个常量都是错的
+       （修前写 48px，而折叠态 68px、展开态 --sidebar-width=216px）。
+       行内样式特异性高于组件内的 scoped 规则，所以这里能覆盖掉那儿的 left。 -->
   <ReminderToast />
-  <ReminderBanner />
-  <DecisionReviewNotice />
+  <ReminderBanner :style="{ left: sidebarCollapsed ? '68px' : 'var(--sidebar-width)' }" />
+  <DecisionReviewNotice :style="{ left: sidebarCollapsed ? '68px' : 'var(--sidebar-width)' }" />
   <OverdueMorningBrief />
   <OnboardingWizard v-model="showOnboarding" @dismiss="onOnboardingDismiss" />
   <UnifiedCaptureDialog v-model="showUnifiedCapture" :initial-action="captureInitialAction" />
@@ -869,8 +918,11 @@ function onMenuSelect(name) {
   gap: 6px;
   padding: 3px 9px;
   border-radius: 999px;
-  background: rgba(234, 179, 8, 0.12);
-  border: 1px solid rgba(234, 179, 8, 0.3);
+  /* 修前 rgba(234,179,8,·) 是 Tailwind amber-500，8 套主题下恒定，
+     而同一条规则里的 color 已经走了 var(--c-warning)（按主题翻转）——
+     底色和文字色一套恒定一套可变，暗色主题下尤其脱节。 */
+  background: var(--bg-warning-weak);
+  border: 1px solid var(--c-warning);
   color: var(--c-warning);
   font-size: 11px;
   font-weight: 500;
@@ -882,7 +934,7 @@ function onMenuSelect(name) {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: #eab308;
+  background: var(--c-warning);
 }
 
 .preview-text {
@@ -953,24 +1005,9 @@ function onMenuSelect(name) {
   margin-left: 2px;
 }
 
-/* ── 浏览器预览 Mock 水印 ─────────────────────────────────────────── */
-.mock-watermark {
-  position: fixed;
-  top: 0;
-  left: 50%;
-  transform: translateX(-50%);
-  background-color: var(--c-warning);
-  color: var(--c-text-inverse);
-  padding: 4px 12px;
-  font-size: 11px;
-  font-weight: 600;
-  border-bottom-left-radius: 6px;
-  border-bottom-right-radius: 6px;
-  z-index: 9999;
-  box-shadow: 0 2px 8px rgba(0,0,0,0.15);
-  pointer-events: none;
-  opacity: 0.85;
-}
+/* 修前这里还有一整块 .mock-watermark（"浏览器预览 Mock 水印"）：
+   全仓 grep 'mock-watermark' 只命中它自己的定义，没有任何元素使用——
+   一块死代码，还带着一颗硬编码的 rgba(0,0,0,0.15) 阴影。已删。 */
 
 /* ── 页面主体滚动 ─────────────────────────────────────────── */
 .content-scroll {

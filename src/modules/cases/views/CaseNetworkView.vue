@@ -4,6 +4,7 @@ import { useRouter } from 'vue-router'
 import { casyContext } from '../../../core/plugin/context'
 import { Connection } from '../../../shared/icons'
 import EmptyState from '../../../shared/components/EmptyState.vue'
+import CaseViewSwitcher from '../components/CaseViewSwitcher.vue'
 import { ElMessage } from 'element-plus'
 
 const router = useRouter()
@@ -118,7 +119,11 @@ onMounted(reload)
       <template #header>
         <div class="ui-row ui-row--between card-header">
           <strong>案件关系网络</strong>
-          <el-button size="small" :loading="loading" @click="reload">刷新</el-button>
+          <div class="ui-row" style="gap:8px">
+            <!-- 与列表页/看板页共用同一个切换器，三个视图互相可达 -->
+            <CaseViewSwitcher />
+            <el-button size="small" :loading="loading" @click="reload">刷新</el-button>
+          </div>
         </div>
       </template>
 
@@ -161,10 +166,17 @@ onMounted(reload)
                   class="ui-row ui-row--between relation-item"
                 >
                   <div class="ui-row relation-cases" style="gap:12px">
+                    <!-- 修前 el-tag 渲染成 <span>，挂着 @click 但没有 role/tabindex/
+                         keydown——选中一个案件只能靠鼠标。 -->
                     <el-tag
                       class="case-tag"
                       effect="plain"
+                      role="button"
+                      :tabindex="0"
+                      :aria-label="`选中案件 ${getCaseById(rel.sourceCaseId)?.caseName || '未知'}`"
                       @click="selectCase(rel.sourceCaseId)"
+                      @keydown.enter.prevent="selectCase(rel.sourceCaseId)"
+                      @keydown.space.prevent="selectCase(rel.sourceCaseId)"
                       :type="selectedCaseId === rel.sourceCaseId ? 'primary' : ''"
                     >
                       {{ getCaseById(rel.sourceCaseId)?.caseName || '未知案件' }}
@@ -177,7 +189,12 @@ onMounted(reload)
                     <el-tag
                       class="case-tag"
                       effect="plain"
+                      role="button"
+                      :tabindex="0"
+                      :aria-label="`选中案件 ${getCaseById(rel.targetCaseId)?.caseName || '未知'}`"
                       @click="selectCase(rel.targetCaseId)"
+                      @keydown.enter.prevent="selectCase(rel.targetCaseId)"
+                      @keydown.space.prevent="selectCase(rel.targetCaseId)"
                       :type="selectedCaseId === rel.targetCaseId ? 'primary' : ''"
                     >
                       {{ getCaseById(rel.targetCaseId)?.caseName || '未知案件' }}
@@ -185,7 +202,11 @@ onMounted(reload)
                   </div>
 
                   <div v-if="rel.label" class="relation-label">
-                    <el-tag size="small" :color="group.color" style="color: white">
+                    <!-- 修前 style="color: white"：group.color 是 relationTypeMap 里的
+                         hex（#409eff / #67c23a / #e6a23c / #909399），写死白字在
+                         #e6a23c（琥珀）上只有约 1.9:1，读不清。
+                         改用 el-tag 的 color 属性（EP 自己会按亮度挑字色）。 -->
+                    <el-tag size="small" :color="group.color">
                       {{ rel.label }}
                     </el-tag>
                   </div>
@@ -234,7 +255,7 @@ onMounted(reload)
               <el-table-column label="案号" prop="relatedCase.caseNo" width="180" />
               <el-table-column label="关系类型" width="120">
                 <template #default="{ row }">
-                  <el-tag size="small" :color="relationTypeMap[row.relationType]?.color" style="color: white">
+                  <el-tag size="small" :color="relationTypeMap[row.relationType]?.color">
                     {{ relationTypeMap[row.relationType]?.label || row.relationType }}
                   </el-tag>
                 </template>
@@ -265,7 +286,9 @@ onMounted(reload)
 
 .stat-card {
   cursor: pointer;
-  transition: all var(--motion-slow) var(--ease-out);
+  /* 修前 transition: all：el-card 上有 padding/border-radius，all 会把
+     width/height 一起插值，四张统计卡同时动时整行会抖。 */
+  transition: transform var(--motion-slow) var(--ease-out), box-shadow var(--motion-slow) var(--ease-out);
 }
 
 .stat-card:hover {
@@ -289,7 +312,8 @@ onMounted(reload)
 .stat-value {
   font-size: 20px;
   font-weight: bold;
-  color: #303133;
+  /* 修前 #303133：暗色主题下四张统计卡上的数字是深灰压深底。 */
+  color: var(--c-text);
 }
 
 .relation-groups {
@@ -301,17 +325,26 @@ onMounted(reload)
   padding: 12px;
   background: var(--gray-50);
   border-radius: 8px;
-  transition: all var(--motion-slow) var(--ease-out);
+  transition: background var(--motion-slow) var(--ease-out);
 }
 
+/* 修前 background:#ecf5ff——接近纯白的悬停带。.relation-item 自己没有 color，
+   里面的 el-tag effect="plain" 用的是主题的浅色字，暗色主题下一行变白、
+   字还是浅色，直接读不了。 */
 .relation-item:hover {
-  background: #ecf5ff;
+  background: var(--c-bg-hover);
 }
 
 
 .case-tag {
   cursor: pointer;
-  transition: all var(--motion-slow) var(--ease-out);
+  transition: transform var(--motion-slow) var(--ease-out), background var(--motion-slow) var(--ease-out);
+  /* 修前没有 max-width：一个长案名会把整条 ui-row--between 撑开，
+     关系列表横向溢出。 */
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .case-tag:hover {
@@ -327,11 +360,12 @@ onMounted(reload)
 }
 
 .selected-case-card {
-  border-top: 3px solid #409eff;
+  /* 修前 #409eff 是 Element Plus 默认蓝，不跟主题走；别处都用 --c-primary。 */
+  border-top: 3px solid var(--c-primary);
 }
 
 .related-cases-list h4 {
   margin: 0 0 12px 0;
-  color: #303133;
+  color: var(--c-text);
 }
 </style>

@@ -38,14 +38,44 @@ pub async fn get_settings() -> Result<HashMap<String, serde_json::Value>, String
     .await
 }
 
-/// 保存设置（逐条 UPSERT 到 settings 表）
-#[tauri::command]
-pub async fn save_settings(settings: HashMap<String, serde_json::Value>) -> Result<(), String> {
-    run_blocking(move || {
-        let connection = db::open_db()?;
-        let conn = connection.unchecked_transaction()?;
-        for (key, value) in &settings {
-            if key.starts_with("ai_") || key == "caseFolderBase" || key.ends_with("_configured") || key.ends_with("_needs_migration") {
+/// 有专用写入命令的设置键：通用保存路径一律不碰。
+/// `ai_api_key` / `ai_profiles_v1` 走 `save_ai_profiles` 与凭据迁移，
+/// `ai_mode` / `ai_api_url` / `ai_model` / `ai_daily_limit` 是 configure_ai 的
+/// 旧版扁平配置，`mcp_auth_token` 只在 MCP 侧签发。
+///
+/// 千万别改回 `key.starts_with("ai_")`：`ai_tool_policy` 也是 ai_ 开头，
+/// 而它只走通用路径。前缀匹配会让「AI 工具策略」永远存不进去——用户在
+/// 设置里把某个写工具改成"禁止写入"，看到"已保存并生效"，重启后回到默认，
+/// 而 tool-caller 的 always_reject 硬拦正是读这个键。
+const PROTECTED_SETTING_KEYS: &[&str] = &[
+    "ai_api_key",
+    "ai_profiles_v1",
+    "ai_mode",
+    "ai_api_url",
+    "ai_model",
+    "ai_daily_limit",
+    "mcp_auth_token",
+];
+
+/// 通用保存路径是否拒绝该键。抽成纯函数是为了能单测——
+/// 这个判断一旦回归（比如又改回前缀匹配），用户改了工具策略却存不进去，
+/// 界面上还写着"已保存并生效"，没有任何报错。
+fn is_protected_setting_key(key: &str) -> bool {
+    PROTECTED_SETTING_KEYS.contains(&key)
+        || key == "caseFolderBase"
+        || key.ends_with("_configured")
+        || key.ends_with("_needs_migration")
+}
+
+/// 通用设置保存路径是否接受该键（与 `is_protected_setting_key` 相反）
+fn save_settings_inner(
+    conn: &rusqlite::Connection,
+    settings: &HashMap<String, serde_json::Value>,
+) -> anyhow::Result<()> {
+    {
+        let conn = conn.unchecked_transaction()?;
+        for (key, value) in settings {
+            if is_protected_setting_key(key) {
                 continue;
             }
             if key == "personal_calendar_days" { validate_personal_days(value)?; }
@@ -74,7 +104,16 @@ pub async fn save_settings(settings: HashMap<String, serde_json::Value>) -> Resu
             )?;
         }
         conn.commit()?;
-        Ok(())
+    }
+    Ok(())
+}
+
+/// 保存设置（逐条 UPSERT 到 settings 表）
+#[tauri::command]
+pub async fn save_settings(settings: HashMap<String, serde_json::Value>) -> Result<(), String> {
+    run_blocking(move || {
+        let conn = db::open_db()?;
+        save_settings_inner(&conn, &settings)
     })
     .await
 }
@@ -522,6 +561,86 @@ pub async fn save_lawyer_profile(profile: serde_json::Value) -> Result<serde_jso
         Ok(load_lawyer_profile(&conn))
     })
     .await
+}
+
+#[cfg(test)]
+mod save_settings_tests {
+    use super::*;
+
+    fn conn() -> rusqlite::Connection {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+            .unwrap();
+        c
+    }
+
+    /// 回归测试：`save_settings` 曾经用 `key.starts_with("ai_")` 一刀切跳过所有 ai_ 键，
+    /// 而 `ai_tool_policy` 只走通用路径。后果是用户在「设置 → AI 工具策略」里把某个
+    /// 写工具改成"禁止写入"，界面显示"已保存并生效"，库里什么都没有，重启后回到默认——
+    /// tool-caller 的 always_reject 硬拦正是读这个键，等于那个开关从来没生效过。
+    #[test]
+    fn ai_tool_policy_is_writable_through_the_generic_path() {
+        let c = conn();
+        let policy = serde_json::json!({
+            "disabled": ["delete_case"],
+            "writeApproval": { "update_task": "always_reject" }
+        });
+        let mut map = HashMap::new();
+        map.insert("ai_tool_policy".to_string(), policy.clone());
+        save_settings_inner(&c, &map).unwrap();
+
+        let stored = db::get_setting(&c, "ai_tool_policy").unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&stored).unwrap(), policy);
+    }
+
+    #[test]
+    fn keys_with_dedicated_write_commands_are_still_protected() {
+        let c = conn();
+        let mut map = HashMap::new();
+        for key in [
+            "ai_api_key",
+            "ai_profiles_v1",
+            "ai_mode",
+            "ai_api_url",
+            "ai_model",
+            "ai_daily_limit",
+            "mcp_auth_token",
+        ] {
+            map.insert(key.to_string(), serde_json::Value::String("clobbered".into()));
+        }
+        map.insert("smtp_host".to_string(), serde_json::Value::String("smtp.example.com".into()));
+        save_settings_inner(&c, &map).unwrap();
+
+        for key in [
+            "ai_api_key",
+            "ai_profiles_v1",
+            "ai_mode",
+            "ai_api_url",
+            "ai_model",
+            "ai_daily_limit",
+            "mcp_auth_token",
+        ] {
+            assert!(
+                db::get_setting(&c, key).unwrap().is_none(),
+                "{key} 有专用写入命令，不该被通用路径覆盖"
+            );
+        }
+        assert_eq!(db::get_setting(&c, "smtp_host").unwrap().unwrap(), "smtp.example.com");
+    }
+
+    #[test]
+    fn derived_flags_and_derived_paths_are_not_writable() {
+        let c = conn();
+        let mut map = HashMap::new();
+        map.insert("webdavPassword_configured".to_string(), serde_json::Value::Bool(true));
+        map.insert("smtp_pass_needs_migration".to_string(), serde_json::Value::Bool(true));
+        map.insert("caseFolderBase".to_string(), serde_json::Value::String("/tmp".into()));
+        save_settings_inner(&c, &map).unwrap();
+
+        for key in ["webdavPassword_configured", "smtp_pass_needs_migration", "caseFolderBase"] {
+            assert!(db::get_setting(&c, key).unwrap().is_none(), "{key} 是派生值，不该被写回");
+        }
+    }
 }
 
 #[cfg(test)]

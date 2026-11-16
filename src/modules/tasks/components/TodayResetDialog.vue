@@ -10,7 +10,8 @@
  * - 分流去向仅用现有桶：someday=计划 / anytime=回炉，永不物理删除
  */
 import { ref, computed } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
+import { confirmAction } from '../../../shared/composables/useConfirmAction'
 import { casyContext } from '../../../core/plugin/context'
 import EmptyState from '../../../shared/components/EmptyState.vue'
 
@@ -80,15 +81,13 @@ function syncFromProps() {
 async function move(task: ResetTask, bucket: string | null, label: string) {
   const d = daysToDue(task)
   if (d !== null && d <= 3) {
-    try {
-      await ElMessageBox.confirm(
-        `「${task.taskName}」${d === 0 ? '今天' : d === 1 ? '明天' : `${d} 天后`}到期。确定${label}？`,
-        '临近截止',
-        { confirmButtonText: '仍要移出', cancelButtonText: '留在今天', type: 'warning' },
-      )
-    } catch {
-      return
-    }
+    // 原来是 catch{ return }：确认框没能打开时"移出今天"按钮看着坏了。
+    if (!await confirmAction(
+      `「${task.taskName}」${d === 0 ? '今天' : d === 1 ? '明天' : `${d} 天后`}到期。确定${label}？`,
+      '临近截止',
+      { confirmButtonText: '仍要移出', cancelButtonText: '留在今天', type: 'warning',
+        failureHint: '到期提醒确认未能打开，请重试' },
+    )) return
   }
   busyId.value = task.id
   const idx = working.value.findIndex(t => t.id === task.id)

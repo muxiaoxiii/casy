@@ -70,15 +70,54 @@ pub struct SearchTaskDto {
     pub start_bucket: Option<String>,
 }
 
+/// 由有效截止日推导 `is_overdue` / `due_soon`。
+///
+/// 这两列建表时是 `DEFAULT 0`，而**从来没有任何一条命令计算过它们**：
+/// 全仓库对这两个名字的引用只有 schema 的建表语句、下面 `row_to_task_dto` 的读取，
+/// 以及 `restore_task` 按快照回写。于是：
+///
+/// - `TaskRow.vue` 的 `'due-soon': task.dueSoon === 1`（警告色左边框）
+///   对任何任务都不会亮——一个设计好的视觉提示永久失效；
+/// - `stores/tasks.ts` 的 `taskStats.overdue`（按 `isOverdue === 1` 计数）恒为 0。
+///
+/// `CaseDetailView` 自己在前端算，所以没被带坏；只有这两个消费方是死的。
+///
+/// 选择在 DTO 里**派生**而不是另加一个"重算缓存放置"的任务：
+/// 这两个值完全由 (有效截止日, 今天) 决定，存成列只会引入
+/// "昨天算的今天过期"和"没有写入方"两个问题，派生永远与 today 一致。
+/// 判定口径与前端 `isTaskDueSoon`（0..=3 天，含今天）逐条对齐。
+fn due_flags(effective_due: Option<&str>, today: &str) -> (i32, i32) {
+    let (Some(due), Some(today_date)) = (
+        effective_due.and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()),
+        chrono::NaiveDate::parse_from_str(today, "%Y-%m-%d").ok(),
+    ) else {
+        // 脏数据（'2026/09/25' 之类）不当成逾期——前端本来也把它判成 null
+        return (0, 0);
+    };
+    let days = (due - today_date).num_days();
+    let is_overdue = i32::from(days < 0);
+    let due_soon = i32::from((0..=3).contains(&days));
+    (is_overdue, due_soon)
+}
+
 /// 将 tasks 表一行映射为 TaskDto（list_tasks / restore_task 共用，保持字段契约一致）
-fn row_to_task_dto(row: &rusqlite::Row) -> rusqlite::Result<TaskDto> {
+///
+/// `today` 由调用方传入并每行复用：这个函数每行都会被调一次，
+/// 在函数体内调 `db::today()` 等于每行读一次时钟。
+fn row_to_task_dto(row: &rusqlite::Row, today: &str) -> rusqlite::Result<TaskDto> {
+    // 有效截止日：due_date 非空即用它，否则回退旧列 deadline。
+    // 提出来算一次，因为 deadline / due_date / 两个派生标志都要用它。
+    let effective_due: Option<String> = row
+        .get::<_, Option<String>>("due_date")?
+        .filter(|v| !v.is_empty())
+        .or(row.get::<_, Option<String>>("deadline")?);
     Ok(TaskDto {
         id: row.get::<_, String>("id")?,
         case_id: row.get::<_, Option<String>>("case_id")?,
         task_name: row.get::<_, String>("task_name")?,
         description: row.get::<_, Option<String>>("description")?,
         created_date: row.get::<_, String>("created_date")?,
-        deadline: row.get::<_, Option<String>>("due_date")?.filter(|v| !v.is_empty()).or(row.get::<_, Option<String>>("deadline")?),
+        deadline: effective_due.clone(),
         priority: row.get::<_, Option<String>>("priority")?,
         completed: row.get::<_, i32>("completed")?,
         assignee: row.get::<_, Option<String>>("assignee")?,
@@ -91,7 +130,7 @@ fn row_to_task_dto(row: &rusqlite::Row) -> rusqlite::Result<TaskDto> {
         planned_end_date: row.get("planned_end_date")?,
         plan_revision: row.get("plan_revision")?,
         start_date: row.get::<_, Option<String>>("start_date")?,
-        due_date: row.get::<_, Option<String>>("due_date")?.filter(|v| !v.is_empty()).or(row.get::<_, Option<String>>("deadline")?),
+        due_date: effective_due.clone(),
         due_time: row.get::<_, Option<String>>("due_time")?,
         time_block: row.get::<_, Option<String>>("time_block")?,
         waiting_for: row.get::<_, Option<String>>("waiting_for")?,
@@ -107,8 +146,9 @@ fn row_to_task_dto(row: &rusqlite::Row) -> rusqlite::Result<TaskDto> {
         today_index: row.get::<_, Option<i32>>("today_index")?.unwrap_or(0),
         estimated_minutes: row.get::<_, Option<i32>>("estimated_minutes")?,
         actual_minutes: row.get::<_, Option<i32>>("actual_minutes")?,
-        is_overdue: row.get::<_, Option<i32>>("is_overdue")?.unwrap_or(0),
-        due_soon: row.get::<_, Option<i32>>("due_soon")?.unwrap_or(0),
+        // 派生而不是读列：这两列没有写入方，读出来恒为 0（见 due_flags 的说明）
+        is_overdue: due_flags(effective_due.as_deref(), today).0,
+        due_soon: due_flags(effective_due.as_deref(), today).1,
         last_review_date: row.get::<_, Option<String>>("last_review_date")?,
         next_review_date: row.get::<_, Option<String>>("next_review_date")?,
         area_id: row.get::<_, Option<String>>("area_id")?,
@@ -129,7 +169,7 @@ fn load_task_row(conn: &rusqlite::Connection, id: &str) -> anyhow::Result<TaskDt
     conn.query_row(
         &format!("{TASK_PROJECTION} WHERE id = ?1"),
         rusqlite::params![id],
-        row_to_task_dto,
+        |row| row_to_task_dto(row, &db::today()),
     )
     .map_err(|e| anyhow::anyhow!("读取还原任务失败 {}: {}", id, e))
 }
@@ -143,6 +183,9 @@ pub async fn list_tasks(filter: Option<TaskFilter>) -> Result<Vec<TaskDto>, Stri
         let mut sql = format!("{TASK_PROJECTION} WHERE deleted_at IS NULL");
         let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
         let mut idx = 1;
+        // 今天取一次，下面每行派生 is_overdue / due_soon 时复用（不要每行读时钟）。
+        // 与 SQL 里的 date('now','localtime') 同源：都是本地日期。
+        let today = db::today();
 
         if let Some(f) = &filter {
             if let Some(completed) = f.completed {
@@ -202,7 +245,7 @@ pub async fn list_tasks(filter: Option<TaskFilter>) -> Result<Vec<TaskDto>, Stri
         let mut stmt = conn.prepare(&sql)?;
         let param_refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
         let tasks: Vec<TaskDto> = stmt
-            .query_map(param_refs.as_slice(), row_to_task_dto)?
+            .query_map(param_refs.as_slice(), |row| row_to_task_dto(row, &today))?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         Ok(tasks)
@@ -315,20 +358,26 @@ pub(super) fn create_task_in_transaction(conn: &rusqlite::Connection, data: serd
                 data["waitingFor"].as_str(),
                 data["followUpDate"].as_str(),
                 data["context"].as_str(),
-                data["flagged"].as_i64().unwrap_or(0),
+                create_i32(&data["flagged"], "flagged").map_err(anyhow::Error::msg)?,
                 sequential,
                 blocked,
                 sequence_order,
                 data["startBucket"].as_str().unwrap_or("anytime"),
-                data["todayIndex"].as_i64().unwrap_or(0),
-                data["estimatedMinutes"].as_i64(),
+                create_i32(&data["todayIndex"], "todayIndex").map_err(anyhow::Error::msg)?,
+                // Option<i32>：None 走 NULL。同样要过范围校验，否则越界值存下去
+                // 会让此后每次 list_tasks 在读这一列时失败。
+                data["estimatedMinutes"]
+                    .as_i64()
+                    .map(|n| create_i32(&serde_json::json!(n), "estimatedMinutes"))
+                    .transpose()
+                    .map_err(anyhow::Error::msg)?,
                 data["areaId"].as_str(),
                 data["nextReviewDate"].as_str(), // A1-7：仅显式设置才写入
                 now,
                 // A1-4/A1-5
                 parent_id,
                 data["recurrenceRule"].as_str(),
-                data["isFocus"].as_i64().unwrap_or(0),
+                create_i32(&data["isFocus"], "isFocus").map_err(anyhow::Error::msg)?,
                 data["deferUntil"].as_str(),
                 data["timeBlock"].as_str(),
                 data["knowledgeId"].as_str(),
@@ -348,14 +397,21 @@ pub(super) fn create_task_in_transaction(conn: &rusqlite::Connection, data: serd
 
         // 设置即交接（设计哲学 §11.2）：任务带截止日期 + 日历同步启用 → 立即同步提醒到外部日历
         if let Some(due) = data["dueDate"].as_str().or(data["deadline"].as_str()) {
-            let _ = crate::commands::reminder::sync_task_reminder_calendar(
+            // 同步失败不能静默：任务本身已经提交成功、界面也弹了"已创建"，
+            // 但"设置即交接"这条承诺没兑现，日志里一个字的痕迹都不留，
+            // 用户只会发现外部日历里始终没有这个提醒，且无从判断是没配同步
+            // 还是同步报错。同文件的 cancel_task_reminders 一直是 log::warn!，
+            // 这里对齐同一惯例。
+            if let Err(error) = crate::commands::reminder::sync_task_reminder_calendar(
                 conn,
                 &id,
                 due,
                 data["dueTime"].as_str(),
                 data["taskName"].as_str().unwrap_or(""),
                 data["caseId"].as_str(),
-            );
+            ) {
+                log::warn!("同步任务提醒到日历失败 ({id}): {error}");
+            }
         }
 
         Ok(serde_json::json!({ "id": id }))
@@ -433,6 +489,10 @@ pub async fn delete_task(
             &serde_json::json!({ "id": id }),
         )?;
         // 软删除（v24）：UPDATE deleted_at 而非 DELETE。行保留，关联提醒/事件/子项不被级联删除。
+        //
+        // 但 `entity_asset_links` 没有任务外键（entity_id 同时指向任务/日程/案件文件/
+        // 知识），软删不会清理它。删链接不删资产：同一张截图可能还挂在日程和知识条目上。
+        super::inbox_exports::unlink_entity(&conn, "task", &id)?;
         let now = db::now_local();
         let rows = conn.execute(
             "UPDATE tasks SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
@@ -807,6 +867,26 @@ where
     }
 }
 
+/// create 路径的整数读取：越界**立即报错**，而不是让坏值进库。
+///
+/// 原实现是 `data["x"].as_i64().unwrap_or(0)` 直接绑进 INTEGER 列。
+/// SQLite 的 INTEGER 是 64 位，所以 `todayIndex: 3000000000` 会被愉快地存下去；
+/// 但 `row_to_task_dto` 读它用的是 `row.get::<_, Option<i32>>("today_index")`，
+/// 一旦越界就返回 Err —— 于是**此后每一次 list_tasks 都对整个数据库失败**。
+/// 一次坏写入把整个任务列表永久毒死，而报错信息完全不指向真正的原因。
+///
+/// update 路径早就用下面的 `deserialize_patch_i32` 做了 `i32::try_from` 校验，
+/// create 路径一直是裸绑。这个函数把两条路径的口径补齐。
+fn create_i32(value: &serde_json::Value, field: &str) -> Result<i32, String> {
+    let Some(n) = value.as_i64() else { return Ok(0) };
+    i32::try_from(n).map_err(|_| {
+        crate::error_code::err(
+            crate::error_code::codes::TASK_INVALID_STATE,
+            format!("{field} 超出整数范围：{n}"),
+        )
+    })
+}
+
 fn deserialize_patch_i32<'de, D>(deserializer: D) -> Result<PatchField<i32>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -943,19 +1023,26 @@ impl UpdateTaskPatch {
         }
 
         if let PatchField::Value(p) = &self.priority {
-            let valid = [
-                "urgent_important",
-                "urgent_not_important",
-                "not_urgent_important",
-                "not_urgent_not_important",
-                "urgent",
-                "important",
-                "normal",
-                "low",
-                "high",
-            ];
+            // 白名单必须和 DB 的 CHECK 约束是同一个集合。
+            //
+            // 原来是 9 个值，而 `tasks.priority` 的 CHECK 只认 4 个
+            // （src-tauri/src/db/schema.rs:222）：
+            //   urgent_important / important / urgent / normal / NULL
+            // 于是 high / low / urgent_not_important / not_urgent_important /
+            // not_urgent_not_important 五个值能过这里的校验，然后在
+            // UPDATE 时撞 SQLite CHECK，用户看到的是
+            // `CHECK constraint failed: priority` 这种英文 DB 原文。
+            //
+            // 收成 4 个：错误在离用户最近的地方变成一句人能看懂的话，
+            // 而且前端本来也只有这三个非空值在用
+            // （src/modules/tasks/utils/taskForm.ts:48、
+            //   src/modules/cases/views/CaseListView.vue 的优先级下拉）。
+            let valid = ["urgent_important", "important", "urgent", "normal"];
             if !valid.contains(&p.as_str()) {
-                return Err(anyhow::anyhow!("Invalid priority '{}'", p));
+                return Err(anyhow::anyhow!(
+                    "Invalid priority '{}'（合法值：urgent_important / important / urgent / normal）",
+                    p
+                ));
             }
         }
 
@@ -1218,9 +1305,13 @@ pub async fn update_task(data: serde_json::Value) -> Result<(), String> {
             let task = load_task_row(&conn, &patch.id)?;
             if task.completed == 0 {
                 if let Some(due) = task.due_date.as_deref().or(task.deadline.as_deref()) {
-                    let _ = crate::commands::reminder::sync_task_reminder_calendar(
+                    // 同上：日历联动失败要留痕，不能 let _ 掉（任务已提交、界面已报成功，
+                    // 不留日志的话"设置即交接"悄悄没兑现，用户无从判断）
+                    if let Err(error) = crate::commands::reminder::sync_task_reminder_calendar(
                         &conn, &patch.id, due, task.due_time.as_deref(), &task.task_name, task.case_id.as_deref(),
-                    );
+                    ) {
+                        log::warn!("同步任务提醒到日历失败 ({}): {error}", patch.id);
+                    }
                 } else {
                     cancelled.push(patch.id.clone());
                 }
@@ -1440,22 +1531,58 @@ pub async fn apply_task_template(
         let conn = db::open_db()?;
         let now = db::now_local();
 
-        // 读取模板
-        let tasks_json: String = conn.query_row(
-            "SELECT tasks_json FROM task_templates WHERE id = ?1 AND enabled = 1",
-            rusqlite::params![template_id],
-            |row| row.get(0),
+        // 读取模板。query_row 的 `?` 会把 rusqlite 的 QueryReturnedNoRows 原样抛上去，
+        // 用户看到的是 `apply_task_template 失败: Query returned no rows`——
+        // 既不知道是"模板不存在"还是"模板被停用"，也无法据此做任何动作。
+        // 与 tasks / cases 各命令的 error_code 归因方式对齐。
+        let tasks_json: String = conn
+            .query_row(
+                "SELECT tasks_json FROM task_templates WHERE id = ?1 AND enabled = 1",
+                rusqlite::params![template_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => anyhow::anyhow!(crate::error_code::err(
+                    crate::error_code::codes::TASK_NOT_FOUND,
+                    format!("任务模板不存在或已停用：{template_id}"),
+                )),
+                other => anyhow::anyhow!(other.to_string()),
+            })?;
+
+        let items: Vec<TaskTemplateItem> = serde_json::from_str(&tasks_json).map_err(|error| {
+            anyhow::anyhow!(crate::error_code::err(
+                crate::error_code::codes::TASK_INVALID_STATE,
+                format!("任务模板内容解析失败：{error}"),
+            ))
+        })?;
+
+        let trigger_dt = chrono::NaiveDate::parse_from_str(&trigger_date, "%Y-%m-%d").map_err(
+            |error| {
+                anyhow::anyhow!(crate::error_code::err(
+                    crate::error_code::codes::TASK_INVALID_STATE,
+                    format!("触发日期格式应为 YYYY-MM-DD：{error}"),
+                ))
+            },
         )?;
-
-        let items: Vec<TaskTemplateItem> =
-            serde_json::from_str(&tasks_json)?;
-
-        let trigger_dt = chrono::NaiveDate::parse_from_str(&trigger_date, "%Y-%m-%d")
-            ?;
 
         let mut created = Vec::new();
 
         for item in &items {
+            // days_before 必须校验。`chrono::Duration::days` 对越界值是 **panic**
+            // （TimeDelta::try_days 失败就 expect），`NaiveDate - TimeDelta` 越界同样 panic。
+            // 而 create_task_template 把 tasksJson 原样 to_string() 存库、一个字节都不校验，
+            // 所以一个畸形/huge 的 days_before 能一路活到这里的 spawn_blocking 里才炸，
+            // 用户看到的是一个说不清的 join error，而不是"模板第 N 项天数不合法"。
+            // 负值也要挡：它会让截止日落在触发日之后，语义上说不通（"提前 N 天"）。
+            if !(0..=3650).contains(&item.days_before) {
+                return Err(anyhow::anyhow!(crate::error_code::err(
+                    crate::error_code::codes::TASK_INVALID_STATE,
+                    format!(
+                        "模板项「{}」的 days_before={} 不合法（需在 0..=3650 之间）",
+                        item.title, item.days_before
+                    ),
+                )));
+            }
             let id = db::new_id();
             let deadline_dt = trigger_dt - chrono::Duration::days(item.days_before);
             let deadline = deadline_dt.format("%Y-%m-%d").to_string();
@@ -1498,11 +1625,18 @@ pub async fn search_tasks(query: String) -> Result<Vec<SearchTaskDto>, String> {
         if q.is_empty() {
             return Ok(Vec::new());
         }
-        let like = format!("%{}%", q.replace('%', ""));
+        // LIKE 的通配符要一并转义。原实现只 `replace('%', "")` 把 % 删掉，
+        // 却漏了 `_`——而 `_` 在 SQLite LIKE 里是**单个字符的任意匹配**，
+        // 且没有 ESCAPE 子句时无法用反斜杠转义。
+        // 后果：搜 "a_b" 会命中 "axb"、"a1b"，结果集比查询词宽，
+        // 用户看到一条和关键词并不匹配的任务，且无法理解为什么。
+        // （删 % 本身也是个别扭的取舍：搜 "%" 变成空串匹配全部，见下。）
+        let escaped = q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        let like = format!("%{escaped}%");
         let mut stmt = conn.prepare(
             "SELECT id, task_name, COALESCE(NULLIF(due_date,''),deadline) AS due_date, completed, start_bucket
              FROM tasks
-             WHERE task_name LIKE ?1 AND deleted_at IS NULL
+             WHERE task_name LIKE ?1 ESCAPE '\\' AND deleted_at IS NULL
              ORDER BY completed ASC,
                       CASE WHEN due_date IS NULL THEN 1 ELSE 0 END,
                       due_date ASC
@@ -1532,6 +1666,28 @@ use super::task_lifecycle::next_occurrence;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // is_overdue / due_soon 这两个列从建表起就没有任何写入方（全仓库只有 schema 的
+    // DEFAULT 0、row_to_task_dto 的读取、restore_task 的快照回写），
+    // 于是 TaskRow 的 "due-soon" 警告样式对任何任务都不会亮。
+    // 现在改为在 DTO 里派生；这三个用例钉住口径，防的是"又退回去读列"。
+    #[test]
+    fn due_flags_are_derived_from_the_effective_due_date() {
+        let today = "2026-11-14";
+        // 已逾期（含很久以前）
+        assert_eq!(due_flags(Some("2026-11-13"), today), (1, 0));
+        assert_eq!(due_flags(Some("2026-01-01"), today), (1, 0));
+        // 今天到期：不算逾期，算"即将到期"（与前端 isTaskDueSoon 的 0..=3 对齐）
+        assert_eq!(due_flags(Some("2026-11-14"), today), (0, 1));
+        assert_eq!(due_flags(Some("2026-11-17"), today), (0, 1));
+        // 第 4 天起既不是逾期也不是即将到期
+        assert_eq!(due_flags(Some("2026-11-18"), today), (0, 0));
+        // 没有截止日 / 脏数据：两个标志都是 0，不把脏数据说成逾期
+        assert_eq!(due_flags(None, today), (0, 0));
+        assert_eq!(due_flags(Some(""), today), (0, 0));
+        assert_eq!(due_flags(Some("2026/11/13"), today), (0, 0));
+        assert_eq!(due_flags(Some("not-a-date"), today), (0, 0));
+    }
 
     #[test]
     fn test_next_occurrence_rules() {
@@ -2112,5 +2268,47 @@ mod hearing_date_tests {
         for input in ["2026-09-17garbage", "2026-09-17 99:99", "错误日期"] {
             assert!(super::parse_hearing_date(input).is_err());
         }
+    }
+}
+
+#[cfg(test)]
+mod priority_vocabulary_tests {
+    use super::*;
+
+    fn patch(priority: &str) -> UpdateTaskPatch {
+        // UpdateTaskPatch 的 id 是必填（deserialize_patch_string 不兜缺失键）
+        serde_json::from_value(serde_json::json!({ "id": "t1", "priority": priority })).unwrap()
+    }
+
+    /// 白名单必须和 DB 的 CHECK 约束是同一个集合。
+    ///
+    /// 原来是 9 个值，而 `tasks.priority` 的 CHECK 只认 4 个
+    /// （src-tauri/src/db/schema.rs:222）。于是 high / low /
+    /// urgent_not_important / not_urgent_important / not_urgent_not_important
+    /// 能过 validate，然后在 UPDATE 时撞 SQLite CHECK，用户看到的是
+    /// `CHECK constraint failed: priority` 这种英文 DB 原文。
+    ///
+    /// 症状链：CaseListView 的优先级下拉默认选中 'medium'（Rust 也不认），
+    /// 另两个选项里 'high' 过 Rust 撞 DB——三个选项只有一个能用。
+    #[test]
+    fn only_the_db_legal_priorities_pass_validation() {
+        for ok in ["urgent_important", "important", "urgent", "normal"] {
+            patch(ok).validate().unwrap_or_else(|e| panic!("{ok} 应该合法：{e}"));
+        }
+        for bad in ["medium", "high", "low", "urgent_not_important", "not_urgent_important", "not_urgent_not_important", "", "Medium"] {
+            let err = patch(bad).validate().unwrap_err();
+            assert!(
+                err.to_string().contains("Invalid priority"),
+                "{bad} 应该被拒绝，实际错误：{err}"
+            );
+        }
+    }
+
+    /// 拒绝信息要能告诉用户合法值是什么，而不是一句光秃秃的 Invalid priority。
+    #[test]
+    fn the_rejection_names_the_legal_values() {
+        let err = patch("medium").validate().unwrap_err().to_string();
+        assert!(err.contains("urgent_important"), "错误应列出合法值：{err}");
+        assert!(err.contains("normal"), "错误应列出合法值：{err}");
     }
 }

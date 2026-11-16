@@ -204,9 +204,10 @@ pub async fn detect_relations(case_id: String) -> Result<Vec<CaseRelation>, Stri
                     if !case_no.is_empty() {
                         let base_no = extract_base_case_no(case_no);
                         let mut stmt = conn.prepare(
-                            "SELECT id FROM cases WHERE case_no LIKE ?1 AND id != ?2 AND case_level = '一审'"
+                            "SELECT id FROM cases WHERE case_no LIKE ?1 ESCAPE '\\' AND id != ?2 AND case_level = '一审'"
                         )?;
-                        let pattern = format!("%{}%", base_no);
+                        // 案号里出现 % 或 _ 时会通配出一堆不相关的一审案，进而写出错误的关系行
+                        let pattern = super::like_pattern(&base_no);
                         let ids: Vec<String> = stmt
                             .query_map(params![pattern, case_id], |row| row.get(0))?
                             .collect::<rusqlite::Result<_>>()?;

@@ -6,7 +6,7 @@
  * - 行：原文件名 → 建议新名（提取 chip 可视化依据），可单行编辑覆盖
  * - 应用：单条 / 全部批量（后端磁盘+DB 同步，冲突自动去重）
  */
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { ArrowRight, Check, Close } from '../../../shared/icons'
 import { casyContext } from '../../../core/plugin/context'
@@ -77,12 +77,20 @@ function suggest(orig: string): { name: string; chips: string[] } {
   return { name, chips }
 }
 
-onMounted(() => {
+function rebuildRows() {
   rows.value = props.files.map(f => {
     const s = suggest(f.fileName)
     return { id: f.id, orig: f.fileName, suggested: s.name, chips: s.chips, edited: null, done: false }
   })
-})
+}
+
+onMounted(rebuildRows)
+
+// props.files 变化必须重建行。原来是 onMounted 里一次性 map 完就不再管，
+// 而父组件在"全部应用"后会重新 load() → visibleFiles 整个换掉，
+// 工作台里却还是旧的那批：新加入的文件不在列表里，已删掉的文件带着旧原名
+// 赖着不走，直到用户把"智能重命名"关掉再打开。
+watch(() => props.files, rebuildRows, { deep: true })
 
 const pendingRows = computed(() => rows.value.filter(r => !r.done && currentName(r) && currentName(r) !== r.orig))
 const doneCount = computed(() => rows.value.filter(r => r.done).length)
@@ -106,6 +114,11 @@ async function applyRow(r: Row) {
     if (!result.ok) return ElMessage.error(result.error || '重命名失败')
     acceptOutcomes(result.data || [])
     emit('applied')
+  } catch (error) {
+    // 修前只有 finally 没有 catch：applyRenames 抛出去时 applying 被重置，
+    // 但没有任何提示、acceptOutcomes 和 emit('applied') 都不跑——
+    // 那一行安安静静留在"待应用"里，用户以为点了没生效。
+    ElMessage.error(error instanceof Error ? error.message : '重命名失败')
   } finally {
     applying.value = false
   }
@@ -141,6 +154,9 @@ async function applyAll() {
     } else {
       ElMessage.error(result.error || '批量应用失败')
     }
+  } catch (error) {
+    // 同上：修前没有 catch
+    ElMessage.error(error instanceof Error ? error.message : '批量应用失败')
   } finally {
     applying.value = false
   }
@@ -201,12 +217,17 @@ async function applyAll() {
         </div>
       </div>
 
+      <!-- 修前 description 让用户"切回文件列表"，但空态没有 actionText/@action，
+           这句话只能靠用户自己去找关闭按钮。EmptyState.vue 的契约写明：
+           "用户此刻能做的下一件事"存在时必须有 actionText + @action。 -->
       <EmptyState
         v-if="!rows.length"
         type="custom"
         title="此目录没有可重命名的登记文件"
         description="切回文件列表确认目录选择，或先导入文件。"
+        action-text="返回文件列表"
         compact
+        @action="emit('close')"
       />
     </div>
 
@@ -277,15 +298,22 @@ async function applyAll() {
   color: var(--c-text-secondary); padding: 2px;
   display: inline-flex; align-items: center;
 }
+/* 修前没有 transition 也没有 :active：这一排小按钮的颜色瞬闪，
+   而同文件的 .rename-row 和 .rr-arrow 都有动效。 */
+.mini-btn { transition: color var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out); }
 .mini-btn:hover { color: var(--c-text); }
-.v { font-size: 12px; color: var(--c-text-regular); font-family: var(--font-mono); }
+.mini-btn:active { transform: scale(0.92); }
+/* 修前 .v 和 .extract-chip 都没有 min-width:0/overflow 三连（.rr-orig .v 有）：
+   一个长的新文件名会把 .rr-new（flex 1.2）和 chip 行撑破。 */
+.v { font-size: 12px; color: var(--c-text-regular); font-family: var(--font-mono); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.extract-chip { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .done-text { color: var(--c-success); font-weight: 600; }
 .rr-ops { flex-shrink: 0; }
 .rr-badge {
   font-size: 9.5px; height: 16px; padding: 0 6px; border-radius: 999px;
   display: inline-flex; align-items: center; font-weight: 600;
 }
-.rr-badge.ai { background: var(--c-primary); color: #fff; }
+.rr-badge.ai { background: var(--c-primary); color: var(--c-primary-contrast); }
 
 .rename-footer {
   padding-top: 12px; border-top: 1px solid var(--c-border); margin-top: 4px;

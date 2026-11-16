@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { ref, onMounted, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { Plus, Right, Grid } from '../../../shared/icons'
 import { tauriCall } from '../../../core/tauriBridge'
+import { promptAction } from '../../../shared/composables/useConfirmAction'
 import type { WhiteboardDto } from '../types'
 import EmptyState from '../../../shared/components/EmptyState.vue'
 
@@ -46,21 +47,18 @@ function openBoard(board?: WhiteboardDto) {
 
 async function quickCreate() {
   const idCase = props.caseId
-  let name = ''
-  try {
-    const res = await ElMessageBox.prompt('请输入白板名称', '新建白板', {
-      confirmButtonText: '创建',
-      cancelButtonText: '取消',
-      inputPlaceholder: '例如：争议焦点梳理',
-      inputValidator: (v: string) => (v && v.trim() ? true : '名称不能为空'),
-    })
-    name = res.value.trim()
-  } catch {
-    return
-  }
-  if(idCase!==props.caseId)return
+  // 原来是 try{ await ElMessageBox.prompt(...) }catch{ return }：
+  // 输入框没能打开时同样静默，用户点了"新建"什么都没发生。
+  const name = await promptAction('请输入白板名称', '新建白板', {
+    confirmButtonText: '创建',
+    cancelButtonText: '取消',
+    inputPlaceholder: '例如：争议焦点梳理',
+    inputValidator: (v: string) => (v && v.trim() ? true : '名称不能为空'),
+    failureHint: '新建输入框未能打开，请重试',
+  })
+  if (!name || idCase !== props.caseId) return
   const id = await tauriCall('create_whiteboard', { caseId: idCase, name })
-  if(idCase!==props.caseId)return
+  if (idCase !== props.caseId) return
   if (!id) return
   ElMessage.success('白板已创建')
   await reload()

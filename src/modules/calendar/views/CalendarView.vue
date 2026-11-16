@@ -9,6 +9,7 @@ import TimeGrid from '../components/TimeGrid.vue'
 import ScheduleOverviewPanel from '../components/ScheduleOverviewPanel.vue'
 import DeadlineEnginePanel from '../components/DeadlineEnginePanel.vue'
 import EmptyState from '../../../shared/components/EmptyState.vue'
+import EntityAssetLinks from '../../../shared/components/EntityAssetLinks.vue'
 import DeadlineChip from '../../../shared/ui/DeadlineChip.vue'
 import SkeletonCard from '../../../shared/components/SkeletonCard.vue'
 import { timeString } from '../parseCalendarCapture'
@@ -104,8 +105,14 @@ const loading = ref(false)
 const eventError = ref('')
 let eventRequest = 0
 
-// 视图切换: 'timeline' | 'month' | 'week' | 'day' | 'forecast'
-const activeView = ref(['year', 'timeline', 'month', 'week', 'day', 'forecast'].includes(route.query.view) ? route.query.view : 'month')
+// 视图切换: 'day' | 'agenda' | 'week' | 'month' | 'year' | 'timeline' | 'forecast'
+//
+// 白名单原先漏了 'agenda'：议程按钮在界面里存在，但 `?view=agenda` 深链会被
+// 静默判成非法值回落到月视图——用户在议程里刷新或分享链接就跳回月视图，
+// 且没有任何提示。视图清单只准在这里定义一次，viewOptions 与 URL 校验都读它。
+const CALENDAR_VIEWS = ['day', 'agenda', 'week', 'month', 'year', 'timeline', 'forecast']
+const isCalendarView = value => typeof value === 'string' && CALENDAR_VIEWS.includes(value)
+const activeView = ref(isCalendarView(route.query.view) ? route.query.view : 'month')
 
 // Forecast 预测视图筛选: 'all' | 'risk_only' | 'free_only'
 const forecastFilter = ref('all')
@@ -120,6 +127,10 @@ const activeDaySummary = ref(null)
 
 // 事项编辑详情弹窗
 const showEditDialog = ref(false)
+/** 编辑弹窗的保存/删除进行中：连点会发出重复写入，见 saveEditingItem 注释 */
+const editingBusy = ref(false)
+/** 正在切换完成状态的 task id 集合，见 toggleTask 注释 */
+const togglingTaskIds = ref(new Set())
 /** H7 期限预警面板 */
 const showDeadlinePanel = ref(false)
 const deadlinePanelLoading = ref(false)
@@ -131,18 +142,28 @@ const showScheduleOverview = ref(false)
 const showDeadlineEngine = ref(false)
 
 const LEVEL_ORDER = ['R1', 'R2', 'R3', 'R4', 'review']
+/** 月矩阵每格最多画几条事项，超出用 "+N" 收口（见 monthGridDays）。 */
+const MONTH_CELL_MAX_ITEMS = 2
+
 const LEVEL_LABELS = { R1: '立即行动', R2: '临近', R3: '等待', R4: '完成', review: '待核对' }
 
 async function loadDeadlinePanel() {
   deadlinePanelLoading.value = true
   deadlinePanelError.value = ''
-  const result = await casyContext.calendar.deadlineWarningsWithLevels()
-  deadlinePanelLoading.value = false
-  if (result.ok && Array.isArray(result.data)) {
-    deadlinePanelItems.value = result.data
-  } else {
+  try {
+    const result = await casyContext.calendar.deadlineWarningsWithLevels()
+    if (result.ok && Array.isArray(result.data)) {
+      deadlinePanelItems.value = result.data
+    } else {
+      deadlinePanelItems.value = []
+      deadlinePanelError.value = result.error || '期限预警读取失败'
+    }
+  } catch (e) {
+    // 没有 try/finally 时 IPC 桥一抛，loading 永久钉在 true——面板永远转圈
     deadlinePanelItems.value = []
-    deadlinePanelError.value = result.error || '期限预警读取失败'
+    deadlinePanelError.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    deadlinePanelLoading.value = false
   }
 }
 
@@ -210,6 +231,21 @@ function onDragOver(e) {
   if (e.dataTransfer) {
     e.dataTransfer.dropEffect = 'move'
   }
+}
+
+/**
+ * dragleave 的门闩。
+ *
+ * `dragleave` 是会冒泡的：指针从日格移到它自己内部的任何子元素（胶囊、缎带、
+ * HolidayBadges）都会触发一次，于是"指针还压在落点上、高亮却消失了"。
+ * 判据是 `relatedTarget`（指针要去向的那个元素）是否还在当前节点里面——
+ * 在里面就什么都不做，真正离开才清。`relatedTarget` 为 null（离开窗口）时按离开处理。
+ */
+function leaveDropTarget(event, clear) {
+  const next = event.relatedTarget
+  const current = event.currentTarget
+  if (next && current && next instanceof Node && current.contains(next)) return
+  clear()
 }
 
 function onDragEnd() {
@@ -283,7 +319,9 @@ async function onDropOnDay(e, targetDate) {
   if (!task && e.dataTransfer) { try { task = JSON.parse(e.dataTransfer.getData('application/json')) } catch { return } }
   if(task?.type==='event') {
     const event=events.value.find(e=>e.id===task.id && e.type==='event')
-    if(!event)return
+    // 拖的是个日程但列表里找不到：说明它刚被别处删了/改类型了。静默 return 的话
+    // 用户看到的是"拖过去了，什么都没发生"。
+    if(!event){ onDragEnd(); return ElMessage.warning('这条日程已经不在当前列表里，请刷新后重试') }
     const previous={ eventDate: event.eventDate || event.date, startTime: event.startTime || null }
     const result=await casyContext.calendar.moveEvent(event.id,formatDate(targetDate),event.startTime || null)
     if(!result.ok)return ElMessage.error(result.error || '日程移动失败')
@@ -295,7 +333,8 @@ async function onDropOnDay(e, targetDate) {
     })
     return
   }
-  if (!task?.id || !tasks.value.some(t => t.id === task.id)) return
+  // 同上：拖了个列表里没有的任务，不能一声不响地放过
+  if (!task?.id || !tasks.value.some(t => t.id === task.id)) { onDragEnd(); return ElMessage.warning('这条任务已经不在当前列表里，请刷新后重试') }
   if (hasIndependentPlan(task)) { onDragEnd(); activeView.value = 'forecast'; forecastMode.value = 'gantt'; return ElMessage.info('此任务已有独立计划，请在甘特图中调整并确认日期') }
   const date = formatDate(targetDate)
   const patch = dragAction.value === 'extend'
@@ -322,7 +361,9 @@ async function onDropToHoldingTank(e) {
       task = JSON.parse(e.dataTransfer.getData('application/json'))
     } catch {}
   }
-  if (!task || task.type==='event') return
+  // 拖日程进 Holding Tank：这里只收任务。原来静默 return，用户看着日程飞进池子然后消失。
+  if (!task) return
+  if (task.type==='event') { onDragEnd(); return ElMessage.info('Holding Tank 只放未排期的任务；日程请直接拖到某一天上移动') }
   if (hasIndependentPlan(task)) { onDragEnd(); activeView.value = 'forecast'; forecastMode.value = 'gantt'; return ElMessage.info('请在甘特图中取消此任务的独立计划') }
 
   const res = await casyContext.tasks.update({
@@ -407,11 +448,34 @@ function applyDuration(minutes) {
   const base = item.startTime || '09:00'
   const [h, m] = base.split(':').map(Number)
   const total = (h || 0) * 60 + (m || 0) + minutes
-  const endH = String(Math.floor(total / 60) % 24).padStart(2, '0')
+  // 原先 `Math.floor(total / 60) % 24`：跨过午夜时结束时间会绕回凌晨，
+  // 22:00 选 4 小时得到 02:00，看上去比开始时间还早。日程是按"日期+时间"存的，
+  // 跨午夜就该顺延到下一天：日期 +1，结束时间留当日余量。
+  const daysOver = Math.floor(total / 1440)
+  // **日程不能跨午夜。** `calendar_events` 只有一个 `event_date` 列，
+  // 后端 `calendar_events.rs:88` 的 `ensure!(end > start)` 比的是字符串时间——
+  // 于是 23:00 选"2小时"会产出 `startTime 23:00 / endTime 01:00 / eventDate 次日`，
+  // 保存时报一句"结束时间必须晚于开始时间"。用户什么都没动过时间，看到这句完全无从下手。
+  // 任务有独立的 startDate/dueDate 两列，跨午夜是能表达的，所以只拦日程。
+  if (daysOver > 0 && item.type === 'event') {
+    ElMessage.warning('日程不能跨过午夜：请把开始时间改早一点，或改用任务来安排跨天工作')
+    return
+  }
+  const endH = String(Math.floor(total / 60) - daysOver * 24).padStart(2, '0')
   const endM = String(total % 60).padStart(2, '0')
   item.startTime = base
   item.endTime = `${endH}:${endM}`
   item.allDay = false
+  if (daysOver > 0) {
+    const dayKey = item.dueDate || item.startDate
+    const next = dayKey ? new Date(`${dayKey}T00:00:00`) : null
+    if (next && !Number.isNaN(next.getTime())) {
+      next.setDate(next.getDate() + daysOver)
+      const shifted = `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, '0')}-${String(next.getDate()).padStart(2, '0')}`
+      if (item.dueDate) item.dueDate = shifted
+      else item.startDate = shifted
+    }
+  }
 }
 
 // 保存编辑 (真实写入数据库)
@@ -421,7 +485,18 @@ async function saveEditingItem() {
     ElMessage.warning('请输入标题')
     return
   }
+  // 保存中再点一次「保存」会发出两条 create/update：第一条成功后第二条要么
+  // 报"记录不存在"，要么把同一个事项写两遍。用 busy 直接把按钮挡掉。
+  if (editingBusy.value) return
+  editingBusy.value = true
+  try {
+    await persistEditingItem(item)
+  } finally {
+    editingBusy.value = false
+  }
+}
 
+async function persistEditingItem(item) {
   if (item.type === 'task') {
     const res = !item.id
       ? await casyContext.tasks.create({
@@ -479,6 +554,8 @@ async function saveEditingItem() {
 // 删除事项 (真实删除数据库记录)
 async function deleteEditingItem() {
   const item = editingItem.value
+  // 与保存同理：连点删除会先弹一次确认框、再发两次 remove。
+  if (editingBusy.value) return
   let confirmed = false
   try {
     await ElMessageBox.confirm(`确定删除「${item.title}」吗？`, '删除确认', {
@@ -490,38 +567,36 @@ async function deleteEditingItem() {
   } catch { /* 用户取消：属预期 */ }
   if (!confirmed) return
 
-  if (item.type === 'task') {
-    if (item.id) {
-      const res = await casyContext.tasks.remove(item.id)
-      if (!res.ok) return ElMessage.error(res.error || '删除任务失败')
+  editingBusy.value = true
+  try {
+    if (item.type === 'task') {
+      if (item.id) {
+        const res = await casyContext.tasks.remove(item.id)
+        if (!res.ok) return ElMessage.error(res.error || '删除任务失败')
+      }
+      tasks.value = tasks.value.filter(t => t.id !== item.id)
+      ElMessage.success('已删除任务')
+      await loadTasks()
+    } else if (item.type === 'event' && item.id) {
+      const res = await casyContext.calendar.removeEvent(item.id)
+      if (!res.ok) return ElMessage.error(res.error || '删除日程失败')
+      events.value = events.value.filter(e => e.id !== item.id)
+      ElMessage.success('已删除日程')
+      await loadEvents()
     }
-    tasks.value = tasks.value.filter(t => t.id !== item.id)
-    ElMessage.success('已删除任务')
-    await loadTasks()
-  } else if (item.type === 'event' && item.id) {
-    const res = await casyContext.calendar.removeEvent(item.id)
-    if (!res.ok) return ElMessage.error(res.error || '删除日程失败')
-    events.value = events.value.filter(e => e.id !== item.id)
-    ElMessage.success('已删除日程')
-    await loadEvents()
+    showEditDialog.value = false
+  } finally {
+    editingBusy.value = false
   }
-  showEditDialog.value = false
 }
 
 // ============================================================
 // 真实数据视图计算 (Zero Mock Data)
 // ============================================================
-const viewOptions = computed(() => ['day', 'agenda', 'week', 'month', 'year', 'timeline', 'forecast'].map(key => ({ key, label: key === 'agenda' ? '议程' : t(`calendar.${key}`) })))
+const viewOptions = computed(() => CALENDAR_VIEWS.map(key => ({ key, label: key === 'agenda' ? '议程' : t(`calendar.${key}`) })))
 
 const weekDaysEn = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
 const weekDaysCn = ['一', '二', '三', '四', '五', '六', '日']
-const weekHours = computed(() => {
-  const hours = [...events.value.map(event => event.time), ...tasks.value.map(task => task.startTime)]
-    .filter(Boolean).map(time => Number(time.split(':')[0])).filter(hour => Number.isInteger(hour) && hour >= 0 && hour < 24)
-  const first = Math.min(8, ...hours)
-  const last = Math.max(21, ...hours)
-  return Array.from({ length: last - first + 1 }, (_, i) => i + first)
-})
 
 const currentMonthInfo = computed(() => {
   const y = currentDate.value.getFullYear()
@@ -568,7 +643,11 @@ function eventsForDay(date) {
 function tasksForDay(date) {
   const ds = formatDate(date)
   return tasks.value.filter(t => {
-    if (!hasIndependentPlan(t) && (t.dueDate === ds || t.startDate === ds)) return true
+    // 判据必须是"有没有可用的排期区间"，而不是"有没有计划行"。
+    // save_task_plan(null, null) 取消计划时会留下一条起止皆为 NULL 的行：
+    // hasIndependentPlan 为真而 taskSchedule 为 null，两个分支都不命中，
+    // 任务的截止日期就从月/周/日/议程四个视图里一起消失（只剩甘特图未排期池还看得到）。
+    if (!taskSchedule(t) && (t.dueDate === ds || t.startDate === ds)) return true
     const range = taskSchedule(t)
     if (range && ds >= range.start && ds <= range.end) return true
     return false
@@ -609,6 +688,22 @@ const filteredCases = computed(() => {
   return cases.value.filter(c => !q || c.caseName?.toLowerCase().includes(q) || c.caseNo?.toLowerCase().includes(q))
 })
 
+/**
+ * 议程行的案件名。
+ *
+ * 原来这里调用 `getCaseName(task)`——这个函数在本文件里根本不存在，
+ * 模板编译成 `_ctx.getCaseName(task)`，于是议程视图里每一个带 caseId 的
+ * 任务行一渲染就抛 TypeError，整个议程视图直接白屏。
+ * enrichTasksWithCaseName 已经把 caseName 补到任务上；案件列表还没到位时
+ * 再退回查一次 cases，两处都空才显示案号，绝不再抛。
+ */
+function taskCaseName(task) {
+  if (task.caseName) return task.caseName
+  if (!task.caseId) return ''
+  const found = cases.value.find(c => c.id === task.caseId)
+  return found?.caseName || found?.caseNo || task.caseNo || '未命名案件'
+}
+
 // 时间线视图真实数据流 (按真实日期聚合真实事项)
 const timelineStream = computed(() => {
   const map = new Map()
@@ -620,7 +715,7 @@ const timelineStream = computed(() => {
 
   // 2. 收集事件
   for (const ev of events.value) {
-    if (ev.type === 'task' && tasks.value.some(t => t.id === ev.id && (hasIndependentPlan(t) ? taskSchedule(t)?.start || t.dueDate : t.dueDate || t.startDate) === ev.date)) continue
+    if (ev.type === 'task' && tasks.value.some(t => t.id === ev.id && (taskSchedule(t)?.start || t.dueDate || t.startDate) === ev.date)) continue
     if (allowedCases && ev.caseId && !allowedCases.has(ev.caseId)) continue
     const dateStr = ev.date
     if (!dateStr) continue
@@ -643,7 +738,7 @@ const timelineStream = computed(() => {
   // 3. 收集任务
   for (const t of tasks.value) {
     if (allowedCases && t.caseId && !allowedCases.has(t.caseId)) continue
-    const dateStr = hasIndependentPlan(t) ? taskSchedule(t)?.start || t.dueDate : t.dueDate || t.startDate
+    const dateStr = taskSchedule(t)?.start || t.dueDate || t.startDate
     if (!dateStr) continue
     if (!map.has(dateStr)) map.set(dateStr, [])
     map.get(dateStr).push({
@@ -683,9 +778,18 @@ const timelineStream = computed(() => {
 
 // 月视图 7x6 矩阵生成
 /** H6 议程（Agenda）：从今天起 14 天，按天列出开庭/期限/任务/日程 */
+/**
+ * 议程视图的 14 天窗口。
+ *
+ * **锚点必须是 `currentDate`，不能是 `new Date()`。** 原实现每次都取今天，
+ * 于是顶栏的 prev/next/今天按钮只改标题不改内容：点了"下一段"，标题跳到下个月，
+ * 底下那 14 天还死死钉在今天——用户看到的是一个什么都不做的导航条。
+ * （`prevPeriod`/`nextPeriod` 在 agenda 下原本走的是 `else` 分支即按月跳，
+ * 现在改成按 14 天跳，与这个窗口的粒度一致。）
+ */
 const agendaDays = computed(() => {
   const days = []
-  const today = new Date()
+  const today = new Date(currentDate.value)
   today.setHours(0, 0, 0, 0)
   for (let i = 0; i < 14; i += 1) {
     const date = new Date(today)
@@ -707,6 +811,25 @@ const agendaDays = computed(() => {
     })
   }
   return days
+})
+
+/**
+ * 顶栏大标题。agenda 也要占一格：它原本落到 `currentMonthInfo.label`
+ * （"2026 年 11 月"），而 agenda 的内容是 14 天窗口——标题与内容完全对不上。
+ */
+const agendaTitle = computed(() => {
+  if (activeView.value === 'year') return `${currentDate.value.getFullYear()} 年`
+  if (activeView.value === 'day') return formatDate(currentDate.value)
+  if (activeView.value === 'forecast') {
+    return forecastMode.value === 'gantt' ? '任务甘特排期' : '未来 14 天诉讼与排期预测'
+  }
+  if (activeView.value === 'agenda') {
+    const first = agendaDays.value[0]
+    const last = agendaDays.value[agendaDays.value.length - 1]
+    if (!first || !last) return '议程'
+    return `${first.dateStr} — ${last.dateStr}`
+  }
+  return currentMonthInfo.value.label
 })
 
 const monthGridDays = computed(() => {
@@ -744,7 +867,17 @@ const monthGridDays = computed(() => {
   return days.map(cell=>{
     const dayTasks=tasksForDay(cell.date),ids=new Set(dayTasks.map(t=>t.id)),ds=formatDate(cell.date)
     const dayEvents=events.value.filter(e=>e.date===ds && !(e.type==='task' && ids.has(e.id)))
-    return {...cell,tasks:dayTasks,events:dayEvents,multiDayTasks:dayTasks.filter(t=>isMultiDayTask(t) && scheduleStart(t)<=ds && scheduleEnd(t)>=ds),hasHard:dayEvents.some(e=>e.type==='court'||e.type==='hearing'||e.type?.startsWith('deadline')),hasWaiting:dayEvents.some(e=>['waiting','appeal','discovery'].includes(e.type)),hasPlan:dayTasks.length>0||dayEvents.some(e=>['task','event'].includes(e.type))}
+    // 单日任务胶囊每格只画前两个。**必须把藏起来的个数也算出来**：
+    // 原来是 `.slice(0, 2)` 就完了，第 3 个以后静默消失，用户看着"这天只有 2 件事"，
+    // 而日视图里其实有 6 件。事件那边连 slice 都没有，会直接画出格外。
+    const singleDayTasks=dayTasks.filter(t=>!isMultiDayTask(t))
+    return {...cell,tasks:dayTasks,events:dayEvents,
+      singleDayTasks:singleDayTasks.slice(0,MONTH_CELL_MAX_ITEMS),
+      hiddenTaskCount:Math.max(0,singleDayTasks.length-MONTH_CELL_MAX_ITEMS),
+      // 事件条同样要收口：原来一条不截，格子里能塞多少画多少
+      shownEvents:dayEvents.slice(0,MONTH_CELL_MAX_ITEMS),
+      hiddenEventCount:Math.max(0,dayEvents.length-MONTH_CELL_MAX_ITEMS),
+      multiDayTasks:dayTasks.filter(t=>isMultiDayTask(t) && scheduleStart(t)<=ds && scheduleEnd(t)>=ds),hasHard:dayEvents.some(e=>e.type==='court'||e.type==='hearing'||e.type?.startsWith('deadline')),hasWaiting:dayEvents.some(e=>['waiting','appeal','discovery'].includes(e.type)),hasPlan:dayTasks.length>0||dayEvents.some(e=>['task','event'].includes(e.type))}
   })
 })
 
@@ -798,7 +931,11 @@ const forecast14Days = computed(() => {
       name: w.deadlineName || '期限',
       caseName: w.caseName || '',
       daysLeft: Number(w.daysLeft ?? 0),
-      level: Number(w.daysLeft ?? 0) <= 3 ? 'R1' : Number(w.daysLeft ?? 0) <= 14 ? 'R2' : 'R3',
+      // **优先用后端给的 level。** 原实现只按 daysLeft 自己重算（≤3 R1 / ≤14 R2 / 其余 R3），
+      // 把后端的权威分级整个丢掉。而后端 `deadline_warnings_with_levels` 的 level 是
+      // R1/R2/R3/R4/review 五档——R4（已完成）和 review（待核对）在这个算式里
+      // 永远算不出来，会被显示成 R3。只有在后端没给 level 时才退回按天数猜。
+      level: w.level || (Number(w.daysLeft ?? 0) <= 3 ? 'R1' : Number(w.daysLeft ?? 0) <= 14 ? 'R2' : 'R3'),
       review: w.level === 'review',
     }))
 
@@ -877,7 +1014,10 @@ const tankTasks = computed(() => {
   let list = []
 
   if (tankFilter.value === 'unscheduled') {
-    list = tasks.value.filter(t => !t.completed && !(hasIndependentPlan(t) ? taskSchedule(t) : t.startDate) && !t.startTime && !events.value.some(e => e.taskId === t.id && e.date >= formatDate(currentDate.value)))
+    // "未排期"的判据是"任何视图都落不下去"，即没有可用区间、也没有起止日期。
+    // 原先用 hasIndependentPlan 分流：取消计划后该值为真而 taskSchedule 为 null，
+    // 任务被算成未排期——可它的截止日期还在，月/周/日视图本该显示它。
+    list = tasks.value.filter(t => !t.completed && !taskSchedule(t) && !t.dueDate && !t.startDate && !t.startTime && !events.value.some(e => e.taskId === t.id && e.date >= formatDate(currentDate.value)))
   } else if (tankFilter.value === 'week') {
     const now = new Date(currentDate.value)
     const dayOfWeek = now.getDay() || 7
@@ -908,20 +1048,77 @@ const tankTasks = computed(() => {
 // ============================================================
 onMounted(async () => {
   await loadData()
+  // 深链最后处理：要先有事件数据才定位得到（收件箱"另存到日程"回执的"打开"）。
+  await openEventFromRoute()
 })
 onUnmounted(observeChanges(casyContext, ['task', 'calendar', 'case', 'inbox', 'holiday', 'plan'], loadData))
 
+/**
+ * 深链：`/calendar?event=<日程 id>`。
+ *
+ * 存在的理由是收件箱多目标另存的回执里有一个"打开"按钮，四个目标都必须真的落到
+ * 那一行数据上。曾经回执写的是 `?focus=`，而没有任何视图读取 focus——点完"打开"
+ * 只是把 URL 换掉，页面停在原地，用户以为按钮坏了。
+ *
+ * 定位不到时不静默：可能事件已被删除，也可能用户把日历翻到了别的月份
+ * （事件只加载当前视图前后的月份）。后者先回今天再找一次，仍然找不到才明说。
+ */
+let eventDeepLinkBusy = false
+async function openEventFromRoute() {
+  const id = route.query.event
+  if (typeof id !== 'string' || !id) return
+  let target = events.value.find((entry) => entry.id === id)
+  if (!target && !eventDeepLinkBusy) {
+    eventDeepLinkBusy = true
+    try {
+      currentDate.value = new Date()
+      await loadData()
+      target = events.value.find((entry) => entry.id === id)
+    } finally {
+      eventDeepLinkBusy = false
+    }
+  }
+  clearEventQuery()
+  if (!target) {
+    ElMessage.info('未找到对应日程（可能已被删除）')
+    return
+  }
+  const day = target.date || target.eventDate
+  if (typeof day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(day)) currentDate.value = dateFromQuery(day)
+  openEditDetail(target, 'event')
+}
+
+/** 用完就把深链参数摘掉：刷新不应再次弹详情，返回也不该回到一个空参数上。 */
+function clearEventQuery() {
+  if (!('event' in route.query)) return
+  const { event, ...query } = route.query
+  void router.replace({ query })
+}
+
+watch(() => route.query.event, () => { void openEventFromRoute() })
+
 async function loadData() {
   loading.value = true
-  await Promise.all([
-    loadEvents(),
-    loadTasks(),
-    loadCases(),
-    loadDeadlineWarnings(),
-    loadHolidays(),
-    loadTaskPlans(),
-  ])
-  loading.value = false
+  try {
+    await Promise.all([
+      loadEvents(),
+      loadTasks(),
+      loadCases(),
+      loadDeadlineWarnings(),
+      loadHolidays(),
+      loadTaskPlans(),
+    ])
+  } catch (error) {
+    // 六个 loader 内部各自 try/catch，能到这里说明有没被覆盖的路径。
+    // 原先没有 try/finally：任何一个 rejection 都会让 loading 永远停在 true，
+    // 整个页面只剩骨架屏，且没有任何错误说明原因。
+    console.error('日历数据加载失败:', error)
+    if (!eventError.value && !taskError.value && !caseError.value) {
+      eventError.value = '日历数据加载失败，请重试'
+    }
+  } finally {
+    loading.value = false
+  }
 }
 
 async function loadTaskPlans() {
@@ -1020,7 +1217,8 @@ function prevPeriod() {
     d.setDate(d.getDate() - 1)
   } else if (activeView.value === 'week') {
     d.setDate(d.getDate() - 7)
-  } else if (activeView.value === 'forecast') {
+  } else if (activeView.value === 'forecast' || activeView.value === 'agenda') {
+    // agenda 的粒度就是这 14 天窗口本身，按 14 天跳，别跳一整月
     d.setDate(d.getDate() - 14)
   } else {
     d.setDate(1)
@@ -1039,7 +1237,7 @@ function nextPeriod() {
     d.setDate(d.getDate() + 1)
   } else if (activeView.value === 'week') {
     d.setDate(d.getDate() + 7)
-  } else if (activeView.value === 'forecast') {
+  } else if (activeView.value === 'forecast' || activeView.value === 'agenda') {
     d.setDate(d.getDate() + 14)
   } else {
     d.setDate(1)
@@ -1055,10 +1253,18 @@ function goToday() {
 }
 
 async function toggleTask(task) {
-  const newDone = !task.completed
-  const res = await casyContext.tasks.update({ id: task.id, completed: newDone ? 1 : 0 })
-  if (!res.ok) return ElMessage.error(res.error || '操作失败')
-  await loadTasks()
+  // 连点勾选会连发两次 update，最终 completed 落回原值（两次都把同一个目标值写进去），
+  // 界面看着"点了没反应"。用任务 id 做进行中集合挡掉重复点击。
+  if (togglingTaskIds.value.has(task.id)) return
+  togglingTaskIds.value.add(task.id)
+  try {
+    const newDone = !task.completed
+    const res = await casyContext.tasks.update({ id: task.id, completed: newDone ? 1 : 0 })
+    if (!res.ok) return ElMessage.error(res.error || '操作失败')
+    await loadTasks()
+  } finally {
+    togglingTaskIds.value.delete(task.id)
+  }
 }
 
 async function onCalendarCreated(date) {
@@ -1067,8 +1273,19 @@ async function onCalendarCreated(date) {
 }
 watch(() => [route.query.date, route.query.view], ([date, view]) => {
   if (date) currentDate.value = dateFromQuery(date)
-  if (['year', 'timeline', 'month', 'week', 'day', 'forecast'].includes(view)) activeView.value = view
+  if (isCalendarView(view)) activeView.value = view
   void loadData()
+})
+/**
+ * `?layout=gantt` 也必须在导航中生效，不能只在挂载时读一次。
+ *
+ * 原实现是 `const forecastMode = ref(route.query.layout === 'gantt' ? 'gantt' : 'list')`，
+ * 而上面那个 watch 的依赖里没有 layout。TasksView 的"在甘特图中安排"
+ * （`openScheduleGantt`）推的正是 `/calendar?view=forecast&layout=gantt`：
+ * 人已经在 /calendar 上时点它，`view` 变了、`layout` 没人看 → 永远落在负荷列表。
+ */
+watch(() => route.query.layout, layout => {
+  if (layout === 'gantt' || layout === 'list') forecastMode.value = layout
 })
 watch(activeView, () => { void loadEvents() })
 const holidayByDate = computed(() => {
@@ -1101,7 +1318,9 @@ async function scheduleTaskBlock(event, date, hour) {
   if (!task && event.dataTransfer) {
     try { task = JSON.parse(event.dataTransfer.getData('application/json')) } catch { return }
   }
-  if (!task?.id || !tasks.value.some(t => t.id === task.id) || schedulingTasks.has(task.id)) return
+  if (task && task.type==='event') { onDragEnd(); return ElMessage.info('日程请直接拖到某一天上移动，或用编辑对话框改时间') }
+  if (!task?.id || !tasks.value.some(t => t.id === task.id)) { onDragEnd(); return ElMessage.warning('这条任务已经不在当前列表里，请刷新后重试') }
+  if (schedulingTasks.has(task.id)) return
   const duration = Math.max(15, Number(task.estimatedMinutes) || 60)
   if (hour * 60 + duration >= 1440) return ElMessage.warning('时间块跨越午夜，请选择更早的开始时间')
   schedulingTasks.add(task.id)
@@ -1116,7 +1335,7 @@ async function scheduleTaskBlock(event, date, hour) {
 
 <template>
   <div class="stitch-calendar-workspace ui-col">
-    <div v-if="eventError" class="calendar-data-error ui-row ui-text--danger" role="alert">日程加载失败 <el-button text @click="loadEvents">重试</el-button></div>
+    <div v-if="eventError" class="calendar-data-error ui-row ui-text--danger" role="alert">{{ eventError }} <el-button text @click="loadEvents">重试</el-button></div>
     <div v-if="holidayError || taskError || planError" class="calendar-data-error ui-row ui-text--danger" role="alert">{{ holidayError || taskError || planError }} <el-button text @click="loadData">重试</el-button></div>
     <div v-if="caseError" class="calendar-data-error ui-row ui-text--danger" role="alert">案件加载失败，案件筛选与关联信息可能不完整：{{ caseError }} <el-button text @click="loadCases">重试</el-button></div>
     <div v-if="deadlineError" class="calendar-data-error ui-row ui-text--danger" role="alert">截止提醒加载失败，期限数据可能不完整：{{ deadlineError }} <el-button text @click="loadDeadlineWarnings">重试</el-button></div>
@@ -1125,7 +1344,7 @@ async function scheduleTaskBlock(event, date, hour) {
       <div class="header-titles">
         <div class="month-title-row ui-row">
           <h1 class="month-display-title">
-            {{ activeView === 'year' ? `${currentDate.getFullYear()} 年` : activeView === 'day' ? formatDate(currentDate) : activeView === 'forecast' ? (forecastMode === 'gantt' ? '任务甘特排期' : '未来 14 天诉讼与排期预测') : currentMonthInfo.label }}
+            {{ agendaTitle }}
           </h1>
           <div v-if="!(activeView === 'forecast' && forecastMode === 'gantt')" class="month-nav-btns ui-row">
             <button class="nav-arrow-btn" @click="prevPeriod" :title="t('calendar.previous')" :aria-label="t('calendar.previous')">
@@ -1203,7 +1422,7 @@ async function scheduleTaskBlock(event, date, hour) {
           <li v-for="task in day.tasks" :key="`tk-${task.id}`" class="agenda-item is-task" @dblclick="openEditDetail(task, 'task')">
             <span class="agenda-item-time">{{ task.dueTime || task.startTime || '待排' }}</span>
             <span class="agenda-item-title" :class="{ struck: task.completed }">{{ task.taskName }}</span>
-            <span v-if="task.caseId" class="agenda-item-case">{{ getCaseName(task) }}</span>
+            <span v-if="task.caseId" class="agenda-item-case">{{ taskCaseName(task) }}</span>
           </li>
         </ul>
       </section>
@@ -1248,16 +1467,30 @@ async function scheduleTaskBlock(event, date, hour) {
 
     <!-- ═══ 3. 主工作区：月视图 / 周视图 / 日视图 / 预测视图 统一联动 Holding Tank ═══ -->
     <!-- 首次加载骨架屏：数据未就绪前占位，已有数据时保留当前内容 -->
-    <div v-if="loading && !allTasks.length && !events.length" class="calendar-first-load ui-col" role="status" aria-live="polite" aria-label="正在加载日程数据">
+    <!-- **agenda / timeline 必须排除**：它们在上面第 2 段已经有自己的整页布局，
+         而这一串 v-if 的 v-else 会把它们也兜进来——于是那两个视图在渲染完自己的
+         布局之后，又把整套双栏工作区渲染一遍：左侧 `.calendar-main-stage` 是空的
+         （它只认 month/week/day/forecast），右侧 Holding Tank 按 height:100% 全高展开，
+         整页变成约两倍视口高、下半一片空白。 -->
+    <div v-if="activeView === 'agenda' || activeView === 'timeline'" class="calendar-view-dedicated" aria-hidden="true" />
+    <div v-else-if="loading && !allTasks.length && !events.length" class="calendar-first-load ui-col" role="status" aria-live="polite" aria-label="正在加载日程数据">
       <SkeletonCard v-for="row in 4" :key="row" :rows="3" />
     </div>
     <YearHeatmap v-else-if="activeView === 'year'" :year="currentDate.getFullYear()" :tasks="yearTasks" :holidays="holidayEntries" :loading="loading" @month="openYearDate($event, 'month')" @day="openYearDate($event, 'day')" @task="openEditDetail($event, 'task')" />
-    <TaskGantt v-else-if="activeView === 'forecast' && forecastMode === 'gantt'" :date="formatDate(currentDate)" :tasks="allTasks" :plans="taskPlans" :cases="cases" :holidays="holidayEntries" :events="events" :loading="loading || plansLoading" :error="planError || taskError || holidayError || eventError || caseError || deadlineError" @saved="onPlanSaved" @refresh="loadData" @navigate="navigateGantt" @open="openEditDetail($event, 'task')" @event="openEditDetail($event, 'event')" />
+    <!-- `:error` 只收**会阻碍编辑**的两类（任务列表 + 计划）。原来是六个错误一起收，
+         而 TaskGantt 的 canEdit = !loading && !error —— 于是一个"截止提醒加载失败"
+         就让整张甘特图变只读，用户拖不动任何任务条。其余四个错误本来就在页面顶部
+         的 `.calendar-data-error` 横幅里逐条说明并带重试，这里不再重复阻塞。 -->
+    <TaskGantt v-else-if="activeView === 'forecast' && forecastMode === 'gantt'" :date="formatDate(currentDate)" :tasks="allTasks" :plans="taskPlans" :cases="cases" :holidays="holidayEntries" :events="events" :loading="loading || plansLoading" :error="planError || taskError" @saved="onPlanSaved" @refresh="loadData" @navigate="navigateGantt" @open="openEditDetail($event, 'task')" @event="openEditDetail($event, 'event')" />
     <div v-else class="calendar-unified-workspace-grid ui-grid">
       <!-- ── A. 左侧主视图区域 ── -->
       <div class="calendar-main-stage">
+        <!-- 视图切换走 vfade。**不给这串 v-if 加包装 div**：Transition 本身不渲染
+             DOM，加了包装层就会多出一级 flex/grid 上下文，3500 行的布局经不起这个。
+             `mode="out-in"` 让旧的先淡出再进新的，避免两个月视图叠在一起。 -->
+        <Transition name="vfade" mode="out-in">
         <!-- 1. 月视图 (Month View) -->
-        <div v-if="activeView === 'month'" class="month-full-card">
+        <div key="month" v-if="activeView === 'month'" class="month-full-card">
           <!-- 上方一排月度洞察小卡片 -->
           <div class="month-top-stats-strip ui-grid">
             <div class="m-stat-pill ui-row ui-row--between">
@@ -1294,11 +1527,16 @@ async function scheduleTaskBlock(event, date, hour) {
                 'is-risk-day': cell.hasHard && cell.isCurrentMonth,
                 'is-drag-target': dragOverKey === formatDate(cell.date),
               }"
+              role="button"
+              :tabindex="cell.isCurrentMonth ? 0 : -1"
+              :aria-label="`${formatDate(cell.date)}，${cell.tasks.length + cell.events.length} 项安排`"
               @dragover="onDragOver"
               @dragenter="dragOverKey = formatDate(cell.date)"
-              @dragleave="dragOverKey = null"
+              @dragleave="leaveDropTarget($event, () => { dragOverKey = null })"
               @drop="onDropOnDay($event, cell.date)"
               @click="openDayModal(cell)"
+              @keydown.enter.prevent="openDayModal(cell)"
+              @keydown.space.prevent="openDayModal(cell)"
             >
               <div class="cell-header-flex">
                 <div class="cell-dots-indicator-group ui-row">
@@ -1314,7 +1552,7 @@ async function scheduleTaskBlock(event, date, hour) {
 
               <!-- 当日事项流 -->
               <div class="cell-items-preview ui-col">
-                <div v-for="event in cell.events.filter(e=>e.type==='event')" :key="'event-'+event.id" class="cell-task-capsule" draggable="true" @dragstart.stop="onDragStart($event,event)" @dragend="onDragEnd" @click.stop="openEditDetail(event,'event')"><span class="capsule-title ui-truncate">{{ event.startTime || '全天' }} · {{ event.title }}</span></div>
+                <div v-for="event in cell.shownEvents.filter(e=>e.type==='event')" :key="'event-'+event.id" class="cell-task-capsule" draggable="true" @dragstart.stop="onDragStart($event,event)" @dragend="onDragEnd" @click.stop="openEditDetail(event,'event')"><span class="capsule-title ui-truncate">{{ event.startTime || '全天' }} · {{ event.title }}</span></div>
                 <!-- 跨天条带 -->
                 <div
                   v-for="mt in cell.multiDayTasks"
@@ -1352,7 +1590,7 @@ async function scheduleTaskBlock(event, date, hour) {
 
                 <!-- 单日任务胶囊 -->
                 <div
-                  v-for="t in cell.tasks.filter(t => !isMultiDayTask(t)).slice(0, 2)"
+                  v-for="t in cell.singleDayTasks"
                   :key="t.id"
                   class="cell-task-capsule"
                   draggable="true"
@@ -1374,13 +1612,23 @@ async function scheduleTaskBlock(event, date, hour) {
                     @dragend="onDragEnd"
                   />
                 </div>
+                <!-- 收口提示：被截掉的任务/事件个数。点它进当日详情。
+                     没有这个 chip 时，用户以为这天真的只有两件事。 -->
+                <button
+                  v-if="cell.hiddenTaskCount || cell.hiddenEventCount"
+                  type="button"
+                  class="cell-more-chip"
+                  @click.stop="openDayModal(cell)"
+                >
+                  +{{ cell.hiddenTaskCount + cell.hiddenEventCount }}
+                </button>
               </div>
             </div>
           </div>
         </div>
 
         <!-- 2. 周视图 (Week View) -->
-        <div v-else-if="activeView === 'week'" class="week-full-card">
+        <div key="week" v-else-if="activeView === 'week'" class="week-full-card">
           <div class="week-cols-header-row">
             <div class="week-gutter-head" />
             <div
@@ -1424,7 +1672,7 @@ async function scheduleTaskBlock(event, date, hour) {
         </div>
 
         <!-- 3. 日视图 (Day View) -->
-        <div v-else-if="activeView === 'day'" class="day-full-card">
+        <div key="day" v-else-if="activeView === 'day'" class="day-full-card">
           <div class="day-schedule-header ui-row ui-row--top ui-row--between">
             <div>
               <h2 class="day-schedule-heading">{{ formatDate(currentDate) }}</h2><HolidayBadges :entries="holidaysOn(currentDate)" />
@@ -1466,11 +1714,16 @@ async function scheduleTaskBlock(event, date, hour) {
               <strong>{{ task.taskName }}</strong><span>{{ task.caseName }}</span>
             </button>
           </div>
+          <!-- 日视图空态：原来这一天什么都没有时，页面只剩一个标题和一片空白时间轴，
+               用户分不清"这天真的空"和"数据没加载出来"。 -->
+          <p v-if="!loading && !tasksForDay(currentDate).length && !eventsForDay(currentDate).length" class="day-empty-hint" role="status">
+            这天还没有安排。把 Holding Tank 里的任务拖到某一天，或用顶部的快捷输入条建一条日程。
+          </p>
           <TimeGrid :days="timedDays" @open="openTimedItem" @drop-task="scheduleTaskBlock" />
         </div>
 
         <!-- 4. 预测视图 (Forecast: 完整 14 天诉讼与负荷预测工作台) -->
-        <div v-else-if="activeView === 'forecast'" class="forecast-full-card ui-col">
+        <div key="forecast" v-else-if="activeView === 'forecast'" class="forecast-full-card ui-col">
           <!-- 顶部 14 天宏观指标面板 -->
           <div class="forecast-overview-header ui-row ui-row--between ui-row--wrap">
             <div>
@@ -1521,7 +1774,7 @@ async function scheduleTaskBlock(event, date, hour) {
               }"
               @dragover="onDragOver"
               @dragenter="dragOverKey = day.dateStr"
-              @dragleave="dragOverKey = null"
+              @dragleave="leaveDropTarget($event, () => { dragOverKey = null })"
               @drop="onDropOnDay($event, day.date)"
             >
               <!-- 日期与定位 -->
@@ -1597,6 +1850,7 @@ async function scheduleTaskBlock(event, date, hour) {
             </div>
           </div>
         </div>
+        </Transition>
       </div>
 
       <!-- ── B. 右侧统一 Holding Tank 真实任务池 ── -->
@@ -1605,7 +1859,7 @@ async function scheduleTaskBlock(event, date, hour) {
         :class="{ 'is-drag-target': isOverTank }"
         @dragover="onDragOver"
         @dragenter="isOverTank = true"
-        @dragleave="isOverTank = false"
+        @dragleave="leaveDropTarget($event, () => { isOverTank = false })"
         @drop="onDropToHoldingTank($event)"
       >
         <div class="agenda-mini">
@@ -1785,7 +2039,9 @@ async function scheduleTaskBlock(event, date, hour) {
     </el-dialog>
 
     <!-- ═══ 5. 事项/任务详情编辑弹窗 (真实增删改) ═══ -->
-    <transition name="fade">
+    <!-- 用全局 vfade 预设，不要再本地复制一份 .fade-*（原来那两行和 theme.css:700
+         的 vfade 是同一套东西，改一处忘一处） -->
+    <transition name="vfade">
       <div v-if="undoState" class="undo-bar" role="status">
         <span>{{ undoState.message }}</span>
         <el-button text type="primary" size="small" @click="runUndo">撤销</el-button>
@@ -1893,17 +2149,27 @@ async function scheduleTaskBlock(event, date, hour) {
           <label>备注 / 说明</label>
           <textarea v-model="editingItem.description" rows="3" class="edit-textarea" placeholder="填写事项补充说明或庭室地点..." />
         </div>
+        <!--
+          真实附件。规格 §5.3："只保存 inboxSourceId 或文字不算完成"——用户要在
+          日程详情里点开那张图，所以这里渲染 entity_asset_links 上的资产，
+          而不是塞一行"见收件箱 1234"的文字。
+        -->
+        <EntityAssetLinks
+          v-if="editingItem.id"
+          :entity-type="editingItem.type === 'task' ? 'task' : 'event'"
+          :entity-id="editingItem.id"
+        />
       </div>
 
       <template #footer>
         <div class="edit-dialog-footer ui-row ui-row--between">
-          <button v-if="editingItem.id" class="btn-delete" @click="deleteEditingItem">
+          <button v-if="editingItem.id" class="btn-delete" :disabled="editingBusy" @click="deleteEditingItem">
             <el-icon :size="14"><Delete /></el-icon>
-            <span>删除</span>
+            <span>{{ editingBusy ? '处理中…' : '删除' }}</span>
           </button>
           <div class="right-btns ui-row">
-            <button class="btn-cancel" @click="showEditDialog = false">取消</button>
-            <button class="btn-primary-action" @click="saveEditingItem">保存修改</button>
+            <button class="btn-cancel" :disabled="editingBusy" @click="showEditDialog = false">取消</button>
+            <button class="btn-primary-action" :disabled="editingBusy" @click="saveEditingItem">{{ editingBusy ? '保存中…' : '保存修改' }}</button>
           </div>
         </div>
       </template>
@@ -1961,6 +2227,8 @@ async function scheduleTaskBlock(event, date, hour) {
   padding: 2px 4px;
 }
 
+/* 导航三兄弟（‹ 今天 ›）：修前 hover 有背景、但没有任何 transition，也没有 :active。
+   这是整个模块点得最频的一组控件，反馈却是瞬闪的。 */
 .nav-arrow-btn {
   width: 26px;
   height: 26px;
@@ -1971,9 +2239,11 @@ async function scheduleTaskBlock(event, date, hour) {
   color: var(--c-text-regular);
   cursor: pointer;
   border-radius: 4px;
+  transition: background var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out);
 }
 
 .nav-arrow-btn:hover { background: var(--c-bg-hover); color: var(--c-text); }
+.nav-arrow-btn:active { transform: scale(0.9); }
 
 .nav-today-pill {
   border: none;
@@ -1984,9 +2254,11 @@ async function scheduleTaskBlock(event, date, hour) {
   color: var(--c-text-heading);
   cursor: pointer;
   border-radius: 4px;
+  transition: background var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out);
 }
 
 .nav-today-pill:hover { background: var(--c-bg-hover); }
+.nav-today-pill:active { transform: scale(0.94); }
 
 .header-right-actions { gap: 12px; }
 
@@ -2023,6 +2295,7 @@ async function scheduleTaskBlock(event, date, hour) {
   gap: 2px;
 }
 
+/* 视图切换胶囊：这是"切换"动作，激活态从一颗胶囊滑到另一颗，必须有过渡 */
 .switch-btn {
   padding: 4px 12px;
   border: none;
@@ -2032,7 +2305,9 @@ async function scheduleTaskBlock(event, date, hour) {
   font-weight: 500;
   cursor: pointer;
   border-radius: 5px;
+  transition: background var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out);
 }
+.switch-btn:active { transform: scale(0.96); }
 
 .switch-btn.active {
   background: var(--c-bg-card);
@@ -2051,6 +2326,7 @@ async function scheduleTaskBlock(event, date, hour) {
   flex: 1;
 }
 
+.calendar-view-dedicated { display: none; }
 .calendar-main-stage { min-width: 0; }
 
 /* ── 1. Month View (上方一排统计药丸 + 紧凑月历网格) ── */
@@ -2119,10 +2395,16 @@ async function scheduleTaskBlock(event, date, hour) {
 
 .month-dates-matrix-grid {
   grid-template-columns: repeat(7, minmax(0, 1fr));
-  grid-auto-rows: minmax(78px, 1fr);
+  /* 6 行 × 78px ≈ 470px，加上洞察条/星期头/legend 就是 700px 以上。原来只有
+     minmax(78px, 1fr) 而没有上限，`flex:1` 会把整片矩阵拉到内容需要的高度，
+     42 格里任何一格事件一多，整页就跟着往下长。forecast 和 holding tank 都有
+     max-height，这里补上同一条。 */
+  grid-auto-rows: minmax(78px, min(150px, 1fr));
   background: var(--c-border);
   gap: 1px;
   flex: 1;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .month-matrix-day-cell {
@@ -2131,7 +2413,9 @@ async function scheduleTaskBlock(event, date, hour) {
   display: flex;
   flex-direction: column;
   cursor: pointer;
-  transition: all var(--motion-fast);
+  /* 不写 `all`：这一格里有 4 类 draggable 子元素，`all` 会在拖动时把
+     padding/gap 一起插值。 */
+  transition: background var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast) var(--ease-out);
   position: relative;
 }
 
@@ -2187,7 +2471,25 @@ async function scheduleTaskBlock(event, date, hour) {
   font-size: 10.5px;
 }
 
-.cell-items-preview { gap: 2.5px; margin-top: 3px; }
+.cell-items-preview { gap: 2.5px; margin-top: 3px; min-width: 0; }
+
+/* 被截掉的条目数。点它进当日详情——没有这个 chip 时用户会以为这天真的只有两件事。 */
+.cell-more-chip {
+  align-self: flex-start;
+  margin-top: 1px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 3px;
+  background: var(--c-bg-subtle);
+  color: var(--c-text-secondary);
+  font: inherit;
+  font-size: 9.5px;
+  line-height: 14px;
+  cursor: pointer;
+  transition: color var(--motion-fast) var(--ease-out), background var(--motion-fast) var(--ease-out);
+}
+.cell-more-chip:hover { color: var(--c-primary); background: var(--c-primary-light); }
+.cell-more-chip:active { transform: scale(0.96); }
 
 /* 跨天连续条带 + 右端把手 */
 .cell-multiday-ribbon {
@@ -2408,7 +2710,7 @@ async function scheduleTaskBlock(event, date, hour) {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  transition: background var(--motion-fast);
+  transition: background var(--motion-fast) var(--ease-out);
 }
 
 .week-slot-day-cell:hover {
@@ -2431,6 +2733,9 @@ async function scheduleTaskBlock(event, date, hour) {
 .w-task-title { color: var(--c-text); }
 
 /* ── 3. Day View ─────────────────────────────────────────── */
+/* 日视图空态 */
+.day-empty-hint { margin: 14px 0 0; padding: 12px 14px; border: 1px dashed var(--c-border); border-radius: var(--c-radius); background: var(--c-bg-subtle); color: var(--c-text-secondary); font-size: 12px; line-height: 1.7; }
+
 .day-full-card {
   background: var(--c-bg-card);
   border: 1px solid var(--c-border);
@@ -2686,7 +2991,9 @@ async function scheduleTaskBlock(event, date, hour) {
   color: var(--c-text-secondary);
   border-radius: 5px;
   cursor: pointer;
+  transition: background var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out);
 }
+.f-filter-tab:active { transform: scale(0.96); }
 
 .f-filter-tab.active {
   background: var(--c-bg-card);
@@ -2717,7 +3024,8 @@ async function scheduleTaskBlock(event, date, hour) {
   border-radius: var(--c-radius-lg);
   border: 1px solid var(--c-border);
   background: var(--c-bg-page);
-  transition: all var(--motion-fast);
+  /* 不写 `all`：这些元素大多可拖拽或带子元素，`all` 会把 padding/gap/width 一起插值。 */
+  transition: background var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out);
 }
 
 .forecast-day-row:hover {
@@ -2830,7 +3138,8 @@ async function scheduleTaskBlock(event, date, hour) {
   border: 1px solid var(--c-border);
   font-size: 11px;
   cursor: pointer;
-  transition: all var(--motion-fast);
+  /* 不写 `all`：这些元素大多可拖拽或带子元素，`all` 会把 padding/gap/width 一起插值。 */
+  transition: background var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out);
 }
 
 .f-event-chip > span:not(.f-task-dot) { min-width: 0; overflow-wrap: anywhere; }
@@ -2980,7 +3289,8 @@ async function scheduleTaskBlock(event, date, hour) {
   justify-content: space-between;
   gap: 8px;
   cursor: grab;
-  transition: all var(--motion-fast);
+  /* 不写 `all`：这些元素大多可拖拽或带子元素，`all` 会把 padding/gap/width 一起插值。 */
+  transition: background var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out);
 }
 
 .tank-task-card:hover {
@@ -3159,7 +3469,8 @@ async function scheduleTaskBlock(event, date, hour) {
   border-radius: var(--c-radius);
   font-size: 12.5px;
   cursor: grab;
-  transition: all var(--motion-fast);
+  /* 不写 `all`：这些元素大多可拖拽或带子元素，`all` 会把 padding/gap/width 一起插值。 */
+  transition: background var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out);
 }
 
 .modal-multiday-item:hover {
@@ -3224,7 +3535,8 @@ async function scheduleTaskBlock(event, date, hour) {
   border-radius: var(--c-radius);
   font-size: 12.5px;
   cursor: grab;
-  transition: all var(--motion-fast);
+  /* 不写 `all`：这些元素大多可拖拽或带子元素，`all` 会把 padding/gap/width 一起插值。 */
+  transition: background var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out);
 }
 
 .modal-task-item:hover {
@@ -3291,8 +3603,9 @@ async function scheduleTaskBlock(event, date, hour) {
   flex: 1;
 }
 .edit-color { width: 40px; height: 24px; padding: 0; border: 1px solid var(--c-border); border-radius: 4px; background: transparent; cursor: pointer; }
-.btn-chip { padding: 2px 8px; font-size: 12px; border: 1px solid var(--c-border); border-radius: 4px; background: var(--c-bg-card); color: var(--c-text-regular); cursor: pointer; }
+.btn-chip { padding: 2px 8px; font-size: 12px; border: 1px solid var(--c-border); border-radius: 4px; background: var(--c-bg-card); color: var(--c-text-regular); cursor: pointer; transition: border-color var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out), background var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out); }
 .btn-chip:hover { border-color: var(--c-primary); color: var(--c-primary); }
+.btn-chip:active { transform: scale(0.96); }
 .undo-bar { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 3000; display: flex; align-items: center; gap: 12px; padding: 8px 16px; border-radius: 6px; background: var(--c-bg-card); border: 1px solid var(--c-border-strong); box-shadow: 0 4px 16px rgba(0,0,0,.12); font-size: 13px; color: var(--c-text); }
 .deadline-panel { gap: 12px; }
 .level-filter { gap: 6px; }
@@ -3317,8 +3630,7 @@ async function scheduleTaskBlock(event, date, hour) {
 .deadline-message { font-size: 11px; color: var(--c-text-secondary); }
 .panel-loading, .panel-empty { padding: 24px 0; text-align: center; font-size: 12px; color: var(--c-text-secondary); }
 .panel-error { display: flex; flex-direction: column; gap: 8px; }
-.fade-enter-active, .fade-leave-active { transition: opacity var(--motion-fast), transform var(--motion-fast); }
-.fade-enter-from, .fade-leave-to { opacity: 0; transform: translateX(-50%) translateY(8px); }
+
 
 .edit-form-item label {
   font-size: 12px;

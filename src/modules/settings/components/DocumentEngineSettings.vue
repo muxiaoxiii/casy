@@ -9,7 +9,7 @@
 import { ref, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { tauriCallSafe } from '../../../core/tauriBridge'
-import { Refresh, Warning } from '../../../shared/icons'
+import { Refresh, Warning, CircleCheck, QuestionFilled } from '../../../shared/icons'
 
 const status = ref(null)
 const loading = ref(false)
@@ -24,6 +24,8 @@ const apiProtocol = ref('mineru-compatible')
 const apiTimeoutMs = ref('600000')
 const apiKeyInput = ref('')
 const apiKeyConfigured = ref(false)
+/** 用户点了"撤销密钥"：本次保存把 ocr.api_key 置成 null（清空字符串表示保留） */
+const revokeApiKey = ref(false)
 const savingOcr = ref(false)
 const testingOcr = ref(false)
 const ocrTestResult = ref(null)
@@ -43,7 +45,9 @@ const PROVIDER_LABELS = { builtin: '内置引擎（本地）', api: '兼容 API�
 async function load() {
   loading.value = true
   error.value = ''
-  const result = await tauriCallSafe('get_document_engine_status', {}, { silent: true })
+  // 不要传 { silent: true }：tauriCallSafe 只收两个参数（rest 只解构第一个），
+  // 第三个实参被静默丢弃——读代码的人会以为这里不会弹 toast。
+  const result = await tauriCallSafe('get_document_engine_status', {})
   loading.value = false
   if (result.ok && result.data) status.value = result.data
   else { status.value = null; error.value = result.error || '引擎状态读取失败' }
@@ -75,9 +79,17 @@ async function copyFixHint() {
   }
 }
 
+const ocrLoadError = ref('')
+
 async function loadOcrSettings() {
-  const result = await tauriCallSafe('get_settings', {}, { silent: true })
-  if (!result.ok || !result.data) return
+  ocrLoadError.value = ''
+  const result = await tauriCallSafe('get_settings', {})
+  if (!result.ok || !result.data) {
+    // 读失败不能让单选钮停在初始值 'builtin' 上：库里明明是 api 时，界面显示
+    // "内置引擎"，用户点保存就把远端识别静默改回本地。宁可报错并禁止保存。
+    ocrLoadError.value = result.error || 'OCR 设置读取失败'
+    return
+  }
   const settings = result.data
   provider.value = settings['ocr.provider'] || 'builtin'
   apiBaseUrl.value = settings['ocr.api_base_url'] || settings['ocr.myna_url'] || ''
@@ -87,6 +99,11 @@ async function loadOcrSettings() {
 }
 
 async function saveOcrSettings() {
+  if (ocrLoadError.value) {
+    // 读失败后保存等于拿一份来路不明的表单覆盖真实配置
+    ElMessage.error('设置尚未读取成功，不能保存')
+    return false
+  }
   savingOcr.value = true
   const payload = {
     'ocr.provider': provider.value,
@@ -94,14 +111,18 @@ async function saveOcrSettings() {
     'ocr.api_protocol': apiProtocol.value,
     'ocr.api_timeout_ms': String(Number(apiTimeoutMs.value) || 600000),
   }
-  // 空 key 提交 = 保留已存密钥（后端同规则）；仅输入了新值才随保存写入
+  // 密钥三态：不送这个键 = 保留；送 null = 清除；送字符串 = 替换。
+  // （save_settings 里空字符串同样表示"保留"，所以撤销只能发 null。）
   if (apiKeyInput.value) payload['ocr.api_key'] = apiKeyInput.value
+  else if (revokeApiKey.value) payload['ocr.api_key'] = null
   const result = await tauriCallSafe('save_settings', { settings: payload })
   savingOcr.value = false
-  if (!result.ok) { ElMessage.error(result.error || '保存失败'); return }
+  if (!result.ok) { ElMessage.error(result.error || '保存失败'); return false }
   ElMessage.success('OCR 设置已保存')
   apiKeyInput.value = ''
+  revokeApiKey.value = false
   await Promise.all([loadOcrSettings(), load()])
+  return true
 }
 
 async function onProviderChange(value) {
@@ -120,12 +141,26 @@ async function onProviderChange(value) {
 }
 
 async function testOcrConnection() {
+  // test_ocr_api 不接收任何参数，读的是**已保存**的配置。原来"测试连接"按钮
+  // 就摆在未保存的输入框旁边：改完 endpoint 直接点测试，测到的是旧地址，
+  // 结果返回"连接成功"，用户据此判断新地址可用——完全指反。
+  // 这里先落库再测，语义与按钮文案一致（与 AISettings 的"保存并测试"同构）。
+  if (ocrLoadError.value) { ElMessage.error('设置尚未读取成功，不能测试'); return }
+  if (provider.value === 'api' && !apiBaseUrl.value.trim()) {
+    ocrTestResult.value = { ok: false, error: '请先填写 API 地址' }
+    return
+  }
   testingOcr.value = true
   ocrTestResult.value = null
-  const result = await tauriCallSafe('test_ocr_api', {})
-  testingOcr.value = false
-  if (!result.ok) { ocrTestResult.value = { ok: false, error: result.error || '测试失败' }; return }
-  ocrTestResult.value = result.data
+  try {
+    const saved = await saveOcrSettings()
+    if (!saved) return
+    const result = await tauriCallSafe('test_ocr_api', {})
+    if (!result.ok) { ocrTestResult.value = { ok: false, error: result.error || '测试失败' }; return }
+    ocrTestResult.value = result.data
+  } finally {
+    testingOcr.value = false
+  }
 }
 
 onMounted(() => { void load(); void loadOcrSettings() })
@@ -147,7 +182,11 @@ onMounted(() => { void load(); void loadOcrSettings() })
 
     <template v-else-if="status">
       <div class="engine-overall" :class="overall()">
-        <el-icon :size="18"><Warning v-if="overall() === 'broken'" /><component :is="overall() === 'ready' ? 'CircleCheck' : 'QuestionFilled'" v-else /></el-icon>
+        <!-- 修前用 <component :is="'CircleCheck'">：靠 Element Plus 的全局图标注册
+             按字符串解析。同一行的 Warning 却是从 shared/icons 显式引入的，
+             两种写法混在一起；而且任何对 Element Plus 做部分 mock 的挂载
+             （单测里很常见）都会让这个字符串解析不到，Vue 报一次 resolve 警告。 -->
+        <el-icon :size="18"><Warning v-if="overall() === 'broken'" /><CircleCheck v-else-if="overall() === 'ready'" /><QuestionFilled v-else /></el-icon>
         <div>
           <strong>{{ overall() === 'ready' ? '引擎就绪' : '引擎未就绪' }}</strong>
           <span v-if="status.version"> · 版本 {{ status.version }}</span>
@@ -188,6 +227,10 @@ onMounted(() => { void load(); void loadOcrSettings() })
           <el-radio value="api">兼容 API（远端）</el-radio>
         </el-radio-group>
       </div>
+      <el-alert v-if="ocrLoadError" :title="ocrLoadError" type="error" :closable="false" show-icon>
+        <el-button text type="primary" @click="loadOcrSettings">重新读取</el-button>
+      </el-alert>
+
       <div v-if="provider === 'api'" class="provider-api">
         <el-form label-position="top" size="small" class="api-form">
           <el-form-item label="API 地址（endpoint）">
@@ -199,22 +242,31 @@ onMounted(() => { void load(); void loadOcrSettings() })
             </el-select>
           </el-form-item>
           <el-form-item label="API Key">
-            <el-input v-model="apiKeyInput" type="password" show-password autocomplete="new-password" :placeholder="apiKeyConfigured ? '已保存；留空保留' : '未设置'" />
+            <div class="secret-row">
+              <el-input v-model="apiKeyInput" type="password" show-password autocomplete="new-password" :placeholder="apiKeyConfigured && !revokeApiKey ? '已保存；留空保留' : '未设置'" />
+              <!-- 原来没有任何撤销入口：输入框留空表示"保留"，一旦存过 key 就再也清不掉，
+                   只能改 provider 绕开，而钥匙串里的凭据一直有效。 -->
+              <el-button v-if="apiKeyConfigured && !revokeApiKey" text type="danger" @click="revokeApiKey = true; apiKeyInput = ''">撤销密钥</el-button>
+              <el-tag v-else-if="revokeApiKey" type="warning" size="small">保存后清除</el-tag>
+            </div>
           </el-form-item>
           <el-form-item label="超时（毫秒）">
             <el-input v-model="apiTimeoutMs" placeholder="600000" />
           </el-form-item>
         </el-form>
-        <div class="provider-actions">
-          <el-button type="primary" size="small" :loading="savingOcr" @click="saveOcrSettings">保存</el-button>
-          <el-button size="small" :loading="testingOcr" @click="testOcrConnection">测试连接</el-button>
-          <span v-if="ocrTestResult" class="test-result" :class="ocrTestResult.ok ? 'ok' : 'bad'">
-            {{ ocrTestResult.ok ? (ocrTestResult.message || '连接成功') : (ocrTestResult.error || '连接失败') }}
-          </span>
-        </div>
         <p class="engine-note">API 模式把文档发送到第三方服务处理；密钥存入系统钥匙串、界面不回显。协议族后续将扩展（OpenAI 兼容视觉模型等）。</p>
       </div>
-      <p v-else class="engine-note">内置引擎在本地完成识别；运行时模型未准备时，可切换到兼容 API 模式，识别功能不残缺。</p>
+
+      <!-- 保存/测试必须留在 v-if 之外：原来整组按钮都挂在 provider==='api' 里，
+           从 API 切回"内置引擎"时表单连按钮一起消失，只能改数据库才能切回来。 -->
+      <div class="provider-actions">
+        <el-button type="primary" size="small" :loading="savingOcr" :disabled="ocrLoadError" @click="saveOcrSettings">保存</el-button>
+        <el-button size="small" :loading="testingOcr" :disabled="ocrLoadError" @click="testOcrConnection">保存并测试连接</el-button>
+        <span v-if="ocrTestResult" class="test-result" :class="ocrTestResult.ok ? 'ok' : 'bad'">
+          {{ ocrTestResult.ok ? (ocrTestResult.message || '连接成功') : (ocrTestResult.error || '连接失败') }}
+        </span>
+      </div>
+      <p v-if="provider !== 'api'" class="engine-note">内置引擎在本地完成识别；运行时模型未准备时，可切换到兼容 API 模式，识别功能不残缺。</p>
     </div>
   </section>
 </template>
@@ -250,7 +302,9 @@ onMounted(() => { void load(); void loadOcrSettings() })
 .provider-label { font-size: 12px; color: var(--c-text-secondary); }
 .provider-api { display: flex; flex-direction: column; gap: 4px; }
 .api-form { max-width: 520px; }
-.provider-actions { display: flex; align-items: center; gap: 8px; }
+.provider-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.secret-row { display: flex; align-items: center; gap: 8px; width: 100%; }
+.secret-row .el-input { flex: 1; }
 .test-result { font-size: 12px; }
 .test-result.ok { color: var(--c-success); }
 .test-result.bad { color: var(--c-danger); }

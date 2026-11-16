@@ -14,6 +14,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Search, Finished, Folder, Reading, Calendar, AlarmClock } from '../shared/icons'
 import EmptyState from '../shared/components/EmptyState.vue'
+import { readStorage, writeStorage } from '../shared/utils/safeStorage'
 import { casyContext } from '../core/plugin/context'
 
 const props = defineProps<{ modelValue: boolean }>()
@@ -50,7 +51,12 @@ const semanticWarning = ref('')
 const semanticStatus = ref('')
 // 检索失败不得伪装成「没有匹配结果」（四态纪律）：至少一个来源失败即显示可重试的错误行
 const searchError = ref('')
-const mode = ref(localStorage.getItem('casy_global_search_mode') || 'keyword')
+// localStorage 里的值可能是旧版本残留或手改的垃圾值：el-radio-group 匹配不上
+// 任何一个 el-radio-button 时两个按钮都不显示选中态，而 mode==='hybrid' 恒为 false，
+// 用户在手动切到"混合检索"之前语义检索一直静默不工作。
+const SEARCH_MODES = ['keyword', 'hybrid']
+const storedMode = readStorage('casy_global_search_mode')
+const mode = ref(SEARCH_MODES.includes(storedMode || '') ? (storedMode as string) : 'keyword')
 
 interface ResultItem {
   key: string
@@ -104,18 +110,45 @@ async function runSearch(q: string, request: number) {
   const text = q.trim()
   if (!text) {
     results.value = []
+    // 修前这里直接 return，而 searchError.value = '' 在它之后才执行：
+    // 一次检索失败后把输入清空，红色"检索失败"横幅会留在空态上方，
+    // 关掉面板再打开也还在（visible 的 watch 同样不清它）。
+    searchError.value = ''
     return
   }
   loading.value = true
   searchError.value = ''
-  const [tasksRes, casesRes, knRes, projRes, filesRes] = await Promise.all([
-    casyContext.tasks.searchTasks(text),
-    casyContext.cases.search(text),
-    casyContext.knowledge.searchIndex(text, false),
-    casyContext.projects.list(text),
-    tauriCallSafe('global_search', {query:text}),
-  ])
-  if (request !== sequence || !visible.value) return
+  let tasksRes, casesRes, knRes, projRes, filesRes
+  try {
+    // 这个数组字面量是**立即求值**的：casyContext.tasks 等任一服务属性是 undefined 时
+    // （插件 Proxy 的 get 落到底层 Reflect.get → undefined，不是抛错），
+    // 读 .searchTasks 就是一次同步 TypeError。runSearch 是 async，于是它变成一个
+    // rejected promise，而两个调用点都把它丢掉（`void runSearch(...)` 和重试按钮的
+    // `@click="runSearch(query, ++sequence)"`）——loading 在上一行刚被置 true，
+    // 没有任何东西会把它清掉：面板永远停在"搜索中…"，只有关掉再打开才恢复
+    // （visible 的 watch 会重置 loading）。按本仓库 canonical P1 的形状补齐。
+    const settled = await Promise.all([
+      casyContext.tasks.searchTasks(text),
+      casyContext.cases.search(text),
+      casyContext.knowledge.searchIndex(text, false),
+      casyContext.projects.list(text),
+      tauriCallSafe('global_search', {query:text}),
+    ])
+    ;[tasksRes, casesRes, knRes, projRes, filesRes] = settled
+  } catch (e) {
+    if (request === sequence) {
+      results.value = []
+      searchError.value = e instanceof Error && e.message ? e.message : '检索失败'
+      loading.value = false
+    }
+    return
+  }
+  if (request !== sequence || !visible.value) {
+    // 只有"我仍是当前请求"时才动 loading：旧响应后到时 loading 归更新的请求管，
+    // 这里把它清掉会让新请求的"搜索中…"中途消失，而结果区还是空的。
+    if (request === sequence) loading.value = false
+    return
+  }
   loading.value = false
 
   const out: ResultItem[] = []
@@ -174,7 +207,10 @@ async function runSearch(q: string, request: number) {
         icon: Folder,
         title: p.name,
         meta: '非案件项目',
-        route: '/projects',
+        // 修前就是 '/projects'：ProjectsView 一行 route 代码都没有，用户选中一个
+        // 具体项目却落在完整未筛选列表上，不知道哪条是自己点的。
+        // 现在带 ?select=<id>，目标视图会高亮并滚到那一行。
+        route: '/projects?select=' + encodeURIComponent(p.id),
       })
     }
   }
@@ -185,24 +221,38 @@ async function runSearch(q: string, request: number) {
   if (mode.value === 'hybrid') {
     semanticLoading.value = true
     semanticTimer = setTimeout(async () => {
-      const response = await casyContext.knowledge.searchIndex(text, true)
-      if (request !== sequence || !visible.value) return
-      semanticLoading.value = false
-      if (!response.ok || !response.data) {
-        semanticWarning.value = response.error || '语义检索不可用，已保留关键词结果'
-        semanticStatus.value = ''
-        return
+      // 修前这里没有 try/catch，而 semanticLoading.value = false 在 await 之后：
+      // casyContext.knowledge 解析失败时它永真，面板上永久挂着一颗"语义检索中"，
+      // 只能关掉再打开面板才恢复。
+      try {
+        await runSemanticSearch(text, request, out)
+      } finally {
+        if (request === sequence) semanticLoading.value = false
       }
-      semanticStatus.value = response.data.semanticStatus || ''
-      semanticWarning.value = response.data.warning || ({not_configured:'语义检索尚未启用',not_indexed:'尚无当前模型的索引'}[response.data.semanticStatus] || '')
-      const knowledge: ResultItem[] = response.data.results.map(k => ({
-        key:'kn-'+k.id,group:'知识',icon:Reading,title:k.title,
-        meta:(k.source === 'fts' ? '' : '语义 · ') + k.content.replace(/\s+/g,' ').slice(0,100),
-        route:'/knowledge?select='+encodeURIComponent(k.id),
-      }))
-      publish([...out.filter(item => item.group !== '知识'), ...knowledge])
     }, 400)
   }
+}
+
+/**
+ * 语义检索单独拆出来：finally 只负责收 loading，业务分支各自 return。
+ * keywordResults 是本轮关键词检索的结果，语义结果要合并上去（替换同名分组）。
+ */
+async function runSemanticSearch(text: string, request: number, keywordResults: ResultItem[]) {
+  const response = await casyContext.knowledge.searchIndex(text, true)
+  if (request !== sequence || !visible.value) return
+  if (!response.ok || !response.data) {
+    semanticWarning.value = response.error || '语义检索不可用，已保留关键词结果'
+    semanticStatus.value = ''
+    return
+  }
+  semanticStatus.value = response.data.semanticStatus || ''
+  semanticWarning.value = response.data.warning || ({not_configured:'语义检索尚未启用',not_indexed:'尚无当前模型的索引'}[response.data.semanticStatus] || '')
+  const knowledge: ResultItem[] = response.data.results.map(k => ({
+    key:'kn-'+k.id,group:'知识',icon:Reading,title:k.title,
+    meta:(k.source === 'fts' ? '' : '语义 · ') + k.content.replace(/\s+/g,' ').slice(0,100),
+    route:'/knowledge?select='+encodeURIComponent(k.id),
+  }))
+  publish([...keywordResults.filter(item => item.group !== '知识'), ...knowledge])
 }
 
 function scheduleSearch() {
@@ -213,7 +263,14 @@ function scheduleSearch() {
   semanticLoading.value = false
   semanticWarning.value = ''
   semanticStatus.value = ''
-  results.value = []
+  // 修前这里不清 searchError：一次检索失败后，把输入清空、或关掉面板再打开，
+  // 红色"检索失败"横幅都还挂在空态上方，用户没有任何办法消除它。
+  searchError.value = ''
+  // 修前每次击键都无条件 results.value = []：把"侵权"改成"侵权案"再改成
+  // "侵权案件"，面板会连着闪三次空。保留上一批结果直到新结果落地
+  // （"搜索中…"本来就有 v-if="loading && !flatResults.length" 守着，
+  // 有旧结果时它不出现，正是想要的效果）。
+  if (!query.value.trim()) results.value = []
   if (query.value.trim()) {
     loading.value = true
     debounceTimer = setTimeout(() => void runSearch(query.value, request), 200)
@@ -222,7 +279,7 @@ function scheduleSearch() {
 watch(query, value => { if (!value.trim()) rememberSearch(previousQuery.value); previousQuery.value = value })
 const previousQuery = ref('')
 watch(query, scheduleSearch)
-watch(mode, value => { localStorage.setItem('casy_global_search_mode', value); scheduleSearch() })
+watch(mode, value => { writeStorage('casy_global_search_mode', value); scheduleSearch() })
 
 watch(visible, v => {
   ++sequence
@@ -232,6 +289,8 @@ watch(visible, v => {
   semanticLoading.value = false
   semanticWarning.value = ''
   semanticStatus.value = ''
+  // 修前不清 searchError：带着一条失败横幅关掉面板，再打开它还在。
+  searchError.value = ''
   if (v) {
     returnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
     query.value = ''
@@ -246,7 +305,11 @@ onBeforeUnmount(() => { ++sequence; if (debounceTimer) clearTimeout(debounceTime
 
 function openSemanticSettings() {
   visible.value = false
-  router.push({ path: '/settings', query: { tab: 'ai' } })
+  // 修前没有 .catch：导航失败时这个 rejection 一路漏到 app.config.errorHandler +
+  // router.onError，变成一份崩溃报告而不是一个 toast。同文件 choose() 的写法是对的。
+  void router.push({ path: '/settings', query: { tab: 'ai' } }).catch(() => {
+    ElMessage.warning('跳转失败：/settings?tab=ai')
+  })
 }
 
 function move(delta: number) {
@@ -279,7 +342,11 @@ function onKeydown(e: KeyboardEvent) {
   } else if (e.key === 'ArrowUp') {
     e.preventDefault()
     move(-1)
-  } else if (e.key === 'Enter') {
+  } else if (e.key === 'Enter' && !e.isComposing) {
+    // 修前没有 isComposing 守卫，整个文件也没有 compositionstart/end。
+    // 这是一个中文应用、这个输入框的主要用途就是中文检索：按 Enter 上词时
+    // e.preventDefault() + choose() 会同时执行——面板关掉，用户被带到
+    // activeIndex 指向的那条结果上，而他们还在打字。
     e.preventDefault()
     choose()
   } else if (e.key === 'Escape') {
@@ -330,14 +397,14 @@ function onKeydown(e: KeyboardEvent) {
           <div ref="listRef" class="cmdk-list">
             <template v-if="flatResults.length">
               <template
-                v-for="(group, gi) in ['项目', '任务', '案件', '开庭', '期限', '案卷', '知识']"
+                v-for="group in ['项目', '任务', '案件', '开庭', '期限', '案卷', '知识']"
                 :key="group"
               >
                 <div
                   v-if="flatResults.some(r => r.group === group)"
                   class="cmdk-group-label"
                 >
-                  <span>{{ ['项目', '任务', '案件', '案卷', '知识'][gi] }}</span>
+                  <span>{{ group }}</span>
                   <span class="cmdk-group-count">{{ groupCounts[group] || 0 }} 项</span>
                 </div>
                 <template v-for="r in flatResults.filter(x => x.group === group)" :key="r.key">
@@ -377,7 +444,10 @@ function onKeydown(e: KeyboardEvent) {
 .cmdk-overlay {
   position: fixed;
   inset: 0;
-  background: rgba(15, 15, 20, 0.42);
+  /* 修前硬编码 rgba(15,15,20,0.42)：--c-overlay 每套主题各有一份
+     （dark 主题是 rgba(0,18,24,0.68)），这是全应用唯一不用它的遮罩，
+     暗色主题下明显比所有 dialog/drawer 更透、色调也偏。 */
+  background: var(--c-overlay);
   backdrop-filter: blur(2px);
   z-index: 3000;
   display: flex;
@@ -449,6 +519,11 @@ function onKeydown(e: KeyboardEvent) {
 .cmdk-recent-row { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 10px 8px; }
 .cmdk-chip { padding: 3px 10px; font-size: 12px; border: 1px solid var(--c-border); border-radius: 12px; background: var(--c-bg-card); color: var(--c-text-regular); cursor: pointer; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .cmdk-chip:hover { border-color: var(--c-primary); color: var(--c-primary); }
+/* 修前只有 :hover：这个面板的整个交互模型就是"点一行/点一个 chip"，
+   按下去没有任何触感反馈，读起来像没响应。同仓库 CaseDetailView 的
+   .dtab:active { transform: translateY(1px) } 是既有惯例。 */
+.cmdk-chip:active { transform: translateY(1px); }
+.cmdk-chip:focus-visible { outline: 2px solid var(--c-primary); outline-offset: 2px; }
 .cmdk-warning { display: flex; align-items: center; gap: 8px; }
 .cmdk-item {
   width: 100%;
@@ -466,6 +541,8 @@ function onKeydown(e: KeyboardEvent) {
 .cmdk-item[data-active='true'] {
   background: var(--c-primary-light);
 }
+.cmdk-item:active { background: var(--c-bg-selected); }
+.cmdk-item:focus-visible { outline: 2px solid var(--c-primary); outline-offset: -2px; }
 .cmdk-item-icon { color: var(--gray-500); flex-shrink: 0; }
 .cmdk-item-body { flex:1; min-width:0; display:flex; flex-direction:column; gap:4px; }
 .cmdk-item-title {
@@ -519,7 +596,11 @@ function onKeydown(e: KeyboardEvent) {
 .cmdk-fade-enter-active .cmdk-panel {
   transition:
     transform var(--motion-base) var(--ease-spring),
-    opacity var(--motion-fast) ease-out;
+    /* 修前第二个属性写的是 CSS 关键字 ease-out（cubic-bezier(0,0,0.58,1)），
+     而 --ease-out 是 cubic-bezier(0.16,1,0.3,1)——两条完全不同的曲线。
+     同一个 transition 块里上一行用 token、这一行用关键字，遮罩和面板
+     在 120ms 的入场里能看出一先一后。 */
+    opacity var(--motion-fast) var(--ease-out);
 }
 .cmdk-fade-enter-from,
 .cmdk-fade-leave-to {
@@ -531,6 +612,15 @@ function onKeydown(e: KeyboardEvent) {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .cmdk-fade-enter-active .cmdk-panel { transition: none; }
+  /* 修前只中和了面板的 transform，遮罩的 opacity var(--motion-fast) 和
+     面板自己的 opacity 那一条腿还在跑——开了减少动效的用户每次 ⌘K
+     仍会看到一次淡入淡出。 */
+  .cmdk-fade-enter-active,
+  .cmdk-fade-leave-active { transition: none; }
+  .cmdk-fade-enter-active .cmdk-panel,
+  .cmdk-fade-leave-active .cmdk-panel { transition: none; }
+  .cmdk-fade-enter-from,
+  .cmdk-fade-leave-to { opacity: 1; }
+  .cmdk-fade-enter-from .cmdk-panel { transform: none; opacity: 1; }
 }
 </style>

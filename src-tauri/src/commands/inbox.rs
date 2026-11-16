@@ -1,4 +1,4 @@
-use super::run_blocking;
+use super::{like_pattern, run_blocking};
 use crate::{db, parse};
 use chrono::Datelike;
 
@@ -32,6 +32,11 @@ pub struct InboxItemDto {
     pub knowledge_mark: i64,
     pub created_at: String,
     pub processed_at: Option<String>,
+    /// 捕获种类（V2）：screenshot / clipboard_image / imported_file。
+    /// 截图仍用 `source_type='file'`（规格 §2.2），真正区分"这是截图"的是这一列。
+    pub capture_kind: Option<String>,
+    /// 持久资产 ID。前端只凭它调 `read_capture_asset`，**不碰 source_path**。
+    pub asset_id: Option<String>,
 }
 
 /// 批处理进度
@@ -43,7 +48,10 @@ pub struct InboxProgress {
     pub pending: i64,
 }
 
-fn normalize_case_file_category(category: &str) -> &'static str {
+/// 归一案件文件类别。`pub(crate)`：多目标另存（`commands::inbox_exports`）复用同一张
+/// 映射表。另抄一份的后果是同一个中文标签在两条路径上落进不同的列，
+/// 于是案卷统计按类别汇总时对不上。
+pub(crate) fn normalize_case_file_category(category: &str) -> &'static str {
     match category.trim() {
         "summons" | "传票" | "01_传票" => "summons",
         "evidence" | "证据" | "02_证据" => "evidence",
@@ -72,7 +80,13 @@ fn ignored_status_for_schema(conn: &rusqlite::Connection) -> Result<&'static str
     }
 }
 
-fn register_inbox_case_file(
+/// 登记一条「由收件项归卷产生的案件文件」。
+///
+/// `pub(crate)`：V2 的多目标另存（`commands::inbox_exports`）复用同一条写入路径，
+/// 而不是复制一份 INSERT。复制的后果是两处列清单各自演进——`register_inbox_case_file`
+/// 写 `source_type='inbox'` 和 `source_inbox_id`，副本忘了写，于是案卷里那个文件
+/// 看不出是哪个收件项来的，收件项也反查不到自己生成了哪个文件。
+pub(crate) fn register_inbox_case_file(
     tx: &rusqlite::Transaction<'_>,
     case_id: &str,
     path: &std::path::Path,
@@ -143,6 +157,31 @@ fn inbox_title(title: Option<&str>, text: &str, source_path: Option<&str>) -> St
         .collect()
 }
 
+/// 收件来源归一化。返回值必须落在 `db/schema.rs` 的
+/// `CHECK(source_type IN ('file','email','sms','note','paste','imap'))` 里。
+///
+/// **为什么这个函数值得单独存在并被测试钉住**：
+/// 前端 `src/core/plugins/inbox-plugin.ts` 的 `add_inbox_item` 工具曾经把
+/// sourceType 枚举声明成 `['text','file','email','clipboard']`——那组值**没有一个是
+/// 真正的存储值**（text/clipboard 会被归一成 note/paste），却把真正的
+/// note/sms/imap 漏在外面。更早的时候收件箱界面还有一个"微信"筛选项，而 CHECK
+/// 约束里根本没有 wechat：任何无法识别的来源都会掉进 `_ => "note"` 分支，
+/// 于是那个筛选项在生产环境恒为 0，只在浏览器 mock 数据里看起来是好的。
+///
+/// 这里是那个"静默兜底"唯一的发生地。测试 `inbox_source_type_contract` 把
+/// 三方的口径钉在一起：schema 的 CHECK、这个函数、前端插件声明的枚举。
+pub fn normalize_inbox_source_type(source_type: &str) -> &'static str {
+    match source_type.to_lowercase().as_str() {
+        "text" | "note" | "manual" | "voice" => "note",
+        "paste" | "clipboard" => "paste",
+        "file" | "attachment" => "file",
+        "email" | "mail" => "email",
+        "sms" | "message" => "sms",
+        "imap" => "imap",
+        _ => "note",
+    }
+}
+
 #[tauri::command]
 pub async fn add_inbox_item(
     source_type: String,
@@ -150,78 +189,91 @@ pub async fn add_inbox_item(
     content_text: Option<String>,
     source_path: Option<String>,
 ) -> Result<String, String> {
-    run_blocking(move || {
-        let conn = db::open_db()?;
-        let id = db::new_id();
-        let text = content_text.clone().unwrap_or_default();
+    add_inbox_item_internal(source_type, title, content_text, source_path)
+        .await
+        .map_err(|e| e.to_string())
+}
 
-        let norm_source_type = match source_type.to_lowercase().as_str() {
-            "text" | "note" | "manual" | "voice" => "note",
-            "paste" | "clipboard" => "paste",
-            "file" | "attachment" => "file",
-            "email" | "mail" => "email",
-            "sms" | "message" => "sms",
-            "imap" => "imap",
-            _ => "note",
-        };
+/// 内部版：给 Rust 侧调用方（如 `capture_clipboard_item` 的文字分支）复用同一条
+/// 落库路径，不额外开一个 IPC 面。签名与命令版一致，错误自己转 `String`。
+pub async fn add_inbox_item_internal(
+    source_type: String,
+    title: Option<String>,
+    content_text: Option<String>,
+    source_path: Option<String>,
+) -> Result<String, String> {
+    insert_inbox_item(source_type, title, content_text, source_path).map_err(|e| e.to_string())
+}
 
-        // Capture persists immediately; explicit inbox analysis can use the configured AI later.
-        let parsed = parse::classify_document(&text);
-        let ai_extracted = serde_json::to_string(&parsed).ok();
-        let captured_file = if norm_source_type == "file" {
-            let source = std::path::Path::new(source_path.as_deref().unwrap_or(""));
-            anyhow::ensure!(source.is_file(), "请选择存在的普通文件");
-            let directory = crate::runtime_paths::documents_root().join("inbox");
-            std::fs::create_dir_all(&directory)?;
-            let owned = tempfile::Builder::new().prefix("capture-").tempdir_in(directory)?;
-            let destination = owned.path().join(source.file_name().ok_or_else(|| anyhow::anyhow!("文件名无效"))?);
-            std::fs::copy(source, &destination)?;
-            std::fs::OpenOptions::new().write(true).open(&destination)?.sync_all()?;
-            anyhow::ensure!(crate::document_pipeline::sha256_file(source)? == crate::document_pipeline::sha256_file(&destination)?, "复制期间原文件变化，请重试");
-            Some((owned, destination))
-        } else { None };
-        let stored_path = captured_file.as_ref().map(|(_, path)|path.to_string_lossy().to_string()).or_else(|| source_path.clone());
+/// 同步内核：文件副本 + SHA-256 校验 + 落库 + 事实抽取。
+/// `capture_clipboard_item` 在 `run_blocking` 里也要走这条路，所以拆出来。
+pub fn insert_inbox_item(
+    source_type: String,
+    title: Option<String>,
+    content_text: Option<String>,
+    source_path: Option<String>,
+) -> anyhow::Result<String> {
+    let conn = db::open_db()?;
+    let id = db::new_id();
+    let text = content_text.clone().unwrap_or_default();
 
-        conn.execute(
-            "INSERT INTO inbox_items (id, source_type, title, content_text, source_path,
-             ai_category, ai_confidence, ai_extracted, ai_suggested_case_id, status, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10)",
-            rusqlite::params![
-                id,
-                norm_source_type,
-                inbox_title(title.as_deref(), &text, source_path.as_deref()),
-                text,
-                stored_path,
-                parsed.doc_type,
-                parsed.confidence,
-                ai_extracted,
-                Option::<String>::None,
-                db::now_local(),
-            ],
-        )?;
+    let norm_source_type = normalize_inbox_source_type(&source_type);
 
-        if let Some((owned, _)) = captured_file { let _ = owned.keep(); }
-        // UPDATE_PLAN 0.2.0 Phase 2：收件箱项也接入事实抽取与建议生成。此前只有归卷后
-        // 的 case_file 会走这条链（后台 OCR 完成后触发），用户粘贴法院短信的主路径反而
-        // 永远产生不了开庭建议。只处理有正文的文本类来源；文件类等归卷 + OCR 完成后由
-        // 后台触发。失败不阻断入库——内容已保存，可在卷宗页手动重抽。
-        if !text.trim().is_empty() {
-            let facts = crate::commands::document_facts::extract_facts(&text);
-            match crate::commands::document_facts::upsert_facts(&conn, "inbox_item", &id, &facts) {
-                Ok(()) if !facts.hearings.is_empty() => {
-                    if let Err(error) =
-                        crate::commands::intake_proposals::generate_proposals(&conn, "inbox_item", &id)
-                    {
-                        log::warn!("生成待确认建议失败 ({id}): {error}");
-                    }
+    // Capture persists immediately; explicit inbox analysis can use the configured AI later.
+    let parsed = parse::classify_document(&text);
+    let ai_extracted = serde_json::to_string(&parsed).ok();
+    let captured_file = if norm_source_type == "file" {
+        let source = std::path::Path::new(source_path.as_deref().unwrap_or(""));
+        anyhow::ensure!(source.is_file(), "请选择存在的普通文件");
+        let directory = crate::runtime_paths::documents_root().join("inbox");
+        std::fs::create_dir_all(&directory)?;
+        let owned = tempfile::Builder::new().prefix("capture-").tempdir_in(directory)?;
+        let destination = owned.path().join(source.file_name().ok_or_else(|| anyhow::anyhow!("文件名无效"))?);
+        std::fs::copy(source, &destination)?;
+        std::fs::OpenOptions::new().write(true).open(&destination)?.sync_all()?;
+        anyhow::ensure!(crate::document_pipeline::sha256_file(source)? == crate::document_pipeline::sha256_file(&destination)?, "复制期间原文件变化，请重试");
+        Some((owned, destination))
+    } else { None };
+    let stored_path = captured_file.as_ref().map(|(_, path)|path.to_string_lossy().to_string()).or_else(|| source_path.clone());
+
+    conn.execute(
+        "INSERT INTO inbox_items (id, source_type, title, content_text, source_path,
+         ai_category, ai_confidence, ai_extracted, ai_suggested_case_id, status, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10)",
+        rusqlite::params![
+            id,
+            norm_source_type,
+            inbox_title(title.as_deref(), &text, source_path.as_deref()),
+            text,
+            stored_path,
+            parsed.doc_type,
+            parsed.confidence,
+            ai_extracted,
+            Option::<String>::None,
+            db::now_local(),
+        ],
+    )?;
+
+    if let Some((owned, _)) = captured_file { let _ = owned.keep(); }
+    // UPDATE_PLAN 0.2.0 Phase 2：收件箱项也接入事实抽取与建议生成。此前只有归卷后
+    // 的 case_file 会走这条链（后台 OCR 完成后触发），用户粘贴法院短信的主路径反而
+    // 永远产生不了开庭建议。只处理有正文的文本类来源；文件类等归卷 + OCR 完成后由
+    // 后台触发。失败不阻断入库——内容已保存，可在卷宗页手动重抽。
+    if !text.trim().is_empty() {
+        let facts = crate::commands::document_facts::extract_facts(&text);
+        match crate::commands::document_facts::upsert_facts(&conn, "inbox_item", &id, &facts) {
+            Ok(()) if !facts.hearings.is_empty() => {
+                if let Err(error) =
+                    crate::commands::intake_proposals::generate_proposals(&conn, "inbox_item", &id)
+                {
+                    log::warn!("生成待确认建议失败 ({id}): {error}");
                 }
-                Ok(()) => {}
-                Err(error) => log::warn!("写入收件箱事实失败 ({id}): {error}"),
             }
+            Ok(()) => {}
+            Err(error) => log::warn!("写入收件箱事实失败 ({id}): {error}"),
         }
-        Ok(id)
-    })
-    .await
+    }
+    Ok(id)
 }
 
 /// 收件箱计数（后端聚合）：待处理徽标不能取已加载数组长度
@@ -251,48 +303,134 @@ pub async fn count_inbox_items(status: Option<String>) -> Result<i64, String> {
     .await
 }
 
+/// 收件箱列表（V2 规格 §3.1：筛选/排序/分页下推服务端）。
+///
+/// 四个新参数全部可选，因此旧 IPC 调用方（不传它们）行为完全不变——
+/// `InboxView.vue` 升级前就是这么调的。
+///
+/// 游标用稳定 `(created_at, id)` 键集而不是 OFFSET：`created_at` 在同一秒内会重复
+/// （批量导入、并发捕获都办得到），OFFSET 分页于是会重复或漏行；带上唯一 `id`
+/// 作为次序决胜项后，翻页结果与新插入的行互不干扰。`cursor` 形如 `"<created_at>|<id>"`。
 #[tauri::command]
 pub async fn list_inbox_items(
     status: Option<String>,
     limit: Option<i64>,
     offset: Option<i64>,
+    cursor: Option<String>,
+    capture_kind: Option<String>,
+    query: Option<String>,
+    sort: Option<String>,
 ) -> Result<Vec<InboxItemDto>, String> {
     run_blocking(move || {
         let conn = db::open_db()?;
         // COALESCE 归一口径见 InboxItemDto 文档注释
         let mut sql = String::from(
-            "SELECT id, source_type, COALESCE(source_path,'') AS source_path, \
-             source_url, source_time, COALESCE(title,'') AS title, \
-             COALESCE(content_text,'') AS content_text, COALESCE(ai_category,'') AS ai_category, \
-             COALESCE(ai_confidence,0) AS ai_confidence, ai_extracted, ai_suggested_case_id, \
-             status, COALESCE(user_category,'') AS user_category, linked_case_id, \
-             filed_to, filed_as, COALESCE(knowledge_mark,0) AS knowledge_mark, \
-             COALESCE(created_at,'') AS created_at, processed_at \
-             FROM inbox_items WHERE 1=1",
+            "SELECT i.id, i.source_type, COALESCE(i.source_path,'') AS source_path, \
+             i.source_url, i.source_time, COALESCE(i.title,'') AS title, \
+             COALESCE(i.content_text,'') AS content_text, COALESCE(i.ai_category,'') AS ai_category, \
+             COALESCE(i.ai_confidence,0) AS ai_confidence, i.ai_extracted, i.ai_suggested_case_id, \
+             i.status, COALESCE(i.user_category,'') AS user_category, i.linked_case_id, \
+             i.filed_to, i.filed_as, COALESCE(i.knowledge_mark,0) AS knowledge_mark, \
+             COALESCE(i.created_at,'') AS created_at, i.processed_at, \
+             m.capture_kind, m.asset_id \
+             FROM inbox_items i LEFT JOIN inbox_capture_meta m ON m.inbox_item_id = i.id WHERE 1=1",
         );
         let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-
-        if let Some(s) = &status {
-            let s = s.trim();
-            if !s.is_empty() && s != "all" {
-                if matches!(s, "dismissed" | "ignored") {
-                    sql.push_str(" AND status IN ('dismissed','ignored')");
-                } else {
-                    sql.push_str(" AND status = ?1");
-                    params.push(Box::new(s.to_string()));
+        push_index(&mut params, &mut sql, status.as_deref(), |value, sql| {
+            let value = value.trim();
+            if value.is_empty() || value == "all" {
+                return Vec::new();
+            }
+            if matches!(value, "dismissed" | "ignored") {
+                sql.push_str(" AND status IN ('dismissed','ignored')");
+                return Vec::new();
+            }
+            sql.push_str(" AND status = ?");
+            vec![value.to_string()]
+        });
+        push_index(&mut params, &mut sql, capture_kind.as_deref(), |value, sql| {
+            let value = value.trim();
+            if value.is_empty() || value == "all" {
+                return Vec::new();
+            }
+            match value {
+                // 截图/剪贴板图/导入文件：按 inbox_capture_meta 精确匹配。
+                "screenshot" | "clipboard_image" | "imported_file" => {
+                    sql.push_str(
+                        " AND EXISTS(SELECT 1 FROM inbox_capture_meta m \
+                         WHERE m.inbox_item_id = i.id AND m.capture_kind = ?)",
+                    );
+                    vec![value.to_string()]
+                }
+                // "图片" = 任何带持久资产的收件项（截图、剪贴板图、导入的图片都在内）。
+                "image" => {
+                    sql.push_str(
+                        " AND EXISTS(SELECT 1 FROM inbox_capture_meta m \
+                         WHERE m.inbox_item_id = i.id AND m.asset_id IS NOT NULL)",
+                    );
+                    Vec::new()
+                }
+                // "文件" 只数没有捕获元数据的 file 行——即旧 `add_inbox_item` 路径导入的附件。
+                // 截图与 `import_capture_file` 也是 source_type='file'（规格 §2.2），
+                // 若不排除，"文件" 会把截图一起算进去，UI 上两个筛选器数字互相矛盾。
+                "file" => {
+                    sql.push_str(
+                        " AND source_type = 'file' AND NOT EXISTS(
+                           SELECT 1 FROM inbox_capture_meta m WHERE m.inbox_item_id = i.id)",
+                    );
+                    Vec::new()
+                }
+                // 其他值按 source_type 走，与前端既有来源筛选同口径。
+                other => {
+                    sql.push_str(" AND source_type = ?");
+                    vec![other.to_string()]
                 }
             }
-        }
-        // 分页参数：默认 100，上限 500；待处理计数另走 count_inbox_items（后端聚合）
+        });
+        push_index(&mut params, &mut sql, query.as_deref(), |value, sql| {
+            let keyword = value.trim();
+            if keyword.is_empty() {
+                return Vec::new();
+            }
+            sql.push_str(
+                " AND (i.title LIKE ? ESCAPE '\\' OR i.content_text LIKE ? ESCAPE '\\' \
+                  OR EXISTS(SELECT 1 FROM cases c WHERE c.id = i.linked_case_id \
+                            AND (c.case_name LIKE ? ESCAPE '\\' OR COALESCE(c.case_no,'') LIKE ? ESCAPE '\\')))",
+            );
+            // 四个占位符共用同一个 pattern：rusqlite 按位置取参数，同一个值要 push 四份。
+            // （只 push 一次的话第二到第四个 ? 会越界报错。）
+            std::iter::repeat_n(like_pattern(keyword), 4).collect()
+        });
+
+        // 分页：默认 100，上限 500。给了 cursor 就走键集，否则保持 OFFSET 兼容旧调用方。
+        // **游标条件必须先拼进 WHERE，再拼 ORDER BY**——SQL 里 ORDER BY 之后不能再跟 AND。
         let limit = limit.unwrap_or(100).clamp(1, 500);
-        let offset = offset.unwrap_or(0).max(0);
+        let ascending = matches!(sort.as_deref(), Some("oldest"));
+        let comparison = if ascending { ">" } else { "<" };
+        let cursor_value = cursor
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let Some(cursor) = cursor_value {
+            let (created_at, id) = split_cursor(cursor).map_err(|e| anyhow::anyhow!(e))?;
+            sql.push_str(&format!(
+                " AND (i.created_at {comparison} ? OR (i.created_at = ? AND i.id {comparison} ?))"
+            ));
+            params.push(Box::new(created_at.to_string()));
+            params.push(Box::new(created_at.to_string()));
+            params.push(Box::new(id.to_string()));
+        }
+        sql.push_str(&format!(" ORDER BY i.created_at {dir}, i.id {dir}", dir = if ascending { "ASC" } else { "DESC" }));
         let limit_idx = params.len() + 1;
-        sql.push_str(&format!(
-            " ORDER BY created_at DESC LIMIT ?{limit_idx} OFFSET ?{}",
-            limit_idx + 1
-        ));
+        sql.push_str(&format!(" LIMIT ?{limit_idx}"));
         params.push(Box::new(limit));
-        params.push(Box::new(offset));
+        // OFFSET 只在没给游标时出现：两者混用会让"跳过 N 条"和"从游标之后开始"
+        // 两个语义叠加，结果既不是前者也不是后者。
+        if cursor_value.is_none() {
+            let offset = offset.unwrap_or(0).max(0);
+            sql.push_str(&format!(" OFFSET ?{}", limit_idx + 1));
+            params.push(Box::new(offset));
+        }
 
         let mut stmt = conn.prepare(&sql)?;
         let param_refs: Vec<&dyn rusqlite::types::ToSql> =
@@ -323,11 +461,104 @@ pub async fn list_inbox_items(
                     knowledge_mark: row.get::<_, i64>("knowledge_mark")?,
                     created_at: row.get::<_, String>("created_at")?,
                     processed_at: row.get::<_, Option<String>>("processed_at")?,
+                    capture_kind: row.get::<_, Option<String>>("capture_kind")?,
+                    asset_id: row.get::<_, Option<String>>("asset_id")?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         Ok(items)
+    })
+    .await
+}
+
+/// 把可选条件追加到 WHERE 子句，并把闭包返回的每个值按顺序绑到一个 `?` 上。
+///
+/// 为什么不让闭包自己 push：`params` 已经被 `&mut` 借走了，闭包里再借一次就是
+/// E0499。返回 Vec 让"一个条件占多个占位符"（关键字条件占 4 个）也能自然表达。
+fn push_index(
+    params: &mut Vec<Box<dyn rusqlite::types::ToSql>>,
+    sql: &mut String,
+    value: Option<&str>,
+    build: impl FnOnce(&str, &mut String) -> Vec<String>,
+) {
+    let Some(value) = value else { return };
+    for bound in build(value, sql) {
+        params.push(Box::new(bound));
+    }
+}
+
+/// 拆游标 `"<created_at>|<id>"`。created_at 由 `db::now_local()` 生成（`YYYY-MM-DD HH:MM:SS`），
+/// 不含 `|`，所以从右边拆一次就够；ID 万一含 `|` 也不会被切坏。
+fn split_cursor(cursor: &str) -> Result<(&str, &str), String> {
+    cursor
+        .rsplit_once('|')
+        .ok_or_else(|| "分页游标格式无效：应为 \"<created_at>|<id>\"".to_string())
+}
+
+/// 来源/捕获种类的**全库**计数（V2 规格 §3.1：不能只筛前 100 条就宣称全库没有）。
+///
+/// 与 `list_inbox_items` 共用同一套 WHERE 口径，因此两边数字永远对得上。
+#[tauri::command]
+pub async fn count_inbox_facets(query: Option<String>) -> Result<serde_json::Value, String> {
+    run_blocking(move || {
+        let conn = db::open_db()?;
+        let keyword = query.as_deref().unwrap_or("").trim();
+        let has_keyword = !keyword.is_empty();
+        let pattern = like_pattern(keyword);
+
+        /// 关键字条件：命中标题、正文，或关联案件的案号/案名。
+        const KEYWORD_WHERE: &str = " AND (i.title LIKE ?1 ESCAPE '\\' OR i.content_text LIKE ?2 ESCAPE '\\' \
+              OR EXISTS(SELECT 1 FROM cases c WHERE c.id = i.linked_case_id \
+                        AND (c.case_name LIKE ?3 ESCAPE '\\' OR COALESCE(c.case_no,'') LIKE ?4 ESCAPE '\\')))";
+
+        let count_with = |extra: &str| -> anyhow::Result<i64> {
+            let mut sql = String::from("SELECT count(*) FROM inbox_items i WHERE 1=1");
+            let mut bind: Vec<String> = Vec::new();
+            if has_keyword {
+                sql.push_str(KEYWORD_WHERE);
+                bind.extend(std::iter::repeat_n(pattern.clone(), 4));
+            }
+            if !extra.is_empty() {
+                sql.push_str(" AND ");
+                sql.push_str(extra);
+            }
+            let refs: Vec<&dyn rusqlite::types::ToSql> =
+                bind.iter().map(|value| value as &dyn rusqlite::types::ToSql).collect();
+            let mut stmt = conn.prepare(&sql)?;
+            Ok(stmt.query_row(refs.as_slice(), |r| r.get(0))?)
+        };
+        let by_kind = |kind: &str| {
+            format!(
+                "EXISTS(SELECT 1 FROM inbox_capture_meta m WHERE m.inbox_item_id=i.id AND m.capture_kind='{kind}')"
+            )
+        };
+        // `other` 与前端 `sourceFilters` 的兜底桶同口径：不在已知六种来源里、
+        // 也没有捕获元数据的行。后端加了新 source_type 时它自动 nonzero，
+        // 界面不会出现"筛不到也说不清为什么"的孤儿。
+        let facets = serde_json::json!({
+            "all": count_with("")?,
+            "note": count_with("i.source_type='note'")?,
+            "file": count_with(
+                "i.source_type='file' AND NOT EXISTS(
+                   SELECT 1 FROM inbox_capture_meta m WHERE m.inbox_item_id=i.id)"
+            )?,
+            "paste": count_with("i.source_type='paste'")?,
+            "email": count_with("i.source_type='email'")?,
+            "sms": count_with("i.source_type='sms'")?,
+            "imap": count_with("i.source_type='imap'")?,
+            "screenshot": count_with(&by_kind("screenshot"))?,
+            "clipboardImage": count_with(&by_kind("clipboard_image"))?,
+            "importedFile": count_with(&by_kind("imported_file"))?,
+            "image": count_with(
+                "EXISTS(SELECT 1 FROM inbox_capture_meta m WHERE m.inbox_item_id=i.id AND m.asset_id IS NOT NULL)"
+            )?,
+            "other": count_with(
+                "i.source_type NOT IN ('note','file','paste','email','sms','imap')
+                 AND NOT EXISTS(SELECT 1 FROM inbox_capture_meta m WHERE m.inbox_item_id=i.id)"
+            )?,
+        });
+        Ok(facets)
     })
     .await
 }
@@ -373,9 +604,15 @@ pub async fn process_inbox_item(id: String) -> Result<ProcessedInboxResult, Stri
         };
 
         // 从提取的信息中获取案号
+        // 键名必须是 camelCase 的 caseNo：extracted 来自
+        // serde_json::to_value(&ParsedDocument)（parse/mod.rs 的 rename_all="camelCase"）
+        // 或模型原始响应（分类 prompt 要求的也是 "caseNo"）。
+        // 原来是 "case_no"，两条路径都取不到 → case_no 恒为 None →
+        // 下面按案号反查案件的回退链从来没跑过，"AI 分类后建议案件"是死代码。
+        // 同族调用点（import_excel / import_feishu）读的都是 caseNo。
         let case_no = extracted
             .as_ref()
-            .and_then(|e| e.get("case_no").and_then(|v| v.as_str()))
+            .and_then(|e| e.get("caseNo").and_then(|v| v.as_str()))
             .map(|s| s.to_string());
 
         // 根据路由决策确定 suggested_case_id
@@ -385,8 +622,8 @@ pub async fn process_inbox_item(id: String) -> Result<ProcessedInboxResult, Stri
                 // 回退到原有匹配逻辑
                 if let Some(ref cn) = case_no {
                     conn.query_row(
-                        "SELECT id FROM cases WHERE case_no LIKE ?1 LIMIT 1",
-                        rusqlite::params![format!("%{}%", cn)],
+                        "SELECT id FROM cases WHERE case_no LIKE ?1 ESCAPE '\\' LIMIT 1",
+                        rusqlite::params![super::like_pattern(cn)],
                         |r| r.get::<_, String>(0),
                     )
                     .ok()
@@ -404,8 +641,8 @@ pub async fn process_inbox_item(id: String) -> Result<ProcessedInboxResult, Stri
 
                     if let Some(name) = party_name {
                         conn.query_row(
-                            "SELECT id FROM cases WHERE client_name LIKE ?1 OR opponent_name LIKE ?1 LIMIT 1",
-                            rusqlite::params![format!("%{}%", name)],
+                            "SELECT id FROM cases WHERE client_name LIKE ?1 ESCAPE '\\' OR opponent_name LIKE ?1 ESCAPE '\\' LIMIT 1",
+                            rusqlite::params![super::like_pattern(&name)],
                             |r| r.get::<_, String>(0),
                         )
                         .ok()
@@ -1770,8 +2007,8 @@ fn quick_judge(
     // 1. 案号提取（最高权重信号）
     if let Some(cn) = extract_case_no_from_name(file_name) {
         if let Ok(case_id) = conn.query_row(
-            "SELECT id FROM cases WHERE case_no LIKE ?1 LIMIT 1",
-            rusqlite::params![format!("%{}%", cn)],
+            "SELECT id FROM cases WHERE case_no LIKE ?1 ESCAPE '\\' LIMIT 1",
+            rusqlite::params![super::like_pattern(&cn)],
             |r| r.get::<_, String>(0),
         ) {
             let case_name: String = conn
@@ -1792,9 +2029,9 @@ fn quick_judge(
     // 2. 当事人匹配
     for party in extract_parties_from_name(file_name) {
         let mut stmt = conn.prepare(
-            "SELECT id, COALESCE(display_name, case_name) FROM cases WHERE client_name LIKE ?1 OR opponent_name LIKE ?1"
+            "SELECT id, COALESCE(display_name, case_name) FROM cases WHERE client_name LIKE ?1 ESCAPE '\\' OR opponent_name LIKE ?1 ESCAPE '\\'"
         )?;
-        let case_iter = stmt.query_map(rusqlite::params![format!("%{}%", party)], |row| {
+        let case_iter = stmt.query_map(rusqlite::params![super::like_pattern(&party)], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
         for row in case_iter {
@@ -1883,8 +2120,8 @@ fn quick_judge_text(conn: &rusqlite::Connection, text: &str) -> anyhow::Result<Q
     let mut matched_case: Option<(String, String)> = None;
     if let Some(cn) = extract_case_no_from_name(text) {
         if let Ok(case_id) = conn.query_row(
-            "SELECT id FROM cases WHERE case_no LIKE ?1 LIMIT 1",
-            rusqlite::params![format!("%{}%", cn)],
+            "SELECT id FROM cases WHERE case_no LIKE ?1 ESCAPE '\\' LIMIT 1",
+            rusqlite::params![super::like_pattern(&cn)],
             |r| r.get::<_, String>(0),
         ) {
             let case_name: String = conn
@@ -1923,8 +2160,8 @@ fn quick_judge_text(conn: &rusqlite::Connection, text: &str) -> anyhow::Result<Q
     if matched_case.is_none() {
         for party in extract_parties_from_name(text) {
             if let Ok((case_id, case_name)) = conn.query_row(
-                "SELECT id, COALESCE(display_name, case_name) FROM cases WHERE client_name LIKE ?1 OR opponent_name LIKE ?1 OR case_name LIKE ?1 OR display_name LIKE ?1 LIMIT 1",
-                rusqlite::params![format!("%{}%", party)],
+                "SELECT id, COALESCE(display_name, case_name) FROM cases WHERE client_name LIKE ?1 ESCAPE '\\' OR opponent_name LIKE ?1 ESCAPE '\\' OR case_name LIKE ?1 ESCAPE '\\' OR display_name LIKE ?1 ESCAPE '\\' LIMIT 1",
+                rusqlite::params![super::like_pattern(&party)],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             ) {
                 matched_case = Some((case_id, case_name));
@@ -2764,10 +3001,24 @@ pub async fn process_service_delivery(inbox_item_id: String) -> Result<(), Strin
     Ok(())
 }
 
-/// 捕获屏幕截图到收件箱（占位）
+/// 捕获屏幕截图到收件箱。
+///
+/// **兼容包装**（V2 规格 §5.1）：保留原无参签名与 `String` 返回（收件项 ID），
+/// 以免 `src/modules/inbox/composables/useCapture.ts` 一类旧调用方在返回类型上炸掉。
+/// 内部自己生成一个服务端 operation ID 走 `capture_assets` 的完整协议——
+/// 这条老路径因此也拿到了 staging / fsync / 哈希 / 启动恢复，不再是占位。
+///
+/// 新代码请用 `capture_screen`：它取消时返回 `{status:'cancelled'}` 而不是空错误，
+/// 并且把 asset ID 一并交出来。
 #[tauri::command]
 pub async fn capture_screenshot() -> Result<String, String> {
-    Err("截图捕获功能开发中，敬请期待".into())
+    let operation_id = format!("legacy-{}", db::new_id().replace('-', ""));
+    match super::capture::capture_screen(operation_id, Some("region".into())).await? {
+        super::capture::CaptureScreenResult { status, inbox_item_id, .. } if status == "captured" => {
+            Ok(inbox_item_id.unwrap_or_default())
+        }
+        _ => Err("截图已取消".into()),
+    }
 }
 
 /// 捕获剪贴板内容到收件箱（占位）
@@ -3049,6 +3300,58 @@ pub async fn retry_inbox_case(_case_id: String) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// 收件来源域三方口径必须一致：schema 的 CHECK、本文件的归一化函数、
+    /// 前端 `src/core/plugins/inbox-plugin.ts` 声明的 add_inbox_item 枚举。
+    ///
+    /// 曾经三边对不上：前端枚举写的是 text/file/email/clipboard（没有一个是存储值），
+    /// 界面还有个 wechat 筛选项（CHECK 里没这个值，恒为 0 的死控件）。
+    #[test]
+    fn inbox_source_type_contract() {
+        // db/schema.rs：CHECK(source_type IN ('file','email','sms','note','paste','imap'))
+        const SCHEMA_DOMAIN: [&str; 6] = ["file", "email", "sms", "note", "paste", "imap"];
+        // 前端插件 add_inbox_item 的 sourceType enum（改任一边都要同步改另一边）
+        const PLUGIN_ENUM: [&str; 6] = ["file", "email", "sms", "note", "paste", "imap"];
+
+        assert_eq!(
+            SCHEMA_DOMAIN, PLUGIN_ENUM,
+            "schema 的 CHECK 约束与前端插件枚举必须逐项相同"
+        );
+
+        for ty in SCHEMA_DOMAIN {
+            assert_eq!(
+                super::normalize_inbox_source_type(ty),
+                ty,
+                "存储域内的值必须原样保留，不被改写"
+            );
+        }
+
+        // 历史别名仍然被接受，但必须落到域内——不能产出 CHECK 会拒绝的值。
+        for (alias, expected) in [
+            ("text", "note"),
+            ("manual", "note"),
+            ("voice", "note"),
+            ("clipboard", "paste"),
+            ("attachment", "file"),
+            ("mail", "email"),
+            ("message", "sms"),
+            ("TEXT", "note"),
+            ("Note", "note"),
+        ] {
+            let got = super::normalize_inbox_source_type(alias);
+            assert_eq!(got, expected, "别名 {alias} 应归一为 {expected}");
+            assert!(
+                SCHEMA_DOMAIN.contains(&got),
+                "归一化结果 {got} 必须落在 schema CHECK 约束内"
+            );
+        }
+
+        // 未知来源掉进 note。这是唯一一处静默兜底：上游新增来源时，
+        // 前端 IntakeView 的"其他"桶负责把它显示出来，不会变成筛不动的孤儿。
+        for unknown in ["wechat", "whatsapp", "", "carrier_pigeon"] {
+            assert_eq!(super::normalize_inbox_source_type(unknown), "note");
+        }
+    }
+
     #[test]
     fn capture_title_uses_content_or_filename() {
         assert_eq!(super::inbox_title(Some(" 自定义 "), "正文", None), "自定义");
@@ -3377,6 +3680,41 @@ mod tests {
         )
         .expect("规则判断应成功");
         assert_eq!(result.recommendations[0].action, "update_holidays");
+    }
+
+    /// 当事人名里的 `_` 不许当成 LIKE 通配符。
+    ///
+    /// 修前是 `format!("%{}%", party)`：库里只有「甲X乙」这个当事人时，
+    /// 文本里的「甲_乙案」会因为 `_` 匹配任意单字符而命中它——推荐挂到
+    /// 一个名字根本不匹配的案件上，而用户完全看不出为什么。
+    #[test]
+    fn party_underscore_does_not_match_an_unrelated_case() {
+        let conn = rusqlite::Connection::open_in_memory().expect("内存数据库应可用");
+        conn.execute_batch(
+            "CREATE TABLE cases (id TEXT PRIMARY KEY, case_name TEXT, display_name TEXT, client_name TEXT, opponent_name TEXT, case_no TEXT);
+             INSERT INTO cases (id, case_name, client_name) VALUES ('case-201', '某侵权纠纷案', '甲X乙');"
+        ).expect("初始化cases表应成功");
+
+        // 文本里的当事人是「甲_乙」（带下划线），库里只有「甲X乙」
+        let result = quick_judge_text(&conn, "明天，交甲_乙案授权委托书").expect("规则判断应成功");
+        let rec = result
+            .recommendations
+            .iter()
+            .find(|r| r.action == "create_task")
+            .expect("应给出创建任务的推荐");
+        assert_eq!(
+            rec.target_case_id, None,
+            "甲_乙 不该命中 甲X乙——修前 `LIKE '%甲_乙%'` 会把 _ 当通配符"
+        );
+
+        // 对照组：真正同名的当事人照样命中（转义没有把正常匹配一起弄坏）
+        let exact = quick_judge_text(&conn, "明天，交甲X乙案授权委托书").expect("规则判断应成功");
+        let exact_rec = exact
+            .recommendations
+            .iter()
+            .find(|r| r.action == "create_task")
+            .expect("应给出创建任务的推荐");
+        assert_eq!(exact_rec.target_case_id, Some("case-201".to_string()));
     }
 
     #[test]

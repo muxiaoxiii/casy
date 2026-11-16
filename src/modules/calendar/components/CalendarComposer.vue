@@ -41,6 +41,10 @@ async function submit(e?: KeyboardEvent) {
     const result = await casyContext.calendar.createEvent(event)
     if (!result.ok) { error.value = result.error || '创建失败'; return }
     text.value = ''; caseId.value = ''; emit('created', event.eventDate)
+  } catch (e) {
+    // 只有 finally 没有 catch：IPC 桥一抛就是个 unhandled rejection，
+    // 而 error 永远是空字符串——用户点了回车，输入框没清、什么提示都没有。
+    error.value = e instanceof Error ? e.message : String(e)
   } finally { busy.value = false }
 }
 </script>

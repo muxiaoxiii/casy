@@ -66,10 +66,15 @@ async function setupListener() {
 
       // 仅 R2/R3 显示横幅，R4 也会显示（逾期更紧急）
       if (level === 'R2' || level === 'R3' || level === 'R4') {
+        // 修前 colorMap 里写死 9 个 hex（#FDF6EC/#E6A23C/#FEF0F0/#F56C6C/#FDE2E2/#C00000）：
+        // 在 dark / docket-dark / solarized-dark 三套主题下，深色界面顶部会横过一条
+        // 亮粉/亮橙板，和整套 UI 的明度完全脱节。
+        // 现在全部走语义令牌；R3/R4 同属 danger 色系，用**底边粗细**区分严重度
+        // （R4 3px > R3 2px），等级语义仍由 label 文案与 el-tag 承担。
         const colorMap = {
-          R2: { bg: '#FDF6EC', border: '#E6A23C', text: '#E6A23C', label: '提醒' },
-          R3: { bg: '#FEF0F0', border: '#F56C6C', text: '#F56C6C', label: '强提醒' },
-          R4: { bg: '#FDE2E2', border: '#C00000', text: '#C00000', label: '逾期' },
+          R2: { bg: 'var(--bg-warning-weak)', border: 'var(--c-warning)', text: 'var(--c-warning)', label: '提醒', weight: 2 },
+          R3: { bg: 'var(--bg-risk-weak)', border: 'var(--c-danger)', text: 'var(--c-danger)', label: '强提醒', weight: 2 },
+          R4: { bg: 'var(--bg-risk-weak)', border: 'var(--c-danger)', text: 'var(--c-danger)', label: '逾期', weight: 3 },
         }
         banner.value = {
           level,
@@ -119,7 +124,7 @@ onUnmounted(() => { if (unlisten) unlisten() })
       class="reminder-banner"
       :style="{
         background: banner.bg,
-        borderBottom: `2px solid ${banner.border}`,
+        borderBottom: `${banner.weight}px solid ${banner.border}`,
       }"
     >
       <div class="banner-icon" :style="{ color: banner.text }">
@@ -159,15 +164,26 @@ onUnmounted(() => { if (unlisten) unlisten() })
 .reminder-banner {
   position: fixed;
   top: 0;
-  /* 侧栏折叠态宽 48px（App.vue）；不用 --sidebar-width（theme.css 中为 216px，会错位） */
-  left: 48px;
+  /* 修前 left: 48px，注释说"侧栏折叠态宽 48px（App.vue）"——三个数字全错：
+     · 折叠态是 **68px**（App.vue 的 .app-sidebar.collapsed），不是 48px；
+     · --sidebar-width 是 **216px**（docket.css:81，最后加载所以它说了算），
+       theme.css:139 写 240、workspace.css:3 写 232，都是被覆盖的旧值；
+     · 这两条横幅是 .app-shell 的**兄弟节点**（App.vue:513-514），
+       没有任何东西把它们限定在主列里。
+     z-index: 2000 压过侧栏的 50，而 --bg-risk-weak 不透明：
+     提醒挂着的时候，x∈[48,216] 被一条不透明横幅盖住——
+     品牌区和今日/收件箱/便签等前 5 个导航项藏在后面；
+     top: 0 还顺便盖住顶栏左侧。即使折叠态也还压进侧栏 20px。
+     正确的左偏移由 App.vue 用行内样式按折叠态下发（见那里的注释），
+     这里只保留结构。 */
+  left: var(--app-banner-left, 68px);
   right: 0;
   z-index: 2000;
   display: flex;
   align-items: center;
   gap: 10px;
   padding: 10px 20px;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+  box-shadow: var(--shadow-md);
 }
 
 .banner-icon {
@@ -191,15 +207,16 @@ onUnmounted(() => { if (unlisten) unlisten() })
   flex-wrap: wrap;
 }
 
+/* 修前 #303133 / #606266：墨色系主题下是两块死黑的字。 */
 .banner-case {
   font-size: 13px;
   font-weight: 600;
-  color: #303133;
+  color: var(--c-text);
 }
 
 .banner-type {
   font-size: 13px;
-  color: #606266;
+  color: var(--c-text-secondary);
 }
 
 .banner-date {
@@ -214,13 +231,17 @@ onUnmounted(() => { if (unlisten) unlisten() })
   flex-shrink: 0;
 }
 
-/* 过渡动画 */
+/* 过渡动画 —— 修前 `transition: all`，且 ease-out/ease-in 写成了裸关键字 */
 .banner-slide-enter-active {
-  transition: all var(--motion-base)  ease-out;
+  transition:
+    transform var(--motion-base) var(--ease-out),
+    opacity var(--motion-base) var(--ease-out);
 }
 
 .banner-slide-leave-active {
-  transition: all var(--motion-base)  ease-in;
+  transition:
+    transform var(--motion-base) var(--ease-in),
+    opacity var(--motion-base) var(--ease-in);
 }
 
 .banner-slide-enter-from {

@@ -51,8 +51,10 @@ export const FILE_CATEGORIES: Array<{ key: string; label: string }> = [
 export function formatFileSize(bytes?: number | null): string {
   if (!bytes || bytes === 0) return '0 B'
   const k = 1024
-  const sizes = ['B', 'KB', 'MB', 'GB']
-  const i = Math.floor(Math.log(bytes) / Math.log(k))
+  const sizes = ['B', 'KB', 'MB', 'GB', 'TB']
+  // i 必须夹在 sizes 的索引范围内：原来没夹，bytes ≥ 1 TiB 时 i = 4，
+  // sizes[4] 是 undefined，于是渲染出 "1 undefined" —— 视频证据完全够到这个量级。
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(k)), sizes.length - 1)
   return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i]
 }
 
@@ -71,11 +73,19 @@ export function filterAndSortFiles(files: CaseFile[], opts: FileFilterOptions = 
   let list = [...files]
 
   // 1. 目录树穿透/子目录过滤
+  //
+  // 只按 filePath 的目录段匹配。原来还有第三个条件 `f.category === rel`：
+  // category 的取值是 summons/evidence/submitted/…（文件分类），
+  // rel 是目录相对路径（形如 `05_证据材料`）——两者从来不该相等，
+  // 但真有个目录叫 `evidence` 的时候，它会把**其他所有目录下
+  // 分类为 evidence 的文件**一起捞进来，在 RenameWorkbench 里变成可重命名的。
   const rel = opts.selectedDirRel
   if (rel) {
+    const needlePosix = `/${rel}/`
+    const needleWin = `\\${rel}\\`
     list = list.filter((f) => {
       const p = f.filePath || ''
-      return p.includes(`/${rel}/`) || p.includes(`\\${rel}\\`) || f.category === rel
+      return p.includes(needlePosix) || p.includes(needleWin)
     })
   }
 

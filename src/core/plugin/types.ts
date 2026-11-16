@@ -22,6 +22,102 @@ export interface ToolParameterSchema {
 }
 
 /**
+ * 工具访问面（决策契约的根基字段）
+ *
+ * read  = 只读调研：AI 可自由调用，结果直接进入上下文
+ * write = 写变更：必须走「AI 思考 → 标准化决策 → 用户确认 → 落地执行」流水线
+ */
+export type ToolAccess = 'read' | 'write'
+
+/** 风险等级（Diff 卡片风险徽标 + 批量确认的排序依据） */
+export type RiskLevel = 'low' | 'medium' | 'high'
+
+export const RISK_LEVELS: readonly RiskLevel[] = ['low', 'medium', 'high']
+
+export const RISK_RANK: Record<RiskLevel, number> = { low: 1, medium: 2, high: 3 }
+
+/** 风险等级 → 中文标签（Diff 卡片与批量条共用，避免两处漂移） */
+export const RISK_LABELS: Record<RiskLevel, string> = {
+  low: '低',
+  medium: '中',
+  high: '高',
+}
+
+/** 字段级变更（标准化阶段就能确定的 before → after，优先于通用实体 diff） */
+export interface DecisionFieldDiff {
+  field: string
+  before: unknown
+  after: unknown
+}
+
+/**
+ * 决策上下文：写工具在生成提案前调研真实数据的受控通道。
+ *
+ * 只允许调用 access='read' 的工具——否则一个写工具的 standardize 就能借着
+ * "调研"之名触发第二次写入，确认边界被绕开。
+ */
+export interface DecisionContext {
+  read<T = unknown>(toolName: string, params?: Record<string, unknown>): Promise<T>
+}
+
+/** standardize 的产物：把 AI 的原始参数收敛成符合 Casy 规范的最终参数 */
+export interface StandardizeResult {
+  /** 规范化后的最终参数（用户确认后将原样重放执行） */
+  params: Record<string, unknown>
+  /** 规范合规提示（非阻断，展示在卡片上） */
+  notes?: string[]
+  /** 阻断性冲突：路径已被占用、命名不符合规范等。返回后不生成提案 */
+  conflict?: string
+  /** 结构化前后对比（如 原名 → 规范新名） */
+  fieldDiffs?: DecisionFieldDiff[]
+}
+
+/** describeProposal 的产物：Diff 卡片顶部那张"决策说明" */
+export interface DecisionDescription {
+  /** 决策目标（一句话） */
+  goal: string
+  /** Casy 规范/依据（为什么是这个结果） */
+  ruleBasis?: string[]
+  /** 影响范围摘要 */
+  impactSummary?: string
+  /** 是否可逆（缺省按 riskLevel 推导：high 不可逆） */
+  reversible?: boolean
+}
+
+/**
+ * 标准化决策契约（K-5）
+ *
+ * 由 defineTool 归一后挂在 CasyTool.decision 上。任何模块只要声明它，
+ * 就自动接入统一提案流水线；未声明的工具保持既有行为（向后兼容）。
+ */
+export interface ToolDecision {
+  access: ToolAccess
+  riskLevel: RiskLevel
+  /** 提案目标实体类型（需落在后端白名单内才有字段级 diff） */
+  entityType?: string
+  /** 目标实体 id 的参数名（默认 'id'） */
+  entityIdParam?: string
+  /** 是否需要用户确认（缺省 access === 'write'） */
+  requiresConfirmation: boolean
+  /** 规范化：AI 原始参数 → 符合 Casy 规范的最终参数（含自检） */
+  standardize?: (
+    params: Record<string, unknown>,
+    ctx: DecisionContext,
+  ) => Promise<StandardizeResult> | StandardizeResult
+  /** 规范校验：返回提示列表（展示在卡片上，不阻断） */
+  validateRule?: (params: Record<string, unknown>) => string[]
+  /** 决策描述：目标 / 规范依据 / 影响范围 */
+  describeProposal?: (params: Record<string, unknown>) => DecisionDescription
+}
+
+/** defineTool 的 decision 入参：全部可选，缺省由 policy 推导 */
+export type ToolDecisionInput = Partial<Omit<ToolDecision, 'access' | 'riskLevel' | 'requiresConfirmation'>> & {
+  access?: ToolAccess
+  riskLevel?: RiskLevel
+  requiresConfirmation?: boolean
+}
+
+/**
  * 工具确认策略（声明式，K-1 策略上收）
  *
  * 由 Context.executeTool 统一计算 effective_level 并强制 requestConfirm，
@@ -46,6 +142,8 @@ export interface CasyTool {
   parameters: ToolParameterSchema
   /** 声明式确认策略：由 executeTool 统一执行；未声明视为只读 L1 */
   policy?: ToolPolicy
+  /** 标准化决策契约（K-5）：写工具经它接入统一提案流水线 */
+  decision?: ToolDecision
   /** 执行工具；返回与 tauriCallSafe 一致的 { ok, data, error } */
   execute(params: Record<string, unknown>): Promise<{
     ok: boolean

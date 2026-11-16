@@ -18,6 +18,12 @@ pub struct DailyBrief {
     pub today_focus: TodayFocus,
     pub waiting_alerts: Vec<WaitingAlert>,
     pub smart_suggestions: Vec<String>,
+    /// 跨模块成果（昨日）：任务 / 案件 / 知识 / 文书 / 收件箱 / 便签 / 文件
+    #[serde(default)]
+    pub achievements: Vec<Achievement>,
+    /// 一句送给用户的话（规则挑选，无 AI）
+    #[serde(default)]
+    pub encouragement: String,
     /// 人读版 Markdown（同步写入 smart_summaries）
     pub markdown: String,
 }
@@ -67,6 +73,25 @@ pub struct WaitingAlert {
     pub suggestion: String,
 }
 
+/// 一段日子里的跨模块成果。
+///
+/// 情绪价值模块的全部赌注都在这里：只看"完成任务 N 项"的话，一个写了三份文书、
+/// 沉淀了五条知识、只是没勾任务的日子会被统计成 0——而那恰恰是最需要被
+/// 肯定的日子。因此按模块分别取数，**只收录 count > 0 的成果**，
+/// 空着的那天交给 encouragement 说话，而不是铺一墙零。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Achievement {
+    /// task / case / knowledge / draft / inbox / sticky / file
+    pub kind: String,
+    pub count: i64,
+    /// 一句话成果（温暖口吻），如"沉淀了 2 条知识"
+    pub label: String,
+    /// 细节标题（最多 3 条），供卡片展示"具体是什么"
+    #[serde(default)]
+    pub highlights: Vec<String>,
+}
+
 /// 每周总结
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,6 +105,12 @@ pub struct WeeklySummary {
     pub time_by_track: Vec<TrackTime>,
     pub next_week_hearings: Vec<ScheduleItem>,
     pub next_week_deadlines: Vec<DeadlineItem>,
+    /// 跨模块成果（本周）
+    #[serde(default)]
+    pub achievements: Vec<Achievement>,
+    /// 一句送给用户的话（规则挑选，无 AI）
+    #[serde(default)]
+    pub encouragement: String,
     /// 人读版 Markdown（同步写入 smart_summaries）
     pub markdown: String,
 }
@@ -112,6 +143,232 @@ pub struct DeadlineItem {
 }
 
 // ============================================================
+// 跨模块成果与情绪价值层（无 AI，纯 SQL + 规则）
+// ============================================================
+
+/// 取一段日期的标题清单（最多 3 条，超出折叠成"等 N 项"）。
+fn top_titles(rows: Vec<String>) -> Vec<String> {
+    let total = rows.len();
+    let mut out: Vec<String> = rows.into_iter().take(3).collect();
+    if total > out.len() {
+        out.push(format!("等 {} 项", total));
+    }
+    out
+}
+
+fn count_by<T>(rows: &[T]) -> i64 {
+    rows.len() as i64
+}
+
+/// 一段日子里的跨模块成果。
+///
+/// 收集一列字符串；行解码失败一律上抛，不静默丢行。
+///
+/// 修前这些查询写成 `.ok().and_then(..).unwrap_or_default()`：SQL 一旦报错
+/// （列类型不符、库被并发改动），成果统计就悄悄少一项，早报上只显示
+/// "完成了 0 项任务"——用户看不出这是丢数据还是真的没干活。
+fn query_strings(
+    conn: &rusqlite::Connection,
+    sql: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> anyhow::Result<Vec<String>> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params, |r| r.get::<_, String>(0))?;
+    rows.collect::<rusqlite::Result<Vec<_>>>().map_err(Into::into)
+}
+
+/// 纯 SQL、不经过 AI：统计的确定性是这条路径的立身之本（§11.3）。
+/// 每个模块单独查、单独给一句温暖口吻的 label，最后只留下 count > 0 的。
+pub fn collect_achievements(
+    conn: &rusqlite::Connection,
+    from: &str,
+    to: &str,
+) -> anyhow::Result<Vec<Achievement>> {
+    let mut out: Vec<Achievement> = Vec::new();
+
+    // 1. 完成任务（task_events 是完成事实的唯一来源；tasks 表无 completed_at）
+    let done: Vec<String> = query_strings(
+        conn,
+            "SELECT t.task_name FROM task_events te
+             JOIN tasks t ON t.id = te.task_id
+             WHERE te.event_type = 'completed' AND date(te.occurred_at) BETWEEN ?1 AND ?2
+               AND t.deleted_at IS NULL
+             ORDER BY te.occurred_at",
+        params![from, to],
+    )?;
+    if !done.is_empty() {
+        out.push(Achievement {
+            kind: "task".into(),
+            count: count_by(&done),
+            label: format!("完成了 {} 项任务", done.len()),
+            highlights: top_titles(done),
+        });
+    }
+
+    // 2. 案件有了新进展（读 case_track_history 的状态变迁）
+    let transitions = query_case_transitions(conn, from, to).unwrap_or_default();
+    if !transitions.is_empty() {
+        let names: Vec<String> = transitions
+            .iter()
+            .map(|t| t.case_name.clone().unwrap_or_else(|| t.case_id.clone()))
+            .collect();
+        out.push(Achievement {
+            kind: "case".into(),
+            count: transitions.len() as i64,
+            label: format!("{} 个案件有了新进展", transitions.len()),
+            highlights: top_titles(names),
+        });
+    }
+
+    // 3. 知识沉淀
+    let knowledge: Vec<String> = query_strings(
+        conn,
+            "SELECT title FROM knowledge_items WHERE date(created_at) BETWEEN ?1 AND ?2
+             ORDER BY created_at DESC",
+        params![from, to],
+    )?;
+    if !knowledge.is_empty() {
+        out.push(Achievement {
+            kind: "knowledge".into(),
+            count: knowledge.len() as i64,
+            label: format!("沉淀了 {} 条知识", knowledge.len()),
+            highlights: top_titles(knowledge),
+        });
+    }
+
+    // 4. 文书产出
+    let drafts: Vec<String> = query_strings(
+        conn,
+            "SELECT title FROM drafts WHERE date(created_at) BETWEEN ?1 AND ?2
+             ORDER BY created_at DESC",
+        params![from, to],
+    )?;
+    if !drafts.is_empty() {
+        out.push(Achievement {
+            kind: "draft".into(),
+            count: drafts.len() as i64,
+            label: format!("写出了 {} 份文书", drafts.len()),
+            highlights: top_titles(drafts),
+        });
+    }
+
+    // 5. 收件箱清理（归档/忽略都算清理：堆着不动才消耗精力）
+    let inbox: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM inbox_items
+             WHERE status IN ('filed','dismissed')
+               AND date(COALESCE(processed_at, created_at)) BETWEEN ?1 AND ?2",
+            params![from, to],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if inbox > 0 {
+        out.push(Achievement {
+            kind: "inbox".into(),
+            count: inbox,
+            label: format!("清理了 {} 条收件箱", inbox),
+            highlights: vec![],
+        });
+    }
+
+    // 6. 便签速记
+    let sticky: Vec<String> = query_strings(
+        conn,
+            "SELECT title FROM sticky_notes
+             WHERE deleted_at IS NULL AND date(created_at) BETWEEN ?1 AND ?2
+             ORDER BY created_at DESC",
+        params![from, to],
+    )?;
+    if !sticky.is_empty() {
+        out.push(Achievement {
+            kind: "sticky".into(),
+            count: sticky.len() as i64,
+            label: format!("记下了 {} 条便签", sticky.len()),
+            highlights: top_titles(sticky),
+        });
+    }
+
+    // 7. 案件文件归集
+    let files: Vec<String> = query_strings(
+        conn,
+            "SELECT file_name FROM case_files WHERE date(created_at) BETWEEN ?1 AND ?2
+             ORDER BY created_at DESC",
+        params![from, to],
+    )?;
+    if !files.is_empty() {
+        out.push(Achievement {
+            kind: "file".into(),
+            count: files.len() as i64,
+            label: format!("归集了 {} 份案件文件", files.len()),
+            highlights: top_titles(files),
+        });
+    }
+
+    Ok(out)
+}
+
+/// 每日早报的收尾一句话。
+///
+/// 规则挑选，不调用 AI。四种走向都刻意避开"完成率 0%"这种数字鞭尸：
+/// 空一天不等于零价值的一天，全清空也不该被催着再干点活。
+pub fn daily_encouragement(
+    review: &YesterdayReview,
+    achievements: &[Achievement],
+    overdue_count: i64,
+) -> String {
+    let all_done = review.tasks_total > 0 && review.tasks_completed >= review.tasks_total;
+    if achievements.is_empty() {
+        if overdue_count > 0 {
+            return format!(
+                "有 {} 项已经逾期的事在等你。先从最小的那一件开始，动起来就没那么沉了。",
+                overdue_count
+            );
+        }
+        return "昨天只是安静地过去了。什么都没做也算休息，今天从一件小事重新开始就好。".to_string();
+    }
+    if all_done {
+        return "昨天的清单全部清空了。今天也允许自己留一点余地。".to_string();
+    }
+    let moved: i64 = achievements.iter().map(|a| a.count).sum();
+    if moved >= 5 {
+        return "昨天做了不少事。不必把每天都过成满格，剩下的交给今天。".to_string();
+    }
+    "有推进就很值得。案件是一天天磨出来的，你今天也在轨道上。".to_string()
+}
+
+/// 每周总结的收尾一句话。
+pub fn weekly_encouragement(
+    tasks_completed: i64,
+    achievements: &[Achievement],
+    overdue_count: i64,
+    upcoming: i64,
+) -> String {
+    let total: i64 = achievements.iter().map(|a| a.count).sum::<i64>() + tasks_completed;
+    if total == 0 {
+        if overdue_count > 0 {
+            return format!(
+                "这一周很安静，还有 {} 项逾期在账上。新的一周先从还掉一件小的开始。",
+                overdue_count
+            );
+        }
+        return "这一周很安静。安静不是浪费，下一周从一件具体的小事开始。".to_string();
+    }
+    if overdue_count > 0 {
+        return format!(
+            "这一周你把事情往前推了 {} 件。还剩 {} 项逾期，挑最旧的那件先收掉。",
+            total, overdue_count
+        );
+    }
+    if upcoming > 0 {
+        return format!(
+            "这一周有 {} 件事落了地。下周排期上有 {} 件，把最难的那件放在精力最好的时段。",
+            total, upcoming
+        );
+    }
+    "这一周你把事情往前推了。周末留给自己，下周再见。".to_string()
+}
+
+// ============================================================
 // 每日早报
 // ============================================================
 
@@ -135,14 +392,31 @@ pub fn generate_daily_brief(conn: &rusqlite::Connection, date: &str) -> Result<D
     // 智能建议
     let smart_suggestions = generate_smart_suggestions(conn, date)?;
 
+    // 跨模块成果（昨日一整天，含当天 00:00 起）
+    let achievements = collect_achievements(conn, &yesterday, &yesterday)?;
+
     let mut brief = DailyBrief {
         date: date.to_string(),
         yesterday_review,
         today_focus,
         waiting_alerts,
         smart_suggestions,
+        achievements,
+        encouragement: String::new(),
         markdown: String::new(),
     };
+
+    // Step 0: 情绪价值层的收尾一句话（在渲染前算好，Markdown 直接带上）
+    let overdue_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM tasks t
+             WHERE t.completed = 0 AND COALESCE(t.due_date, t.deadline) IS NOT NULL
+               AND COALESCE(t.due_date, t.deadline) < ?1 AND t.deleted_at IS NULL",
+            params![date],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    brief.encouragement = daily_encouragement(&brief.yesterday_review, &brief.achievements, overdue_count);
 
     // Step 1: 结构化统计落库 daily_stats（UPSERT by date）
     upsert_daily_stats(conn, date, &brief)?;
@@ -463,7 +737,7 @@ fn generate_yesterday_review(
     })
 }
 
-fn generate_today_focus(conn: &rusqlite::Connection, today: &str) -> Result<TodayFocus> {
+pub fn generate_today_focus(conn: &rusqlite::Connection, today: &str) -> Result<TodayFocus> {
     // 硬性日程：今日庭审（hearings 表真实列为 hearing_name / hearing_date）
     let mut stmt = conn.prepare(
         "SELECT id, hearing_name, hearing_date, case_id FROM hearings
@@ -474,11 +748,15 @@ fn generate_today_focus(conn: &rusqlite::Connection, today: &str) -> Result<Toda
         .query_map(params![today], |row| {
             let hearing_date: String = row.get(2)?;
             // hearing_date 可能含时间部分（YYYY-MM-DD HH:MM），提取时间
-            let time = if hearing_date.len() > 10 {
-                hearing_date[11..].to_string()
-            } else {
-                String::new()
-            };
+            // 用 str::get 而不是 [11..]：hearing_date 是 TEXT NOT NULL、没有 CHECK 约束
+            // （schema.rs:201），feishu_snapshot 的 field_display 可能写入 "2026年11月14日"
+            // 这类非规范值。字节 11 落在 "月"（字节 9-11）中间时 [11..] 直接 panic，
+            // 在 run_blocking 里表现为一句 "task panicked"，整份早报打不开。
+            let time = hearing_date
+                .get(11..)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("")
+                .to_string();
             Ok(ScheduleItem {
                 title: row
                     .get::<_, Option<String>>(1)?
@@ -492,9 +770,15 @@ fn generate_today_focus(conn: &rusqlite::Connection, today: &str) -> Result<Toda
 
     // 今日到期任务
     let mut stmt = conn.prepare(
+        // 不能直接 ORDER BY priority：取值是 urgent_important/important/urgent/normal，
+        // 字典序给出 important → normal → urgent → urgent_important，最紧急的排最后，
+        // 早报的"今日到期"整个是反的。显式映射紧迫度，再用日期和 id 兜底保证确定性。
         "SELECT id, task_name, case_id, COALESCE(due_date, deadline), COALESCE(priority, 'normal') FROM tasks
          WHERE completed = 0 AND (due_date = ?1 OR deadline = ?1) AND deleted_at IS NULL
-         ORDER BY priority",
+         ORDER BY CASE COALESCE(priority,'normal')
+                    WHEN 'urgent_important' THEN 0 WHEN 'urgent' THEN 1
+                    WHEN 'important' THEN 2 ELSE 3 END,
+                  COALESCE(due_date, deadline) IS NULL, COALESCE(due_date, deadline), id",
     )?;
 
     let due_today: Vec<TaskItem> = stmt
@@ -511,13 +795,20 @@ fn generate_today_focus(conn: &rusqlite::Connection, today: &str) -> Result<Toda
 
     // 下一步行动
     let mut stmt = conn.prepare(
+        // 同上：字典序会把 urgent 排到 important 后面；另外这里原来不按日期收敛，
+        // LIMIT 3 可能把下个月的任务顶掉今天到期的。补上日期条件与决胜键。
         "SELECT id, task_name, case_id, COALESCE(due_date, deadline), COALESCE(priority, 'normal') FROM tasks
          WHERE completed = 0 AND task_type = 'action' AND blocked = 0 AND deleted_at IS NULL
-         ORDER BY priority LIMIT 3",
+           AND (COALESCE(due_date, deadline) IS NULL OR COALESCE(due_date, deadline) <= ?1)
+         ORDER BY CASE COALESCE(priority,'normal')
+                    WHEN 'urgent_important' THEN 0 WHEN 'urgent' THEN 1
+                    WHEN 'important' THEN 2 ELSE 3 END,
+                  COALESCE(due_date, deadline) IS NULL, COALESCE(due_date, deadline), id
+         LIMIT 3",
     )?;
 
     let next_actions: Vec<TaskItem> = stmt
-        .query_map([], |row| {
+        .query_map(params![today], |row| {
             Ok(TaskItem {
                 id: row.get(0)?,
                 name: row.get(1)?,
@@ -708,10 +999,10 @@ pub fn generate_weekly_summary(conn: &rusqlite::Connection) -> Result<WeeklySumm
     let next_week_hearings: Vec<ScheduleItem> = stmt
         .query_map(params![nw_start, nw_end], |row| {
             let hearing_date: String = row.get(2)?;
-            let time = if hearing_date.len() > 10 {
-                hearing_date[11..].to_string()
-            } else {
-                hearing_date.clone()
+            // 同上：非字符边界时 str::get 安全返回 None，退回整串而不是 panic。
+            let time = match hearing_date.get(11..).filter(|s| !s.is_empty()) {
+                Some(t) => t.to_string(),
+                None => hearing_date.clone(),
             };
             Ok(ScheduleItem {
                 title: row
@@ -740,6 +1031,9 @@ pub fn generate_weekly_summary(conn: &rusqlite::Connection) -> Result<WeeklySumm
         })?
         .collect::<rusqlite::Result<_>>()?;
 
+    // 本周跨模块成果（周一 → 周日整周）
+    let achievements = collect_achievements(conn, &week_start, &week_end)?;
+
     let mut summary = WeeklySummary {
         week_start: week_start.clone(),
         week_end: week_end.clone(),
@@ -750,8 +1044,19 @@ pub fn generate_weekly_summary(conn: &rusqlite::Connection) -> Result<WeeklySumm
         time_by_track,
         next_week_hearings,
         next_week_deadlines,
+        achievements,
+        encouragement: String::new(),
         markdown: String::new(),
     };
+
+    // 情绪价值层的收尾一句话（规则挑选，无 AI）
+    let upcoming = (summary.next_week_hearings.len() + summary.next_week_deadlines.len()) as i64;
+    summary.encouragement = weekly_encouragement(
+        summary.tasks_completed,
+        &summary.achievements,
+        summary.overdue_count,
+        upcoming,
+    );
 
     summary.markdown = render_weekly_markdown(&summary);
     upsert_summary(
@@ -801,18 +1106,45 @@ fn query_case_transitions(
 // Markdown 渲染（规则拼接，不调 LLM）
 // ============================================================
 
+/// 渲染一条成果行：label + 细节标题（最多 3 条）。
+fn push_achievement(md: &mut String, a: &Achievement) {
+    if a.highlights.is_empty() {
+        md.push_str(&format!("- {}\n", a.label));
+        return;
+    }
+    let joined = a
+        .highlights
+        .iter()
+        .map(|h| format!("《{}》", h))
+        .collect::<Vec<_>>()
+        .join("、");
+    md.push_str(&format!("- {}：{}\n", a.label, joined));
+}
+
 fn render_daily_markdown(brief: &DailyBrief) -> String {
     let mut md = String::new();
     md.push_str(&format!("# 每日早报 {}\n\n", brief.date));
+    md.push_str("早安。昨天的部分已经收好了，今天只看今天的事。\n\n");
 
-    md.push_str("## 昨日回顾\n");
-    md.push_str(&format!(
-        "- 完成任务 {}/{} 项（完成率 {:.0}%），{}\n\n",
-        brief.yesterday_review.tasks_completed,
-        brief.yesterday_review.tasks_total,
-        brief.yesterday_review.completion_rate * 100.0,
-        brief.yesterday_review.compared_to_last_week,
-    ));
+    // 昨日收获：先讲人话（成果），再讲数字（完成率）。
+    // 修前这里第一句就是"完成任务 3/5 项（完成率 60%）"——一个写了三份文书、
+    // 沉淀了五条知识、只是没勾任务的日子，开头就是一行不及格。
+    md.push_str("## 昨日收获\n");
+    if brief.achievements.is_empty() {
+        md.push_str("- 昨天没有留下记录。空白的一天也是生活，今天可以从一件小事开始。\n");
+    } else {
+        for a in &brief.achievements {
+            push_achievement(&mut md, a);
+        }
+        let review = &brief.yesterday_review;
+        if review.tasks_total > 0 {
+            md.push_str(&format!(
+                "- 任务完成 {}/{} 项（{}）\n",
+                review.tasks_completed, review.tasks_total, review.compared_to_last_week
+            ));
+        }
+    }
+    md.push('\n');
 
     md.push_str("## 今日焦点\n");
     if brief.today_focus.hard_schedule.is_empty() {
@@ -856,6 +1188,12 @@ fn render_daily_markdown(brief: &DailyBrief) -> String {
         for s in &brief.smart_suggestions {
             md.push_str(&format!("- {}\n", s));
         }
+        md.push('\n');
+    }
+
+    if !brief.encouragement.is_empty() {
+        md.push_str("## 一句送你\n");
+        md.push_str(&format!("{}\n", brief.encouragement));
     }
 
     md
@@ -864,6 +1202,18 @@ fn render_daily_markdown(brief: &DailyBrief) -> String {
 fn render_weekly_markdown(s: &WeeklySummary) -> String {
     let mut md = String::new();
     md.push_str(&format!("# 每周总结 {} ~ {}\n\n", s.week_start, s.week_end));
+    md.push_str("这一周也辛苦了。先把做过的事摆在一起看一眼。\n\n");
+
+    // 本周收获：跨模块成果在前，数字概览在后。
+    md.push_str("## 本周收获\n");
+    if s.achievements.is_empty() {
+        md.push_str("- 这一周没有留下记录。下一周从一件具体的小事开始就好。\n");
+    } else {
+        for a in &s.achievements {
+            push_achievement(&mut md, a);
+        }
+    }
+    md.push('\n');
 
     md.push_str("## 本周概览\n");
     md.push_str(&format!("- 完成任务：{} 项\n", s.tasks_completed));
@@ -920,6 +1270,12 @@ fn render_weekly_markdown(s: &WeeklySummary) -> String {
                 d.deadline_name, d.due_date
             ));
         }
+    }
+    md.push('\n');
+
+    if !s.encouragement.is_empty() {
+        md.push_str("## 一句送你\n");
+        md.push_str(&format!("{}\n", s.encouragement));
     }
 
     md

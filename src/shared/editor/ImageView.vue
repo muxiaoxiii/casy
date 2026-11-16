@@ -54,9 +54,14 @@ function select() {
   if (typeof pos === "number") props.editor.commands.setNodeSelection(pos);
 }
 function resize(event: Event) {
-  const value = Number((event.target as HTMLInputElement).value);
-  if (value >= 40 && value <= 1600)
-    props.updateAttributes({ width: value, height: null });
+  const raw = Number((event.target as HTMLInputElement).value);
+  // 修前是 `if (value >= 40 && value <= 1600)` 之外什么都不做：
+  // 用户手打一个 3000，输入框留着 3000，图片一动不动，也没有任何提示，
+  // 看着就是"宽度控件坏了"。改成夹到合法区间——
+  // :value="width" 是绑定的，夹完输入框自己会回到真实宽度。
+  if (!Number.isFinite(raw) || raw <= 0) return;
+  const value = Math.min(1600, Math.max(40, Math.round(raw)));
+  props.updateAttributes({ width: value, height: null });
 }
 function paragraph(after: boolean) {
   const pos = props.getPos();
@@ -80,12 +85,13 @@ function paragraph(after: boolean) {
     }"
   >
     <img
-      v-if="displaySrc"
+      v-if="displaySrc && !failed"
       :src="displaySrc"
       :alt="node.attrs.alt || ''"
       :title="node.attrs.title || ''"
       draggable="false"
       @click="select"
+      @error="failed = true"
     />
     <div v-else class="image-pending" @click="select">
       {{ failed ? "图片加载失败" : "图片加载中…" }}
@@ -160,6 +166,18 @@ function paragraph(after: boolean) {
   line-height: 1.5;
   cursor: pointer;
 }
+/* 修前"图片加载中…"就是一行静止的灰字，和已经加载完的空段落分不清。
+   一次极轻的呼吸（透明度 .55 → 1，1.4s 一轮），不抢注意力。 */
+@keyframes image-pending-pulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+.image-pending:not(:has(> :first-child)) {
+  animation: image-pending-pulse 1.4s var(--ease-in-out, ease-in-out) infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .image-pending { animation: none; }
+}
 .image-controls {
   line-height: 1.5;
   display: flex;
@@ -192,5 +210,21 @@ function paragraph(after: boolean) {
 }
 .image-controls button {
   cursor: pointer;
+  /* 修前没有 transition / :active：图片控制条四件套悬停硬跳，
+    点下去也没有任何按压反馈。 */
+  transition: background var(--motion-fast) var(--ease-out, ease-out),
+    border-color var(--motion-fast) var(--ease-out, ease-out),
+    transform var(--motion-fast) var(--ease-out, ease-out);
+}
+.image-controls button:hover {
+  border-color: var(--c-primary);
+  color: var(--c-primary);
+}
+.image-controls button:active {
+  transform: scale(0.96);
+}
+.image-controls button:focus-visible {
+  outline: 2px solid var(--c-primary);
+  outline-offset: -2px;
 }
 </style>

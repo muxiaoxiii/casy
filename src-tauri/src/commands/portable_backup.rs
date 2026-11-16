@@ -16,6 +16,18 @@ use zip::{write::FileOptions, ZipArchive, ZipWriter};
 struct Root {
     original: PathBuf,
     archived: String,
+    /// 这个归档根是不是**导出机器的 documents 根**。
+    ///
+    /// 恢复时唯一的判据就是它：manifest 里记的是导出机器的路径，跟本机的
+    /// documents 根没有半点关系，光靠比对路径永远认不出来（换机器恢复时
+    /// 两者必然不同）。认不出来的后果是截图、标注图、便签贴图全部按
+    /// `capture_assets.relative_path` 解析到一个空目录——界面表现是
+    /// "图片加载失败"，而备份明明是好的。
+    ///
+    /// `#[serde(default)]`：旧备份没有这个字段，读出来是 false，行为与以前
+    /// 一致（该根解包后留在 staging 里），不会因为格式升级而读不了旧档案。
+    #[serde(default)]
+    documents_root: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -244,7 +256,14 @@ pub(crate) fn relocate_markdown(value: &str, mappings: &[(PathBuf, PathBuf)]) ->
         .collect()
 }
 
-fn collect_roots(conn: &Connection) -> Result<Vec<PathBuf>> {
+/// 收集要进档案的根路径。
+///
+/// `strict` = 导出时。恢复时（`import_full_backup`）用同一函数给**恢复前保护档案**
+/// 挑文件，那时必须宽松：用户来恢复，往往正是因为当前数据已经坏了（外置盘拔了、
+/// 临时目录被清掉），原来这里一个 `bail!` 就让整个恢复中止，还报一句
+/// "卷宗原件不存在，完整备份已中止"——用户会以为自己的 .casy 包是坏的，
+/// 而恰恰是这份包才能救他。宽松模式下缺失只记日志，档案里放还存在的那部分。
+fn collect_roots(conn: &Connection, strict: bool) -> Result<Vec<PathBuf>> {
     let running: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM document_processing_jobs WHERE status='running')",
         [],
@@ -290,8 +309,11 @@ fn collect_roots(conn: &Connection) -> Result<Vec<PathBuf>> {
                     if let Some(path) = local_reference(&destination) {
                         if path.is_file() {
                             candidates.insert(path);
-                        } else if destination.starts_with("file:") {
+                        } else if strict {
                             bail!("笔记附件不存在，完整备份已中止：{}", path.display());
+                        } else {
+                            // 恢复路径：宁可少一份附件，也不能让恢复进行不下去。
+                            log::warn!("恢复前保护档案跳过缺失的笔记附件: {}", path.display());
                         }
                     }
                 }
@@ -314,11 +336,15 @@ fn collect_roots(conn: &Connection) -> Result<Vec<PathBuf>> {
         }
     }
     // Missing originals must not produce a misleading successful full backup.
+    // 恢复路径同样放宽：见 collect_roots 的文档注释。
     let mut stmt = conn.prepare("SELECT file_path FROM case_files WHERE deleted_at IS NULL")?;
     for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
         let path = row?;
         if !Path::new(&path).is_file() {
-            bail!("卷宗原件不存在，完整备份已中止：{path}");
+            if strict {
+                bail!("卷宗原件不存在，完整备份已中止：{path}");
+            }
+            log::warn!("恢复前保护档案跳过缺失的卷宗原件: {path}");
         }
     }
     let all: Vec<_> = candidates
@@ -396,7 +422,13 @@ pub fn write_archive(
     if dest.exists() {
         bail!("目标文件已存在，请选择新文件名");
     }
-    let parent = dest.parent().ok_or_else(|| anyhow!("备份目标目录不可用"))?;
+    // 必须同时挡掉空 parent：`Path::new("backup.casy").parent()` 是 Some("") 而不是
+    // None，只判 None 时这里会漏过去，然后 tempdir_in("") 抛一句裸的
+    // "No such file or directory"，跟"备份目标目录不可用"没有一点关系。
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| anyhow!("备份目标目录不可用"))?;
     let temp = tempfile::Builder::new()
         .prefix(".casy-backup-")
         .tempdir_in(parent)?;
@@ -419,15 +451,20 @@ pub fn write_archive(
         let archived = format!("files/{index}");
         add_file(&mut zip, &path, &archived, &mut manifest.entries)?;
         let canonical = path.canonicalize()?;
+        // 两个变体都标上同一个角色：恢复时按哪个命中就按哪个落回本机 documents 根。
+        let is_documents_root = portable_path(&path.to_string_lossy())
+            == portable_path(&runtime_paths::documents_root().to_string_lossy());
         if canonical != path {
             manifest.roots.push(Root {
                 original: canonical,
                 archived: archived.clone(),
+                documents_root: is_documents_root,
             });
         }
         manifest.roots.push(Root {
             original: path,
             archived,
+            documents_root: is_documents_root,
         });
     }
     zip.start_file(
@@ -493,6 +530,11 @@ fn decrypt_archive(source: &Path, password: SecretString, target: &Path) -> Resu
             bail!("备份包含未声明的路径");
         }
         let path = target.join(&relative);
+        // 导出时记的是 0600/0700（add_file），解包却用自己的 File::options 重建，
+        // 于是恢复出来的卷宗按进程 umask 落盘（通常 0644）——共享机器上
+        // 案件材料变成全局可读。这里把档案里记的权限读回来用。
+        // symlink 那一支已经在上面 bail 掉了，这里只会是普通文件或目录。
+        let recorded_mode = entry.unix_mode().map(|m| m & 0o777);
         if entry.is_dir() {
             private_dir(&path)?;
         } else {
@@ -501,6 +543,13 @@ fn decrypt_archive(source: &Path, password: SecretString, target: &Path) -> Resu
             let mut file = File::options().write(true).create_new(true).open(&path)?;
             std::io::copy(&mut entry, &mut file)?;
             file.sync_all()?;
+            #[cfg(unix)]
+            if let Some(mode) = recorded_mode {
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(error) = file.set_permissions(fs::Permissions::from_mode(mode)) {
+                    log::warn!("恢复 {} 的权限失败: {error}", path.display());
+                }
+            }
         }
     }
     let mut declared = BTreeSet::new();
@@ -601,39 +650,58 @@ fn relocate_database(conn: &mut Connection, mappings: &[(PathBuf, PathBuf)]) -> 
     let tx = conn.transaction()?;
     for (table, cols) in tables(&tx)? {
         for col in cols {
-            let mut stmt = tx.prepare(&format!(
-                "SELECT rowid, {} FROM {} WHERE typeof({})='text'",
-                ident(&col),
-                ident(&table),
-                ident(&col)
-            ))?;
-            let values = stmt
-                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            drop(stmt);
-            for (id, old) in values {
-                let mut new = relocate_string(&old, mappings);
-                if new == old && matches!(col.as_str(), "content" | "markdown") {
-                    new = relocate_markdown(&old, mappings);
+            // 按 rowid 分批搬，不能一次性把整列读进 Vec：document_pages.plain_text /
+            // knowledge_items.content 存的是 OCR 与笔记正文，几千页就是几百 MB 到 GB，
+            // 而这一步跑在 run_blocking 的线程上、还持着维护锁——内存吃紧的机器上
+            // 会在这里被 OOM kill，而此时库已经换到一半了。
+            // 分批同时保证正确性：UPDATE 必须发生在对应 SELECT 语句结束之后
+            //（同一张表上边读边写会让扫描跳行或重复），批与批的 rowid 区间不重叠。
+            const BATCH: i64 = 500;
+            let mut after: i64 = i64::MIN;
+            loop {
+                let batch: Vec<(i64, String)> = {
+                    let mut stmt = tx.prepare(&format!(
+                        "SELECT rowid, {} FROM {} WHERE typeof({})='text' AND rowid > ?1 ORDER BY rowid LIMIT {BATCH}",
+                        ident(&col),
+                        ident(&table),
+                        ident(&col)
+                    ))?;
+                    let rows = stmt
+                        .query_map([after], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    after = rows.last().map(|(id, _)| *id).unwrap_or(after);
+                    rows
+                };
+                if batch.is_empty() {
+                    break;
                 }
-                if new == old && (old.starts_with('{') || old.starts_with('[')) {
-                    if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&old) {
-                        let before = json.clone();
-                        relocate_json(&mut json, mappings);
-                        if json != before {
-                            new = serde_json::to_string(&json)?;
+                for (id, old) in batch {
+                    let mut new = relocate_string(&old, mappings);
+                    if new == old && matches!(col.as_str(), "content" | "markdown") {
+                        new = relocate_markdown(&old, mappings);
+                    }
+                    if new == old && (old.starts_with('{') || old.starts_with('[')) {
+                        if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&old) {
+                            let before = json.clone();
+                            relocate_json(&mut json, mappings);
+                            if json != before {
+                                new = serde_json::to_string(&json)?;
+                            }
                         }
                     }
+                    if new != old {
+                        tx.execute(
+                            &format!(
+                                "UPDATE {} SET {}=?1 WHERE rowid=?2",
+                                ident(&table),
+                                ident(&col)
+                            ),
+                            rusqlite::params![new, id],
+                        )?;
+                    }
                 }
-                if new != old {
-                    tx.execute(
-                        &format!(
-                            "UPDATE {} SET {}=?1 WHERE rowid=?2",
-                            ident(&table),
-                            ident(&col)
-                        ),
-                        rusqlite::params![new, id],
-                    )?;
+                if after == i64::MAX {
+                    break;
                 }
             }
         }
@@ -651,6 +719,49 @@ fn relocate_database(conn: &mut Connection, mappings: &[(PathBuf, PathBuf)]) -> 
     Ok(())
 }
 
+/// 把解包目录里的一个归档根**补**回它在本机的落点。
+///
+/// 两条纪律：
+///  · **只补不覆盖。** 目标已存在就跳过。恢复不能覆盖用户在备份之后改过的
+///    原件——那是他这几天的劳动成果，而档案里那份是备份时的旧版本。
+///    （绝对路径本来就指向 staging 里的档案副本，不走这里，所以这条只影响
+///    相对路径的资产；它们在同一台机器上恢复时通常已经存在，内容也相同。）
+///  · **递归合并，不整目录替换。** documents 下可能已经有本机自己产生的文件，
+///    替换会把它们抹掉。
+fn materialize_root(source: &Path, destination: &Path) -> Result<()> {
+    let children = fs::read_dir(source)?
+        .collect::<std::io::Result<Vec<_>>>()
+        .with_context(|| format!("无法读取恢复出来的资料目录 {}", source.display()))?;
+    for child in children {
+        let target = destination.join(child.file_name());
+        if child.file_type()?.is_dir() {
+            fs::create_dir_all(&target)?;
+            materialize_root(&child.path(), &target)?;
+        } else if !target.exists() {
+            fs::create_dir_all(target.parent().unwrap())?;
+            fs::copy(child.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// 全新资料库里还没有任何表：`open_db_encrypted` 只是建了个空文件，
+/// 紧接着 `collect_roots` 查 `document_processing_jobs` 就会以
+/// "no such table" 失败。而"恢复到另一台机器/另一个 Documents 目录"
+/// 恰恰是这条命令最主要的用途——以前它只在同一台机器上（库已存在）
+/// 才能成功，换机器第一次恢复直接报错。
+fn ensure_live_schema(conn: &Connection) -> Result<()> {
+    let tables: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+        [],
+        |r| r.get(0),
+    )?;
+    if tables == 0 {
+        db::init_db(conn)?;
+    }
+    Ok(())
+}
+
 pub fn prepare_restore(
     source: &Path,
     password: SecretString,
@@ -658,10 +769,30 @@ pub fn prepare_restore(
     local_key: &str,
 ) -> Result<PathBuf> {
     let manifest = decrypt_archive(source, password, target)?;
+    // 绝对路径的映射保持原样（documents 根 → target/files/N）：库里存的
+    // `case_files.file_path` 之类的绝对路径继续指向档案里那一份，
+    // **不碰本机 documents 树里已有的文件**——用户在备份之后改过的原件
+    // 不能被一次恢复覆盖掉（webdav_full_backup_test 钉的就是这条）。
     let mappings: Vec<_> = manifest
         .roots
         .iter()
         .map(|r| (r.original.clone(), target.join(&r.archived)))
+        .collect();
+    // 但**相对路径**的资产（截图、标注派生图、便签贴图）解析不到 staging：
+    // `capture_assets.relative_path` 运行时按 `documents_root()` 拼
+    // （见 capture_assets::asset_root），而 relocate_database 的
+    // relocate_string 按前缀匹配、只改得了绝对路径。于是换机器恢复之后，
+    // 这些资产全部指向一个空目录——界面表现是"图片加载失败"，
+    // 而备份明明是好的。所以另外把 documents 根这一份**补**回本机
+    // documents 根（不覆盖已有文件，见 materialize_root）。
+    let documents = runtime_paths::documents_root();
+    let supplements: Vec<(PathBuf, PathBuf)> = manifest
+        .roots
+        .iter()
+        // 判据是 manifest 里记的角色，**不是**拿 root.original 和本机 documents 根
+        // 比对：前者是导出机器的路径，换机器恢复时两者必然不同，永远匹配不上。
+        .filter(|root| root.documents_root)
+        .map(|root| (target.join(&root.archived), documents.clone()))
         .collect();
     let database = target.join("database.db");
     let mut conn = open_keyed(&database, &manifest.database_key)?;
@@ -674,6 +805,12 @@ pub fn prepare_restore(
     ))?;
     drop(conn);
     verify_db_file_integrity(&database, local_key)?;
+    // 补资料放在库改写并自检通过之后：半途失败的话，最坏情况是本机 documents 根
+    // 多出几份用不到的文件，而不是"库说在 A、文件在 B"。
+    for (staged, destination) in &supplements {
+        fs::create_dir_all(destination)?;
+        materialize_root(staged, destination)?;
+    }
     Ok(database)
 }
 
@@ -683,6 +820,11 @@ pub fn recover_interrupted_restore() -> Result<()> {
     let previous = live.with_extension("restore-previous");
     if !live.exists() && previous.exists() {
         fs::rename(&previous, &live)?;
+        // 回滚之后旧库的伴生文件才是对的，但 casy.restore-next 是那次中断
+        // 留下的整份数据库副本，不清掉就永久占着磁盘（下次恢复又会覆盖写它）。
+        // 现在检查点有 busy 守卫、WAL 必然是空的，删伴生文件只是防御性的。
+        let _ = fs::remove_file(live.with_extension("restore-next"));
+        super::backup::remove_db_sidecars(&live);
     }
     Ok(())
 }
@@ -697,7 +839,7 @@ pub async fn export_full_backup(destination: String, password: String) -> Result
         let _guard = db::enter_maintenance()?;
         let key = db::get_or_create_encryption_key()?;
         let conn = db::open_db_encrypted()?;
-        let roots = collect_roots(&conn)?;
+        let roots = collect_roots(&conn, true)?;
         write_archive(&conn, &key, roots, Path::new(&destination), password)?;
         Ok(true)
     })
@@ -717,10 +859,16 @@ pub async fn import_full_backup(source: String, password: String) -> Result<bool
         let restored = prepare_restore(Path::new(&source), password.clone(), staging.path(), &key)?;
         let _guard = db::enter_maintenance()?;
         let conn = db::open_db_encrypted()?;
+        // 全新资料库（换机器/换 Documents 目录后第一次恢复）里还没有任何表：
+        // open_db_encrypted 只是建了个空文件，紧接着 collect_roots 查
+        // document_processing_jobs 就会以 "no such table" 失败。
+        // 而"恢复到另一台机器"恰恰是这条命令最主要的用途——以前它只在
+        // 同一台机器上（库已存在）才能成功。
+        ensure_live_schema(&conn)?;
         let backups = super::backup::backups_dir();
         private_dir(&backups)?;
         let protection = backups.join(format!("pre-restore-{}.casy", uuid::Uuid::new_v4()));
-        let mut roots = collect_roots(&conn)?;
+        let mut roots = collect_roots(&conn, false)?;
         // The incoming material is not part of the outgoing database's protection snapshot.
         roots.retain(|p| !p.starts_with(staging.path()) && p != &root);
         if root.exists() {
@@ -732,7 +880,18 @@ pub async fn import_full_backup(source: String, password: String) -> Result<bool
             }
         }
         write_archive(&conn, &key, roots, &protection, password)?;
-        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        // 与 restore_backup 同一套理由：execute_batch 会把 wal_checkpoint 的
+        // busy 标志静默丢掉（rusqlite 对返回行的语句只 step 一次），busy=1 时
+        // 旧库的帧一帧都没搬，却照样返回 Ok；换库又只 rename 主文件，
+        // -wal/-shm 留在原处，会让新库重放旧库的帧。
+        let checkpoint: (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|e| anyhow::anyhow!("恢复前写入检查点失败: {e}"))?;
+        if checkpoint.0 != 0 {
+            anyhow::bail!("数据库正被其他程序占用（检查点未完成），已中止恢复；请关闭其他数据库工具后重试");
+        }
         drop(conn);
         let live = db::get_db_path();
         let next = live.with_extension("restore-next");
@@ -742,16 +901,146 @@ pub async fn import_full_backup(source: String, password: String) -> Result<bool
         if previous.exists() {
             fs::remove_file(&previous)?;
         }
-        // Material is durable before the database can refer to it.
-        let _ = staging.keep();
         fs::rename(&live, &previous)?;
         if let Err(error) = fs::rename(&next, &live) {
             fs::rename(&previous, &live)?;
+            // 失败路径不要 keep：TempDir 一 drop 就会自清，否则整份解包出来的
+            // 资料会以 restore-XXXXXX 的名字永久留在 <data>/restored/ 下，
+            // 而且会被之后每一次恢复的保护档案重新打包一遍（见下面的清理）。
             return Err(error.into());
         }
+        // 换库成功，资料从此被新库引用，这时候才值得留住 staging。
+        // 每个文件在解包时已经 sync_all 过，"先落盘再换库"的语义没变。
+        let kept_staging = staging.keep();
+        // 旧库的伴生文件属于被换掉的库：已提交内容在刚才的 protection 档案里，
+        // 删掉不丢数据，留着会让新库重放旧帧。回滚路径不能删。
+        super::backup::remove_db_sidecars(&live);
+
+        // 与 restore_backup 对称：换完之后再确认一次能解开。原来这里直接
+        // Ok(true)，前端跟着 window.location.reload()，而 Rust 进程还活着——
+        // 万一换进来的文件读不了，用户得到的是一个打不开的应用，得自己去
+        // ~/Library/Application Support/Casy/ 里挖 casy.restore-previous。
+        if let Err(error) = super::backup::verify_db_file_integrity(&live, &key) {
+            log::error!("完整备份恢复后自检未通过: {error:#}");
+            // 回滚本身也可能失败，而失败的回滚绝不能报成"已自动回滚"。
+            // 现场的处置（删不删本次解包目录、报什么错）收在
+            // abort_after_failed_self_check 里，那里是可测的。
+            return Err(abort_after_failed_self_check(
+                &live,
+                &previous,
+                &kept_staging,
+                &protection,
+                &key,
+                &error,
+            ));
+        }
+
+        // 只保留这一次的 restore-* 目录。原来从不清理：第 2 次恢复会把第 1 次的
+        // 副本也当成档案根打进去，第 N 次恢复前要读、要加密 N-1 份完整卷宗——
+        // 磁盘无上限增长，恢复一次比一次慢，而这些目录在界面上完全看不见
+        // （list_backups 只列 .db）。旧内容都在 pre-restore-*.casy 里，删得。
+        prune_superseded_restores(&root, &kept_staging);
         Ok(true)
     })
     .await
+}
+
+/// 把恢复前的数据库（`previous`）复制回活动库位置，并确认回滚后的库真的能读。
+///
+/// 只有返回 `Ok(())` 才表示"活动库已确实回到恢复前状态"。返回 `Err` 时
+/// **调用方绝不能声称"已自动回滚"**：那时活动库可能是一份半截文件，用户
+/// 看到的界面和磁盘上的状态是两回事。
+///
+/// 三步都逐一判错，因为三步各自会以不同方式失败：
+/// 1. 复制失败（目标被占用、磁盘满、`previous` 根本不是文件）；
+/// 2. 落盘失败（sync_all 报错意味着"复制成功"可能只是到了页缓存）；
+/// 3. 回滚后自检失败（`previous` 自己就是坏的——它来自上一次被中断的恢复）。
+pub fn rollback_to_previous(previous: &Path, live: &Path, key: &str) -> Result<()> {
+    if !previous.exists() {
+        bail!("恢复前的数据库副本 {:?} 不存在，无法回滚", previous);
+    }
+    fs::copy(previous, live)
+        .map_err(|error| anyhow!("把恢复前的数据库复制回活动位置失败: {error}"))?;
+    File::options()
+        .write(true)
+        .open(live)?
+        .sync_all()
+        .map_err(|error| anyhow!("回滚后的数据库落盘失败: {error}"))?;
+    // 复制回来的旧库不带自己的伴生文件，而磁盘上留着的是**新库**的
+    // -wal/-shm（换库只 rename 主文件）。不删就会让旧库去重放新库的帧。
+    super::backup::remove_db_sidecars(live);
+    super::backup::verify_db_file_integrity(live, key)
+        .map_err(|error| anyhow!("回滚后的数据库自检未通过: {error}"))?;
+    Ok(())
+}
+
+/// 恢复后自检未通过时的收尾。返回的 Err 描述**真实**状态。
+///
+/// 回滚干净了就明说"已自动回滚"；回滚没成就把现场一条条列出来，
+/// 并且**不删任何东西**——本次解包出来的资料是用户手里仅存的恢复成果，
+/// 删掉它等于把一次失败的恢复升级成一次数据丢失。
+pub fn abort_after_failed_self_check(
+    live: &Path,
+    previous: &Path,
+    staging: &Path,
+    protection: &Path,
+    key: &str,
+    cause: &anyhow::Error,
+) -> anyhow::Error {
+    match rollback_to_previous(previous, live, key) {
+        Ok(()) => {
+            // 回滚成功且已二次自检：活动库确实回到恢复前状态。本次解包的资料
+            // 此时没有任何库引用（换库没成功），用户手里的 .casy 源文件也还在，
+            // 所以删得——与"换库成功"路径的理由相同。
+            if let Err(error) = fs::remove_dir_all(staging) {
+                log::warn!(
+                    "回滚后清理本次解包目录 {} 失败: {error}",
+                    staging.display()
+                );
+            }
+            anyhow!("恢复后数据库自检失败，已自动回滚至恢复前状态: {cause:#}")
+        }
+        Err(rollback) => {
+            // 回滚本身没成。保留 staging、恢复前的库副本和保护档案，并把真实
+            // 状态说清楚。原来这里 `let _ = fs::copy(...)` 之后无条件
+            // `remove_dir_all(staging)` 再报"已自动回滚"——复制失败时用户在
+            // 一个坏库上继续用，而唯一的恢复资料已经被删掉了。
+            log::error!("回滚未成功，保留全部现场: {rollback:#}");
+            anyhow!(
+                "恢复后数据库自检失败（{cause:#}），自动回滚也未成功（{rollback:#}）。\
+                 已保留现场、未删除任何数据：恢复前的数据库 {previous:?}、\
+                 本次解包的资料 {staging:?}、恢复前的保护档案 {protection:?}。\
+                 请先按上述路径手动恢复数据库，再重启应用。"
+            )
+        }
+    }
+}
+
+/// 删掉 `<data>/restored/` 下除 `keep` 之外的 `restore-*` 目录。
+///
+/// 这些是被同一次恢复取代掉的旧解包副本：换库之后新库只引用 `keep` 这一个，
+/// 其余的既没有库引用、也不会再被需要（内容已打进 `pre-restore-*.casy`）。
+/// best-effort：单个目录删失败只记日志，不影响刚刚成功的恢复。
+fn prune_superseded_restores(root: &Path, keep: &Path) {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) => {
+            log::warn!("读取 {} 失败，跳过多余恢复副本的清理: {error}", root.display());
+            return;
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep {
+            continue;
+        }
+        if !path.is_dir() || !entry.file_name().to_string_lossy().starts_with("restore-") {
+            continue;
+        }
+        if let Err(error) = fs::remove_dir_all(&path) {
+            log::warn!("清理多余的恢复副本 {} 失败: {error}", path.display());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -875,7 +1164,13 @@ mod tests {
         let mut zip = ZipWriter::new(File::create(&payload).unwrap());
         let mut manifest = Manifest {
             version: 1, database_key: KEY.into(),
-            roots: vec![Root { original: PathBuf::from(r"C:\source"), archived: "files/0".into() }],
+            roots: vec![Root {
+                original: PathBuf::from(r"C:\source"),
+                archived: "files/0".into(),
+                // 外来档案（另一个 OS 导出的）不标 documents 角色：那个路径在本机
+                // 没有对应物，按 staging 处理即可。
+                documents_root: false,
+            }],
             entries: vec![],
         };
         add_file(&mut zip, &database, "database.db", &mut manifest.entries).unwrap();
@@ -990,5 +1285,269 @@ mod tests {
             relocate_markdown("unchanged\r\n\r\n", &mappings),
             "unchanged\r\n\r\n"
         );
+    }
+
+    /// 分批搬行的回归：超过一个 batch（500 行）的列必须整列搬完。
+    /// 游标逻辑写错一个边界，症状是"安静地漏掉几百行"——恢复出来的笔记里
+    /// 一部分链接指向已经不存在的旧路径，没有任何报错。
+    #[test]
+    fn relocation_visits_every_row_across_batches() {
+        let temp = tempfile::tempdir().unwrap();
+        let conn = open_keyed(&temp.path().join("live.db"), KEY).unwrap();
+        db::schema::run_migrations(&conn, 0).unwrap();
+        conn.execute("CREATE TABLE bulk_notes(id INTEGER PRIMARY KEY, body TEXT)", []).unwrap();
+        let total = 1200; // > 2 × BATCH
+        for i in 0..total {
+            conn.execute(
+                "INSERT INTO bulk_notes(body) VALUES(?1)",
+                [format!("/old/case/evidence-{i}.pdf")],
+            )
+            .unwrap();
+        }
+        // 一批非 text 行混在里面：typeof(...)='text' 的过滤要照旧生效。
+        conn.execute("INSERT INTO bulk_notes(body) VALUES(NULL)", []).unwrap();
+
+        let mut target = open_keyed(&temp.path().join("moved.db"), KEY).unwrap();
+        db::schema::run_migrations(&target, 0).unwrap();
+        target.execute("CREATE TABLE bulk_notes(id INTEGER PRIMARY KEY, body TEXT)", []).unwrap();
+        for i in 0..total {
+            target.execute(
+                "INSERT INTO bulk_notes(body) VALUES(?1)",
+                [format!("/old/case/evidence-{i}.pdf")],
+            )
+            .unwrap();
+        }
+        target.execute("INSERT INTO bulk_notes(body) VALUES(NULL)", []).unwrap();
+        relocate_database(&mut target, &[(PathBuf::from("/old/case"), PathBuf::from("/new/case"))]).unwrap();
+        let stale: i64 = target
+
+            .query_row(
+                "SELECT count(*) FROM bulk_notes WHERE typeof(body)='text' AND body LIKE '%/old/case/%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stale, 0, "还有 {stale} 行停在旧路径上");
+        let moved: i64 = target
+            .query_row(
+                "SELECT count(*) FROM bulk_notes WHERE body LIKE '%/new/case/evidence-%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(moved, total, "搬过来的行数不对");
+        let nulls: i64 = target
+            .query_row("SELECT count(*) FROM bulk_notes WHERE body IS NULL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(nulls, 1, "非 text 行不该被改动");
+    }
+
+    /// 恢复副本积累的回归：只留这一次的 restore-* 目录。
+    ///
+    /// 原来从不清理，而 collect_roots 会把 <data>/restored 下每一个 restore-*
+    /// 都当成档案根——第 2 次恢复要打包第 1 次的整份副本，第 N 次要打包 N-1 份。
+    /// 磁盘无上限增长、恢复一次比一次慢，而这些目录在界面上完全看不见。
+    #[test]
+    fn only_the_current_restore_directory_survives() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("restored");
+        fs::create_dir_all(&root).unwrap();
+        for name in ["restore-aaa", "restore-bbb", "restore-ccc"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("evidence.md"), b"x").unwrap();
+        }
+        // 不是 restore- 前缀的目录、以及普通文件，都不能被顺手删掉
+        fs::create_dir_all(root.join("staging-keep")).unwrap();
+        fs::write(root.join("notes.txt"), b"x").unwrap();
+
+        let keep = root.join("restore-bbb");
+        prune_superseded_restores(&root, &keep);
+
+        assert!(keep.join("evidence.md").exists(), "当前这份必须留下");
+        assert!(!root.join("restore-aaa").exists(), "被取代的副本要删掉");
+        assert!(!root.join("restore-ccc").exists(), "被取代的副本要删掉");
+        assert!(root.join("staging-keep").exists(), "无关目录不能动");
+        assert!(root.join("notes.txt").exists(), "无关文件不能动");
+    }
+
+    /// 目录读不出来时不能炸：清理只是收尾，刚刚成功的恢复不该被它拖失败。
+    #[test]
+    fn pruning_a_missing_directory_is_not_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        prune_superseded_restores(&temp.path().join("nope"), &temp.path().join("nope/keep"));
+    }
+
+    // ── 回滚失败路径（P1：回滚误报）──────────────────────────────────────
+    //
+    // 这一族测试钉住的是同一件事：**回滚没做成就不许说"已自动回滚"**。
+    // 修前的写法是 `let _ = fs::copy(&previous, &live);` 之后无条件
+    // `remove_dir_all(staging)` 再 bail "已自动回滚至恢复前状态"——复制失败时
+    // 用户在坏库上继续用，而唯一的恢复资料已经被删掉了。
+
+    /// 一份能解开、能过自检的旧库，用来当"恢复前状态"。
+    fn healthy_previous(path: &Path) {
+        let conn = open_keyed(path, KEY).unwrap();
+        crate::db::schema::run_migrations(&conn, 0).unwrap();
+        conn.execute(
+            "INSERT INTO cases(id,case_name,client_name) VALUES('c','恢复前的案件','客户')",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode=DELETE;")
+            .unwrap();
+    }
+
+    /// 故障注入 1：`previous` 不是文件（目标被占用/权限被改时的同构故障），
+    /// 复制必然失败。此时**不能**碰活动库——它已经是一份坏文件了，再覆盖
+    /// 一次只会把现场也毁掉。
+    #[test]
+    fn a_rollback_copy_failure_leaves_the_live_file_alone_and_says_so() {
+        let temp = tempfile::tempdir().unwrap();
+        let previous = temp.path().join("casy.restore-previous");
+        fs::create_dir_all(&previous).unwrap();
+        let live = temp.path().join("casy.db");
+        fs::write(&live, b"swapped-in db that cannot be opened").unwrap();
+
+        let error = rollback_to_previous(&previous, &live, KEY).unwrap_err();
+
+        assert!(
+            error.to_string().contains("复制回活动位置失败"),
+            "错误必须说清是复制失败：{error}"
+        );
+        assert_eq!(fs::read(&live).unwrap(), b"swapped-in db that cannot be opened", "活动库不能被再动");
+    }
+
+    /// 故障注入 2：复制成功了，但 `previous` 自己就是坏的（它可能来自上一次
+    /// 被中断的恢复）。回滚后必须再自检一次，不能复制完就宣布成功。
+    #[test]
+    fn a_corrupt_previous_file_fails_the_post_rollback_self_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let previous = temp.path().join("casy.restore-previous");
+        fs::write(&previous, b"not a sqlcipher database at all").unwrap();
+        let live = temp.path().join("casy.db");
+        fs::write(&live, b"swapped-in db that cannot be opened").unwrap();
+
+        let error = rollback_to_previous(&previous, &live, KEY).unwrap_err();
+
+        assert!(
+            error.to_string().contains("回滚后的数据库自检未通过"),
+            "复制成功但库读不了，必须报自检失败：{error}"
+        );
+    }
+
+    /// `previous` 根本不存在时是显式错误，不是静默 Ok。
+    #[test]
+    fn a_missing_previous_file_cannot_be_rolled_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let live = temp.path().join("casy.db");
+        fs::write(&live, b"swapped-in db that cannot be opened").unwrap();
+        let error = rollback_to_previous(&temp.path().join("absent"), &live, KEY).unwrap_err();
+        assert!(error.to_string().contains("不存在，无法回滚"), "{error}");
+    }
+
+    /// 正向：旧库健康时回滚真的把活动库换回去了，且过得了自检。
+    #[test]
+    fn a_healthy_previous_file_rolls_back_and_passes_the_self_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let previous = temp.path().join("casy.restore-previous");
+        healthy_previous(&previous);
+        let live = temp.path().join("casy.db");
+        fs::write(&live, b"swapped-in db that cannot be opened").unwrap();
+        // 新库留下的伴生文件必须被清掉，否则旧库会重放新库的帧
+        fs::write(temp.path().join("casy.db-wal"), b"stale frames").unwrap();
+
+        rollback_to_previous(&previous, &live, KEY).unwrap();
+
+        assert!(verify_db_file_integrity(&live, KEY).is_ok());
+        assert!(!temp.path().join("casy.db-wal").exists(), "伴生文件要删");
+        let conn = open_keyed(&live, KEY).unwrap();
+        let name: String = conn
+            .query_row("SELECT case_name FROM cases WHERE id='c'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(name, "恢复前的案件");
+    }
+
+    /// 核心断言：回滚失败时，**本次解包的资料、恢复前的库副本、保护档案
+    /// 一个都不能删**，并且报错里绝不能出现"已自动回滚"。
+    #[test]
+    fn a_failed_rollback_keeps_every_scene_and_never_claims_it_rolled_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("restore-abc");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("database.db"), b"unpacked database").unwrap();
+        fs::write(staging.join("evidence.md"), b"unpacked evidence").unwrap();
+        let previous = temp.path().join("casy.restore-previous");
+        fs::create_dir_all(&previous).unwrap(); // 复制必然失败
+        let protection = temp.path().join("pre-restore-x.casy");
+        fs::write(&protection, b"protection archive").unwrap();
+        let live = temp.path().join("casy.db");
+        fs::write(&live, b"swapped-in db that cannot be opened").unwrap();
+        let cause = anyhow!("换进来的文件读不了: file is not a database");
+
+        let error = abort_after_failed_self_check(&live, &previous, &staging, &protection, KEY, &cause);
+        let text = error.to_string();
+
+        assert!(text.contains("回滚也未成功"), "必须说回滚没成：{text}");
+        assert!(!text.contains("已自动回滚"), "绝不能提示已自动回滚：{text}");
+        assert!(text.contains("复制回活动位置失败"), "要带上回滚失败的缘由：{text}");
+        // 现场一件不少
+        assert!(staging.join("database.db").exists(), "本次解包的资料必须保留");
+        assert!(staging.join("evidence.md").exists(), "本次解包的资料必须保留");
+        assert!(previous.is_dir(), "恢复前的库副本必须保留");
+        assert!(protection.exists(), "保护档案必须保留");
+        // 三样东西的路径都要写进错误里，用户才知道去哪儿手工恢复
+        assert!(text.contains("restore-abc"), "{text}");
+        assert!(text.contains("pre-restore-x.casy"), "{text}");
+        assert!(text.contains("casy.restore-previous"), "{text}");
+    }
+
+    /// 同一处的另一条故障：复制成功但回滚后自检不过，同样不许删现场。
+    #[test]
+    fn a_failed_post_rollback_self_check_also_keeps_every_scene() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("restore-def");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("database.db"), b"unpacked database").unwrap();
+        let previous = temp.path().join("casy.restore-previous");
+        fs::write(&previous, b"corrupt db left by an interrupted restore").unwrap();
+        let protection = temp.path().join("pre-restore-y.casy");
+        fs::write(&protection, b"protection archive").unwrap();
+        let live = temp.path().join("casy.db");
+        fs::write(&live, b"swapped-in db that cannot be opened").unwrap();
+        let cause = anyhow!("换进来的文件读不了");
+
+        let error = abort_after_failed_self_check(&live, &previous, &staging, &protection, KEY, &cause);
+        let text = error.to_string();
+
+        assert!(text.contains("回滚也未成功"), "{text}");
+        assert!(text.contains("回滚后的数据库自检未通过"), "{text}");
+        assert!(!text.contains("已自动回滚"), "{text}");
+        assert!(staging.join("database.db").exists(), "解包资料必须保留");
+        assert!(previous.exists(), "恢复前的库副本必须保留");
+        assert!(protection.exists(), "保护档案必须保留");
+    }
+
+    /// 回滚干净时才删本次解包目录，并且这时才允许说"已自动回滚"。
+    #[test]
+    fn a_clean_rollback_drops_the_unpacked_data_and_says_it_rolled_back() {
+        let temp = tempfile::tempdir().unwrap();
+        let staging = temp.path().join("restore-ghi");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("database.db"), b"unpacked database").unwrap();
+        let previous = temp.path().join("casy.restore-previous");
+        healthy_previous(&previous);
+        let protection = temp.path().join("pre-restore-z.casy");
+        fs::write(&protection, b"protection archive").unwrap();
+        let live = temp.path().join("casy.db");
+        fs::write(&live, b"swapped-in db that cannot be opened").unwrap();
+        let cause = anyhow!("换进来的文件读不了");
+
+        let error = abort_after_failed_self_check(&live, &previous, &staging, &protection, KEY, &cause);
+        let text = error.to_string();
+
+        assert!(text.contains("已自动回滚至恢复前状态"), "{text}");
+        assert!(verify_db_file_integrity(&live, KEY).is_ok(), "活动库必须真的回到旧库");
+        assert!(!staging.exists(), "回滚干净后本次解包目录可以删");
+        assert!(protection.exists(), "保护档案仍然保留（由备份目录自己的策略清理）");
     }
 }

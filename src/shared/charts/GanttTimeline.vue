@@ -3,7 +3,7 @@
  * GanttTimeline —— 近期日程甘特条（对标设计稿近期庭审时间线）
  * 每行 = 一个事件；横条位置按日期在窗口内比例定位，今天线高亮。
  */
-import { computed } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 
 export interface GanttItem {
   id: string
@@ -17,7 +17,47 @@ export interface GanttItem {
 const props = withDefaults(defineProps<{ items: GanttItem[]; windowDays?: number }>(), { windowDays: 30 })
 const emit = defineEmits<{ (e: 'select', item: GanttItem): void }>()
 
-const today = new Date()
+/**
+ * 轴上的"今天"。
+ *
+ * 修前是 `const today = new Date()`，在组件 setup 时求值一次，之后再也不变。
+ * DashboardView 有跨午夜的 dayTimer 会重新 load()，但甘特图是
+ * `v-else-if="hearings.length"` 条件渲染、不会被重新挂载 ——
+ * 于是过了午夜，横条位置用后端新算的 daysLeft（已经变了），
+ * 轴标签还是昨天的日期，轴和标记对不上。
+ * 现在按日期串派生，并挂一个到午夜的定时器，跨天时两个 computed 一起重算。
+ */
+const todayKey = ref(localDateKey(new Date()))
+let dayRolloverTimer: ReturnType<typeof setTimeout> | undefined
+
+function localDateKey(d: Date): string {
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+
+/** 距离下一个本地午夜还有多少毫秒 */
+function msUntilMidnight(): number {
+  const now = new Date()
+  const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 1)
+  return next.getTime() - now.getTime()
+}
+
+onMounted(() => {
+  const arm = () => {
+    dayRolloverTimer = setTimeout(() => {
+      todayKey.value = localDateKey(new Date())
+      arm()
+    }, msUntilMidnight())
+  }
+  arm()
+})
+
+onUnmounted(() => { if (dayRolloverTimer) clearTimeout(dayRolloverTimer) })
+
+const today = computed(() => {
+  const [y, m, d] = todayKey.value.split('-').map(Number)
+  return new Date(y, m - 1, d)
+})
 
 const rows = computed(() =>
   [...props.items]
@@ -34,7 +74,7 @@ const rows = computed(() =>
 
 const axisTicks = computed(() =>
   [0, Math.floor(props.windowDays / 2), props.windowDays].map(d => {
-    const dt = new Date(today.getTime() + d * 86400000)
+    const dt = new Date(today.value.getTime() + d * 86400000)
     return { d, label: `${dt.getMonth() + 1}/${dt.getDate()}` }
   }),
 )
@@ -88,6 +128,9 @@ const axisTicks = computed(() =>
   min-height: 40px; width: 100%; border: 0; padding: 0; background: transparent; font: inherit; text-align: left; cursor: pointer;
 }
 .gt-row:hover { background: var(--c-bg-hover); }
+.gt-row:active { background: var(--c-bg-selected); }
+/* <button> 元素：键盘 Tab 能到，但浏览器默认 outline 在深色主题下几乎看不见 */
+.gt-row:focus-visible { outline: 2px solid var(--c-primary); outline-offset: -2px; }
 .gantt { --gt-label-width: 120px; }
 .gt-title {
   width: var(--gt-label-width); flex-shrink: 0;
@@ -113,7 +156,7 @@ const axisTicks = computed(() =>
 .gt-bar.u-low { background: var(--c-info); }
 .gt-today {
   position: absolute; left: 0; top: -3px; bottom: -3px;
-  width: 1px; background: var(--c-border-strong, #CCD0D8);
+  width: 1px; background: var(--c-border-strong);
 }
 .gt-days {
   width: 40px; text-align: right; flex-shrink: 0;

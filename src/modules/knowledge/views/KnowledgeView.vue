@@ -1,8 +1,9 @@
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { casyContext } from '../../../core/plugin/context'
+import { KNOWLEDGE_CATEGORIES, knowledgeCategoryColor, knowledgeCategoryLabel } from '../lib/knowledgeCategories'
 import BacklinksPanel from '../components/BacklinksPanel.vue'
 import MarkdownWysiwygEditor from '../components/MarkdownWysiwygEditor.vue'
 
@@ -10,6 +11,9 @@ const route = useRoute()
 const router = useRouter()
 
 const loading = ref(false)
+/** 请求序号：筛选变化 / 连点刷新会并发，过期响应不许覆盖新响应 */
+let listSeq = 0
+let blocksSeq = 0
 const knowledgeList = ref([])
 const listError = ref('')
 const relationError = ref('')
@@ -34,45 +38,15 @@ const filter = ref({
   lawName: '',
 })
 
-// 6 职能分类（设计哲学 §8.2）
-const categories = [
-  { value: 'inspiration', label: '灵感', color: '#6C6A9C' },
-  { value: 'method', label: '方法', color: '#3E5C9A' },
-  { value: 'reference', label: '参考', color: '#4C8067' },
-  { value: 'question', label: '问题', color: '#B4554F' },
-  { value: 'experience', label: '经验', color: '#B0823A' },
-  { value: 'log', label: '日志', color: '#9BA2AF' },
-]
-
-// 职能颜色映射
-const categoryColorMap = {
-  inspiration: '#6C6A9C',
-  method: '#3E5C9A',
-  reference: '#4C8067',
-  question: '#B4554F',
-  experience: '#B0823A',
-  log: '#9BA2AF',
-}
-
-// 职能标签映射
-const categoryLabelMap = {
-  inspiration: '灵感',
-  method: '方法',
-  reference: '参考',
-  question: '问题',
-  experience: '经验',
-  log: '日志',
-}
-
-// 获取职能颜色
-function getCategoryColor(category) {
-  return categoryColorMap[category] || '#9BA2AF'
-}
-
-// 获取职能标签
-function getCategoryLabel(category) {
-  return categoryLabelMap[category] || category
-}
+// 6 职能分类（设计哲学 §8.2）。
+// 修前这里有一张 categories 表 + 一张 categoryColorMap + 一张 categoryLabelMap，
+// 而 useKnowledgeCapture.js 和 KnowledgeNotebookView.vue 又各写了一份——
+// 三处的颜色互不相同（"灵感"分别是 #6C6A9C / #8B5CF6 / #7c6cae），
+// 同一个分类在三个界面里是三种颜色，用户没法建立"颜色=分类"的心智。
+// 统一收到 lib/knowledgeCategories.ts。
+const categories = KNOWLEDGE_CATEGORIES.filter(c => c.value !== 'document_summary')
+function getCategoryColor(category) { return knowledgeCategoryColor(category) }
+function getCategoryLabel(category) { return knowledgeCategoryLabel(category) }
 
 // 块级引用类型（设计哲学 §8.2）
 const blockTypeLabels = {
@@ -165,9 +139,14 @@ function getParentItem(item) {
 
 // 跳转到父级条目（get_knowledge_with_blocks 返回 { item, blocks }）
 async function jumpToParent(parentId) {
-  const result = await casyContext.knowledge.getWithBlocks(parentId)
-  if (result.ok && result.data?.item) {
-    selectItem(result.data.item)
+  try {
+    const result = await casyContext.knowledge.getWithBlocks(parentId)
+    if (result.ok && result.data?.item) {
+      selectItem(result.data.item)
+    }
+  } catch (e) {
+    // 服务未就绪时这里是 TypeError，点了"回到上级"什么都没发生
+    ElMessage.error(e instanceof Error ? e.message : '无法跳转到上级条目')
   }
 }
 
@@ -178,44 +157,70 @@ function selectBlock(block) {
 
 // 加载案件名映射 + 任务列表（双链数据源）
 async function loadRelations() {
-  const [caseRes, taskRes] = await Promise.all([
-    casyContext.cases.list({}),
-    casyContext.tasks.list({}),
-  ])
   relationError.value = ''
-  if (caseRes.ok && caseRes.data?.items) {
-    caseList.value = caseRes.data.items
-    const map = {}
-    for (const c of caseRes.data.items) map[c.id] = c.caseName
-    caseNameMap.value = map
-  } else if (!caseRes.ok) relationError.value = caseRes.error || '关联案件读取失败'
-  if (taskRes.ok && taskRes.data) {
-    taskList.value = taskRes.data
-  } else if (!taskRes.ok) relationError.value = relationError.value || taskRes.error || '关联任务读取失败'
+  try {
+    const [caseRes, taskRes] = await Promise.all([
+      casyContext.cases.list({}),
+      casyContext.tasks.list({}),
+    ])
+    if (caseRes.ok && caseRes.data?.items) {
+      caseList.value = caseRes.data.items
+      const map = {}
+      for (const c of caseRes.data.items) map[c.id] = c.caseName
+      caseNameMap.value = map
+    } else if (!caseRes.ok) relationError.value = caseRes.error || '关联案件读取失败'
+    if (taskRes.ok && taskRes.data) {
+      taskList.value = taskRes.data
+    } else if (!taskRes.ok) relationError.value = relationError.value || taskRes.error || '关联任务读取失败'
+  } catch (e) {
+    // 修前这里没有 try/catch：服务未就绪时 casyContext.cases 是 undefined
+    // （Proxy 对缺失服务返回 undefined，不抛），TypeError 会顺着 onMounted 的
+    // await 冒出去，把后面的 ?select= 定位整段跳掉。
+    relationError.value = e instanceof Error ? e.message : '关联案件与任务读取失败'
+  }
 }
 
 async function loadKnowledge() {
+  const request = ++listSeq
   loading.value = true
   listError.value = ''
-  const result = await casyContext.knowledge.list({
-    filter: {
-      category: filter.value.category || null,
-      search: filter.value.search || null,
-      lawName: filter.value.lawName || null,
-    },
-  })
-  if (result.ok) {
-    knowledgeList.value = result.data
-  } else listError.value = result.error || '知识条目加载失败'
-  loading.value = false
+  try {
+    const result = await casyContext.knowledge.list({
+      filter: {
+        category: filter.value.category || null,
+        search: filter.value.search || null,
+        lawName: filter.value.lawName || null,
+      },
+    })
+    if (request !== listSeq) return
+    if (result.ok) {
+      knowledgeList.value = result.data
+    } else listError.value = result.error || '知识条目加载失败'
+  } catch (e) {
+    // 修前这里没有 try/catch：插件系统还没初始化完时 casyContext.knowledge 是
+    // undefined（Proxy 对缺失服务返回 undefined，不抛），这句抛 TypeError
+    // → onMounted 的 await 冒出去 → loadRelations 和 ?select= 定位整段不执行，
+    // 而 loading 永真、错误条要等 listError 才渲染，用户没有任何出口。
+    if (request !== listSeq) return
+    knowledgeList.value = []
+    listError.value = e instanceof Error ? e.message : '知识条目加载失败'
+  } finally {
+    if (request === listSeq) loading.value = false
+  }
 }
 
 async function loadVersions(itemId) {
-  const result = await casyContext.knowledge.versions(itemId)
-  if (result.ok) {
-    versions.value = result.data
-    versionError.value = ''
-  } else versionError.value = result.error || '版本历史读取失败'
+  try {
+    const result = await casyContext.knowledge.versions(itemId)
+    if (result.ok) {
+      versions.value = result.data
+      versionError.value = ''
+    } else versionError.value = result.error || '版本历史读取失败'
+  } catch (e) {
+    // 服务未就绪时这里是 TypeError；版本抽屉会永远停在"加载中"
+    versions.value = []
+    versionError.value = e instanceof Error ? e.message : '版本历史读取失败'
+  }
 }
 
 // ============================================================
@@ -241,16 +246,25 @@ const blocksWithDepth = computed(() => {
 })
 
 async function loadBlocks(itemId) {
+  const request = ++blocksSeq
   blocksLoading.value = true
   blockError.value = ''
-  const result = await casyContext.knowledge.getWithBlocks(itemId)
-  if (result.ok && result.data) {
-    childBlocks.value = result.data.blocks || []
-  } else {
+  try {
+    const result = await casyContext.knowledge.getWithBlocks(itemId)
+    if (request !== blocksSeq) return
+    if (result.ok && result.data) {
+      childBlocks.value = result.data.blocks || []
+    } else {
+      childBlocks.value = []
+      blockError.value = result.error || '子块读取失败'
+    }
+  } catch (e) {
+    if (request !== blocksSeq) return
     childBlocks.value = []
-    blockError.value = result.error || '子块读取失败'
+    blockError.value = e instanceof Error ? e.message : '子块读取失败'
+  } finally {
+    if (request === blocksSeq) blocksLoading.value = false
   }
-  blocksLoading.value = false
 }
 
 function openAddBlockDialog() {
@@ -264,14 +278,25 @@ async function confirmAddBlock() {
     return
   }
   addingBlock.value = true
-  const result = await casyContext.knowledge.create({
-    title: addBlockForm.value.title.trim(),
-    category: selectedItem.value?.category || 'reference',
-    content: addBlockForm.value.content || '',
-    parentId: selectedItem.value?.id || null,
-    blockType: 'block',
-    status: 'current',
-  })
+  // 修前 `addingBlock` 只有成功路径上的 false。casyContext.knowledge 在插件
+  // 未就绪的窗口里是 undefined（Proxy 对缺失服务返回 undefined，不抛），
+  // 这句抛的是 TypeError 且没人接 → addingBlock 永真 → 对话框里的"添加"按钮
+  // 一直转圈、再点没反应，且没有任何错误提示。
+  let result
+  try {
+    result = await casyContext.knowledge.create({
+      title: addBlockForm.value.title.trim(),
+      category: selectedItem.value?.category || 'reference',
+      content: addBlockForm.value.content || '',
+      parentId: selectedItem.value?.id || null,
+      blockType: 'block',
+      status: 'current',
+    })
+  } catch (e) {
+    addingBlock.value = false
+    ElMessage.error(e instanceof Error ? e.message : '子块添加失败')
+    return
+  }
   addingBlock.value = false
   if (result.ok) {
     ElMessage.success('子块已添加')
@@ -307,14 +332,22 @@ async function submitQuickCapture() {
     return
   }
   quickCapturing.value = true
-  const result = await casyContext.knowledge.create({
-    title: text.substring(0, 50),
-    category: captureCategory.value || 'reference',
-    content: text,
-    linkedCaseId: captureCaseId.value || null,
-    status: 'current',
-    sourceType: 'quick-capture',
-  })
+  // 同上：修前 throw 时 quickCapturing 永真，"捕获"按钮永久 loading。
+  let result
+  try {
+    result = await casyContext.knowledge.create({
+      title: text.substring(0, 50),
+      category: captureCategory.value || 'reference',
+      content: text,
+      linkedCaseId: captureCaseId.value || null,
+      status: 'current',
+      sourceType: 'quick-capture',
+    })
+  } catch (e) {
+    quickCapturing.value = false
+    ElMessage.error(e instanceof Error ? e.message : '捕获失败')
+    return
+  }
   quickCapturing.value = false
   if (result.ok) {
     ElMessage.success('已捕获到知识库')
@@ -344,7 +377,11 @@ async function showVersionHistory() {
 async function compareWithCurrent(versionId) {
   if (!selectedItem.value) return
 
-  const result = await casyContext.knowledge.diffWithCurrent(versionId, selectedItem.value.id)
+  // 修前没有 try/catch：抛错时 ElMessage.error 不会执行（对话框根本不打开），
+  // 只剩一条 unhandled rejection——"对比"按钮点了没反应。
+  let result
+  try { result = await casyContext.knowledge.diffWithCurrent(versionId, selectedItem.value.id) }
+  catch (e) { ElMessage.error(e instanceof Error ? e.message : '对比失败'); return }
   if (result.ok) {
     diffResult.value = result.data
     showDiffDialog.value = true
@@ -359,10 +396,13 @@ async function compareVersions() {
     return
   }
 
-  const result = await casyContext.knowledge.diffVersions(
-    selectedVersions.value[0],
-    selectedVersions.value[1]
-  )
+  let result
+  try {
+    result = await casyContext.knowledge.diffVersions(
+      selectedVersions.value[0],
+      selectedVersions.value[1]
+    )
+  } catch (e) { ElMessage.error(e instanceof Error ? e.message : '对比失败'); return }
   if (result.ok) {
     diffResult.value = result.data
     showDiffDialog.value = true
@@ -398,6 +438,7 @@ onMounted(async () => {
     if (target) selectItem(target)
   }
 })
+onBeforeUnmount(() => { listSeq++; blocksSeq++ })
 </script>
 
 <template>
@@ -405,7 +446,9 @@ onMounted(async () => {
     <div class="knowledge-header ui-row ui-row--between">
       <h2>知识库</h2>
       <div class="header-actions">
-        <el-tooltip content="前往案卷库，选中文件内容右键即可沉淀到知识库" placement="bottom">
+        <!-- 修前 Element Plus 默认 trigger="hover"：键盘聚焦到这个按钮时
+             提示完全不展示，键盘用户看不到它是干什么的。 -->
+        <el-tooltip content="前往案卷库，选中文件内容右键即可沉淀到知识库" placement="bottom" trigger="hover focus">
           <el-button type="success" plain @click="router.push({ name: 'cases' })">从案卷提取知识</el-button>
         </el-tooltip>
         <el-button @click="router.push({ name: 'knowledge-graph' })">知识图谱</el-button>
@@ -617,12 +660,18 @@ onMounted(async () => {
           <div v-if="blocksLoading || childBlocks.length > 0" class="blocks-section" v-loading="blocksLoading">
             <h4>子块</h4>
             <el-alert v-if="blockError" :title="`子块读取失败：${blockError}`" type="error" :closable="false"><el-button text @click="loadBlocks(selectedItem.id)">重试</el-button></el-alert>
+            <!-- 修前是裸 <div> 挂 @click：选中一个子块只能靠鼠标。 -->
             <div
               v-for="block in blocksWithDepth"
               :key="block.id"
               class="block-item"
               :style="{ paddingLeft: (block.depth * 16) + 'px' }"
+              role="button"
+              :tabindex="0"
+              :aria-label="`查看子块 ${block.title || '（无标题）'}`"
               @click="selectBlock(block)"
+              @keydown.enter.prevent="selectBlock(block)"
+              @keydown.space.prevent="selectBlock(block)"
             >
               <div class="block-head">
                 <el-tag size="small" type="info">{{ getBlockTypeLabel(block.blockType) }}</el-tag>
@@ -793,7 +842,12 @@ onMounted(async () => {
   padding: 6px 14px;
   border-radius: var(--c-radius-lg);
   cursor: pointer;
-  transition: all var(--motion-fast) var(--ease-out);
+  /* 修前 transition: all：这一条挂在行卡上，hover 时 padding/border-radius
+     会被一起插值，行项边缘会抖。改成显式属性列表。 */
+  transition: background var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    transform var(--motion-fast) var(--ease-out);
   background: var(--c-bg-card);
   border: 1px solid var(--c-border);
 }

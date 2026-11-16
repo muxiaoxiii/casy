@@ -60,13 +60,22 @@ function dismiss() {
 }
 
 // 提醒处理反馈回收 → reminded 行为事件（支撑"懂你的节奏"学习）
+// casyContext.reminder 在浏览器预览/插件未注册时为 undefined（插件 Proxy 的 get
+// 落到 Reflect.get → undefined，不抛错），读 .recordFeedback 是同步 TypeError。
+// 这是本仓库的典型 P1 形状，两个调用点都必须挡住。
 function recordFeedback(status) {
   const item = current.value
   if (!item) return
-  casyContext.reminder.recordFeedback({
+  const reminder = casyContext.reminder
+  if (!reminder || typeof reminder.recordFeedback !== 'function') return
+  Promise.resolve(reminder.recordFeedback({
     reminderLogId: item.reminderLogId || null,
     taskId: item.taskId || null,
     status,
+  })).then((res) => {
+    if (res && res.ok === false) console.warn('[Casy] 提醒反馈未记录:', res.error)
+  }).catch((e) => {
+    console.warn('[Casy] 提醒反馈记录失败:', e)
   })
 }
 
@@ -102,11 +111,14 @@ onUnmounted(() => { if (unlisten) unlisten() })
   top: 56px;
   right: 20px;
   width: 340px;
-  background: #fff;
+  /* 修前写死 #fff：dark / docket-dark / solarized-dark 三套主题下
+     .rt-body 的 color: var(--c-text) 是 #F5F7FA 级的近白字 → 近白字压纯白底，
+     正文完全看不见。卡片底色必须走 --c-bg-card。 */
+  background: var(--c-bg-card);
   border: 1px solid var(--c-border);
   border-left: 3px solid var(--c-warning);
   border-radius: 8px;
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.12);
+  box-shadow: var(--shadow-lg);
   z-index: 3000;
   padding: 14px 16px;
 }
@@ -124,8 +136,19 @@ onUnmounted(() => { if (unlisten) unlisten() })
   margin-bottom: 10px;
 }
 .rt-actions { display: flex; justify-content: flex-end; gap: 8px; }
-.reminder-pop-enter-active { transition: all var(--motion-fast)  ease; }
-.reminder-pop-leave-active { transition: all var(--motion-fast)  ease; }
+
+/* 修前是 `transition: all ... ease`：all 会把 z-index/padding 一起过渡，
+   ease 不是本系统的缓动令牌。 */
+.reminder-pop-enter-active {
+  transition:
+    opacity var(--motion-fast) var(--ease-out),
+    transform var(--motion-fast) var(--ease-out);
+}
+.reminder-pop-leave-active {
+  transition:
+    opacity var(--motion-fast) var(--ease-in),
+    transform var(--motion-fast) var(--ease-in);
+}
 .reminder-pop-enter-from { opacity: 0; transform: translateX(20px); }
 .reminder-pop-leave-to { opacity: 0; transform: translateX(20px); }
 </style>

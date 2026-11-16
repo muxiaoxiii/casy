@@ -30,9 +30,14 @@ onMounted(() => { if (scroller.value) scroller.value.scrollTop = 7 * 56 })
 .time-drop-slot { box-sizing: border-box; height: 56px; border-top: 1px solid var(--c-border); }
 .time-drop-slot.dragging { background: var(--c-primary-light); box-shadow: inset 0 0 0 1px var(--c-primary); }
 .time-rest { position:absolute; left:0; right:0; pointer-events:none; box-sizing:border-box; border-block:1px dashed var(--c-primary); color:var(--c-primary); background:repeating-linear-gradient(135deg,transparent 0,transparent 6px,color-mix(in srgb,var(--c-primary) 9%,transparent) 6px,color-mix(in srgb,var(--c-primary) 9%,transparent) 8px); font-size:10px; }.time-rest span { display:block; padding:3px; }.time-event { position: absolute; box-sizing: border-box; text-align: left; padding: 5px 7px; overflow: hidden; border: 0; border-left: 3px solid var(--event-color); border-radius: 5px; background: color-mix(in srgb, var(--event-color) 12%, var(--c-bg-card)); color: var(--c-text); font: inherit; cursor: pointer; min-height: 12px; }
-.time-event strong { display: block; font-size: 12px; line-height: 1.4; font-weight: 550; overflow: hidden; }
-.time-event small { display: block; font-size: 10px; margin-top: 4px; color: var(--c-text-secondary); }
+/* 标题必须有省略号：`overflow:hidden` 单独用会把长标题从中间齐刷刷切断，
+   读起来像一个莫名其妙的短名字。模块里其他界面（.capsule-title 等）都做了
+   ellipsis，只有这里漏了。 */
+.time-event strong { display: block; font-size: 12px; line-height: 1.4; font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.time-event small { display: block; font-size: 10px; margin-top: 4px; color: var(--c-text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.time-event { transition: box-shadow var(--motion-fast) var(--ease-out), filter var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out); }
 .time-event:hover { filter: brightness(.96); z-index: 2; }
+.time-event:active { transform: scale(0.985); }
 .time-event.completed { opacity: .6; }
 .time-event.completed strong { text-decoration: line-through; }
 .time-event:focus-visible { outline: 2px solid var(--c-primary); outline-offset: 1px; z-index: 3; }

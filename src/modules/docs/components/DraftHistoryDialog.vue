@@ -2,8 +2,9 @@
 import { formatTimestamp, relativeTimestamp } from '../../../shared/utils/date'
 import EmptyState from '../../../shared/components/EmptyState.vue'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { casyContext } from '../../../core/plugin/context'
+import { confirmAction } from '../../../shared/composables/useConfirmAction'
 import { sanitizePreviewHtml } from '../../../shared/markdown/mdBridge'
 import type { Draft, DraftVersion } from '../../../types/bindings'
 const props = defineProps<{ modelValue: boolean; draft: Draft | null; beforeRestore: () => Promise<boolean> }>()
@@ -35,7 +36,11 @@ async function load(append = false) {
 async function restore() {
   if (!selected.value || !props.draft || restoring.value) return
   const id = props.draft.id, version = selected.value.version
-  try { await ElMessageBox.confirm('将恢复此版本的标题和正文。当前稿会自动留存，关联案件和文书状态保持不变。', '恢复历史版本', { type: 'warning', confirmButtonText: '恢复此版本', cancelButtonText: '保留当前稿' }) } catch { return }
+  // 确认框没能打开要点出来，否则"恢复"按钮看着像死的。
+  if (!await confirmAction('将恢复此版本的标题和正文。当前稿会自动留存，关联案件和文书状态保持不变。', '恢复历史版本', {
+    type: 'warning', confirmButtonText: '恢复此版本', cancelButtonText: '保留当前稿',
+    failureHint: '恢复确认未能打开，请重试',
+  })) return
   if (!props.modelValue || props.draft?.id !== id || selected.value?.version !== version) return
   restoring.value = true
   try {

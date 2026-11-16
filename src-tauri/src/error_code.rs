@@ -19,10 +19,32 @@ pub mod codes {
     // 3xxx inbox
     pub const INBOX_NOT_FOUND: &str = "CAS-3001";
     pub const INBOX_INVALID_STATE: &str = "CAS-3002";
+    /// 另存目标字段不合法（缺标题/缺日期/缺案件…）
+    pub const INBOX_EXPORT_TARGET_INVALID: &str = "CAS-3003";
+    /// 同一 operationId 已被不同参数用过：重试冲突，不是"再存一份"
+    pub const INBOX_EXPORT_CONFLICT: &str = "CAS-3004";
+    /// 另存过程已做的文件/资产副作用补偿失败（需人工介入，不能当成功）
+    pub const INBOX_EXPORT_COMPENSATION_FAILED: &str = "CAS-3005";
+    /// 便签不存在或已归档（读/改/归档/打开窗口都可能撞上）
+    pub const STICKY_NOT_FOUND: &str = "CAS-3006";
+    /// 便签输入不合法（颜色不在白名单、缺日程日期、投递目标不认识…）
+    pub const STICKY_INVALID_INPUT: &str = "CAS-3007";
+    /// 便签 CAS 冲突：同一 operationId 已用于不同参数，或版本号对不上
+    pub const STICKY_CONFLICT: &str = "CAS-3008";
+    /// 捕获资产不存在或文件缺失（标注原图、贴屏目标、OCR 目标都可能撞上）
+    pub const CAPTURE_ASSET_MISSING: &str = "CAS-3009";
+    /// OCR 引擎不合法（只接受 local / api；没有默认值）
+    pub const CAPTURE_OCR_ENGINE_INVALID: &str = "CAS-3010";
+    /// OCR 服务未配置（选了外部 provider 但没地址/没密钥）
+    pub const CAPTURE_OCR_NOT_CONFIGURED: &str = "CAS-3011";
     // 4xxx cases/projects
     pub const CASE_NOT_FOUND: &str = "CAS-4001";
     pub const CASE_RELATION_INVALID: &str = "CAS-4006";
     pub const CASE_RELATION_DUPLICATE: &str = "CAS-4007";
+    /// 枚举列越界（track / case_level / procedure_type / case_route / 三轨状态…）
+    pub const CASE_ENUM_INVALID: &str = "CAS-4008";
+    /// 日期列格式非法（非 YYYY-MM-DD）
+    pub const CASE_DATE_INVALID: &str = "CAS-4009";
     pub const PROJECT_NOT_FOUND: &str = "CAS-4002";
     pub const PROJECT_HAS_ACTIVE_TASKS: &str = "CAS-4003";
     pub const PROJECT_NAME_REQUIRED: &str = "CAS-4004";

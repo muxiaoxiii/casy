@@ -3,7 +3,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, shallowMount } from '@vue/test-utils'
 import Workshop from '../../src/modules/docs/views/DocWorkshopView.vue'
 const mocks = vi.hoisted(() => ({ listDrafts: vi.fn(), getDraft: vi.fn(), createDraft: vi.fn(), deleteDraft: vi.fn(), confirm: vi.fn() }))
-vi.mock('../../src/core/plugin/context', () => ({ casyContext: { docs: mocks, cases: { list: async () => ({ ok: true, data: [] }) } } }))
+// loadCases 已从 cases.list({perPage:500})（后端 clamp(1,200) 会静默吃掉 300 条）
+// 改成 cases.listAll()，mock 要跟上，否则 casyContext.cases.listAll 是 undefined
+// → TypeError → 挂载钩子里的未处理拒绝 → 整个视图渲染不出来。
+vi.mock('../../src/core/plugin/context', () => ({
+  casyContext: {
+    docs: mocks,
+    cases: {
+      list: async () => ({ ok: true, data: [] }),
+      listAll: async () => ({ ok: true, data: [] }),
+    },
+  },
+}))
 vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }) }))
 vi.mock('../../src/core/observeChanges', () => ({ observeChanges: () => () => {} }))
 vi.mock('../../src/composables/useSaveBeforeLeave', () => ({ useSaveBeforeLeave: vi.fn() }))

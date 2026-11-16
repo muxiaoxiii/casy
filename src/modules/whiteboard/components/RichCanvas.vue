@@ -5,13 +5,15 @@ import { createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import type { ExcalidrawImperativeAPI, ExcalidrawProps } from '@excalidraw/excalidraw/types'
 import '@excalidraw/excalidraw/index.css'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { Plus, Link, Edit, Delete, Download, Aim, Document, Close } from '../../../shared/icons'
 import { tauriCallSafe } from '../../../core/tauriBridge'
 import { casyContext } from '../../../core/plugin/context'
+import { confirmAction } from '../../../shared/composables/useConfirmAction'
+import { DARK_THEMES } from '../../../shared/theme'
 import type { CanvasFact, WhiteboardSceneDto, WhiteboardSource } from '../../../types/bindings'
 import WhiteboardSourcePicker from './WhiteboardSourcePicker.vue'
-import { appendEdge, cardFor, collect, defaults, hydrate, revise, snapshot, sourceLabel, factLink, type Element, type Scene } from '../lib/document'
+import { appendEdge, cardFor, collect, defaults, hydrate, revise, snapshot, sourceLabel, factLink, hasUnbackedFacts, parseScene, type Element, type Scene } from '../lib/document'
 import { normalizeFacts } from '../lib/document'
 import { blobData, exportWhiteboard, type ExportFormat } from '../lib/export'
 import EmptyState from '../../../shared/components/EmptyState.vue'
@@ -79,10 +81,40 @@ async function flush(withPreview=false):Promise<boolean>{
  return ok
 }
 async function saveNow(){if(!await flush(true))ElMessage.error(status.value)}
+/**
+ * 在文件夹中显示导出的文件。
+ *
+ * 修前模板上直接写 `@click="casyContext.files.reveal(exportPath)"`：结果整个丢掉。
+ * tauriCallSafe 不 reject，它返回 {ok:false,error} —— 而这里没人读 ok。
+ * 于是 reveal_path 失败（文件被移走/删除、沙箱权限、平台不支持）时
+ * **什么都没有发生**：没有 toast、没有报错、界面一动不动，
+ * 用户只会以为这个按钮是坏的。同一个文件的 export.ts:21 就是查了的。
+ */
+async function revealExport(path:string){
+ try{
+  const res=await casyContext.files.reveal(path)
+  if(!res.ok)ElMessage.error(res.error || '无法在文件夹中显示该文件，请手动前往导出目录')
+ }catch(e){ElMessage.error(String(e) || '无法在文件夹中显示该文件')}
+}
 function beforeUnload(e:BeforeUnloadEvent){ if(!dirty.value)return; e.preventDefault(); e.returnValue='' }
-onBeforeRouteLeave(()=>flush())
-onBeforeRouteUpdate(()=>flush())
-function theme(){return ['dark','solarized-dark'].includes(document.documentElement.dataset.theme || '')?'dark':'light'}
+/**
+ * 路由离开 / 路由更新时的落盘。
+ *
+ * 修前两个回调都是 `()=>flush()`：返回 void，vue-router 不会 await 它；
+ * 而 flush() 自己的失败路径只置 failed.value=true; status.value=String(e)，
+ * 从不弹提示（只有 saveNow() 会）。于是用户在画布改完立刻点侧栏另一项，
+ * 组件卸载时保存还在飞；IPC 一失败，用户就被**静默搬到新页面**，
+ * 没有任何错误提示，也没有任何重试入口（重试按钮在被卸载的画布里）。
+ * beforeunload 只覆盖关窗，视图内的路径由 WhiteboardView 兜住。
+ *
+ * 这里把回调改成 async 并返回 Promise（vue-router 支持 beforeRouteLeave
+ * 返回 promise 时会等待），失败时补一条 toast —— 至少用户知道改动没存上。
+ */
+onBeforeRouteLeave(async()=>{ const ok=await flush(); if(!ok)ElMessage.error('白板未能保存，改动可能丢失；请返回白板重试或先导出保留'); return ok })
+onBeforeRouteUpdate(async()=>{ const ok=await flush(); if(!ok)ElMessage.error('白板未能保存，改动可能丢失；请返回白板重试或先导出保留'); return ok })
+// 原来写死 ['dark','solarized-dark']，漏了 docket-dark：卷宗墨色下 tldraw 画布
+// 整套还是亮色，白板在暗色工作区里像一块补丁。统一走 theme.ts 的唯一名单。
+function theme(){return DARK_THEMES.has((document.documentElement.dataset.theme || '') as import('../../../shared/theme').EffectiveTheme)?'dark':'light'}
 onMounted(async()=>{
  try{
   ;(window as any).EXCALIDRAW_ASSET_PATH=new URL('/excalidraw-assets/',window.location.href).href
@@ -183,10 +215,16 @@ async function showVersions(){
  if(result.ok && result.data){history.value=result.data;historyOpen.value=true}else ElMessage.error(result.error || '无法读取画布历史')
 }
 async function restore(version:WhiteboardSceneDto){
- try{await ElMessageBox.confirm(`恢复版本 ${version.revision}？当前版本会保留在历史中。`,'恢复白板')}catch{return}
+ const ok=await confirmAction(`恢复版本 ${version.revision}？当前版本会保留在历史中。`,'恢复白板',{confirmButtonText:'恢复',cancelButtonText:'取消',failureHint:'恢复确认未能打开，请重试'})
+ if(!ok)return
  if(!api || !await flush())return
- const scene=JSON.parse(version.sceneJson) as Scene
- if(scene.elements.some(e=>!e.isDeleted && (e.customData?.factId || (e.type==='rectangle' && String(e.link || '').startsWith('casy-ref:') && !e.customData?.casy?.fact)))) {
+ // 原来是裸的 JSON.parse(version.sceneJson) 紧跟 scene.elements.some(...) 和
+ // Object.values(scene.files)。老版本的快照可能缺 files（那会儿还没有嵌入截图），
+ // 甚至缺 elements——那时会抛 TypeError，而 restore 没有任何 catch：
+ // 点了"恢复"什么都没发生，对话框还开着，用户看不到任何提示。
+ const scene=parseScene(version.sceneJson)
+ if(!scene){ElMessage.error('该版本的内容无法读取，已保留当前白板');return}
+ if(hasUnbackedFacts(scene)) {
   ElMessage.warning('此版本是旧版独立画布，缺少完整事实记录，不能安全覆盖当前白板。当前内容已保留。');return
  }
  api.addFiles(Object.values(scene.files) as any)
@@ -227,7 +265,7 @@ defineExpose({flush,openFact})
   <WhiteboardSourcePicker v-model="sourceOpen" :case-id="target.caseId" @select="chooseSource" />
   <el-dialog v-model="exportOpen" title="导出画布" width="540px" class="whiteboard-fact-dialog" append-to-body :close-on-click-modal="!exporting">
    <el-form label-position="top"><el-form-item label="文件格式"><el-select v-model="exportFormat" :disabled="exporting" aria-label="导出格式"><el-option value="png" label="PNG 图片 · 查看与分享"/><el-option value="svg" label="SVG 矢量图 · 放大与打印"/><el-option value="excalidraw" label="可编辑画布 · 保留图形、截图和引用"/></el-select></el-form-item></el-form>
-   <p class="export-help">导出当前画布内容，保留原白板。PNG 最长边不超过 6000 像素，SVG 可无损缩放；可编辑文件包含嵌入截图和引用标识。</p><p v-if="exportPath" class="export-result">已保存：{{exportPath}}</p><el-button v-if="exportPath" text @click="casyContext.files.reveal(exportPath)">在文件夹中显示</el-button>
+   <p class="export-help">导出当前画布内容，保留原白板。PNG 最长边不超过 6000 像素，SVG 可无损缩放；可编辑文件包含嵌入截图和引用标识。</p><p v-if="exportPath" class="export-result">已保存：{{exportPath}}</p><el-button v-if="exportPath" text @click="revealExport(exportPath)">在文件夹中显示</el-button>
    <template #footer><el-button :disabled="exporting" @click="exportOpen=false">关闭</el-button><el-button type="primary" :loading="exporting" @click="doExport">选择位置并导出</el-button></template>
   </el-dialog>
   <el-dialog v-model="historyOpen" title="最近 5 次内容版本" width="660px" class="whiteboard-fact-dialog" append-to-body><EmptyState v-if="!history.length" type="custom" compact hide-action title="暂无历史版本"/><article v-for="h in history" :key="h.revision" class="scene-history"><img v-if="h.preview" :src="h.preview" alt="历史白板预览"/><span>版本 {{h.revision}}</span><el-button @click="restore(h)">恢复</el-button></article></el-dialog>

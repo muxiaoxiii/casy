@@ -5,15 +5,17 @@ import { createRouter, createMemoryHistory } from 'vue-router'
 import TaskQuickEditor from '../../src/modules/tasks/components/TaskQuickEditor.vue'
 import type { Task } from '../../src/types'
 
-const calls = vi.hoisted(() => ({ update: vi.fn(), createEvent: vi.fn() }))
-vi.mock('../../src/core/plugin/context', () => ({ casyContext: { tasks: { update: calls.update }, calendar: { createEvent: calls.createEvent } } }))
+const calls = vi.hoisted(() => ({ update: vi.fn(), createEvent: vi.fn(), entityLinks: vi.fn() }))
+vi.mock('../../src/core/plugin/context', () => ({ casyContext: { tasks: { update: calls.update }, calendar: { createEvent: calls.createEvent }, capture: { entityLinks: calls.entityLinks } } }))
 let wrapper: VueWrapper | undefined
 afterEach(() => { wrapper?.unmount(); vi.resetAllMocks() })
 async function setup() {
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/tasks', component: { template: '<div />' } }, { path: '/calendar', component: { template: '<div />' } }] })
   await router.push('/tasks'); await router.isReady()
   calls.update.mockResolvedValue({ ok: true }); calls.createEvent.mockResolvedValue({ ok: true })
-  wrapper = mount(TaskQuickEditor, { props: { task: { id: 't1', taskName: '核对证据', description: '原备注', dueDate: '2026-09-30', startBucket: 'today', caseId: 'c1', estimatedMinutes: 45 } as Task, cases: [{ id: 'c1', caseName: '案件' }] }, global: { plugins: [router], stubs: { RelatedWork: true } } })
+  // 任务详情里的「附件（N）」按 entityId 现取；空数组时整个区块不渲染。
+  calls.entityLinks.mockResolvedValue({ ok: true, data: [] })
+  wrapper = mount(TaskQuickEditor, { props: { task: { id: 't1', taskName: '核对证据', description: '原备注', dueDate: '2026-09-30', startBucket: 'today', caseId: 'c1', estimatedMinutes: 45 } as Task, cases: [{ id: 'c1', caseName: '案件' }] }, global: { plugins: [router], stubs: { RelatedWork: true, EntityAssetLinks: true } } })
   return { wrapper, router }
 }
 describe('task inline editing', () => {

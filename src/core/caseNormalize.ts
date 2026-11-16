@@ -216,6 +216,22 @@ export function normalizeCase(wire: unknown): BusinessCase {
 
     // 期限紧急度（列表查询时才填充）
     deadlineUrgency: maybeString(c.deadlineUrgency),
+
+    // 最近未完成期限的到期日 / 下一次未开庭的开庭日期（同样只在列表查询时填充）。
+    //
+    // **这两个字段此前被整个漏掉了**，而 CaseListView 的案件卡正好在渲染它们：
+    //   · `deadlineHint(item)` 读 `item.nextDeadlineDate` → 恒为 undefined → 返回 ''
+    //   · `v-else-if="item.nextHearingDate"` 的开庭提示 → 恒为假 → 从不渲染
+    // 于是案件卡上"期限 N 天后到期 / 期限已逾期 N 天 / …开庭"这一整行提示
+    // 对所有案件都不存在，而同一行用的 `urgencyClass(item)`（读 deadlineUrgency，
+    // 上面有保留）却一直在正常工作——配色机器是活的，内容是死的，
+    // 属于最难看出来的那一类缺陷。
+    //
+    // 漏的原因：bindings.Case 把这两个字段声明为非可选（`nextDeadlineDate: string | null`），
+    // 而业务 Case 声明为可选（`nextDeadlineDate?: string | null`），
+    // 逐字段抄的时候很容易只抄"必需"的那批。
+    nextDeadlineDate: maybeString(c.nextDeadlineDate),
+    nextHearingDate: maybeString(c.nextHearingDate),
   }
 }
 

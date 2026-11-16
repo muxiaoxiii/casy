@@ -124,11 +124,9 @@
 
 <script setup>
 import { Selection } from '@tiptap/pm/state'
-import QuoteSourceMenu from '../../../shared/components/QuoteSourceMenu.vue'
 import { ref, shallowRef, reactive, watch, onBeforeUnmount, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import DocumentEditor from '../../../shared/editor/DocumentEditor.vue'
-import { BubbleMenu } from '@tiptap/vue-3/menus'
 import StarterKit from '@tiptap/starter-kit'
 import Placeholder from '@tiptap/extension-placeholder'
 import TaskList from '@tiptap/extension-task-list'
@@ -147,7 +145,6 @@ import {
   Medal, Document, MagicStick, Briefcase, RefreshLeft, RefreshRight
 } from '../../../shared/icons'
 import SlashCommandMenu from './SlashCommandMenu.vue'
-import BlockActionHandle from './BlockActionHandle.vue'
 import EvidenceLinkPicker from './EvidenceLinkPicker.vue'
 import { EvidenceLink } from '../extensions/EvidenceLink'
 import { CaseFieldSuggestion } from '../composables/caseFieldSuggestion.js'
@@ -171,10 +168,6 @@ const editorContainer = ref(null)
 const slashMenuVisible = ref(false)
 const slashRange = ref(null)
 const slashMenuPos = reactive({ x: 0, y: 0 })
-
-// ── 悬浮手柄状态 ──
-const hoverHandleVisible = ref(false)
-const hoverHandleTop = ref(0)
 
 // ── AI 对话框 ──
 const copilotDialog = reactive({
@@ -222,29 +215,6 @@ function checkForSlashTrigger() {
   slashMenuVisible.value = true
 }
 
-// 块悬浮手柄位置探测
-function handleEditorMouseMove(e) {
-  if (!editor.value || !editorContainer.value) return
-  
-  const target = e.target?.closest?.('p, h1, h2, h3, ul, ol, blockquote, table, pre')
-  if (target && editorContainer.value.contains(target)) {
-    const containerRect = editorContainer.value.getBoundingClientRect()
-    const targetRect = target.getBoundingClientRect()
-    hoverHandleTop.value = targetRect.top - containerRect.top + editorContainer.value.scrollTop + 2
-    hoverHandleVisible.value = true
-  }
-}
-
-function openSlashAtCurrent() {
-  if (!editor.value) return
-  const { from } = editor.value.state.selection
-  const view = editor.value.view
-  const coords = view.coordsAtPos(from)
-  slashMenuPos.x = coords.left || 200
-  slashMenuPos.y = coords.top || 200
-  slashMenuVisible.value = true
-}
-
 function insertLaw() {
   slashMenuVisible.value = false
   editor.value?.chain().focus().insertContent('【').run()
@@ -277,16 +247,24 @@ async function generateWithAI() {
   copilotDialog.generating = true
 
   const prompt = `你是一名精通中国法律的资深诉讼律师与文书专家。请根据以下要求撰写或润色文书。直接输出格式规范的 HTML 段落（包含 <h2>, <h3>, <p>, <ul>, <blockquote> 等）：\n\n${copilotDialog.prompt}`
-  const result = await casyContext.ai.askAi(prompt, props.caseData)
 
-  copilotDialog.generating = false
-  if (result.ok && result.text) {
-    editor.value?.chain().focus().insertContent(result.text).run()
-    copilotDialog.visible = false
-    copilotDialog.prompt = ''
-    ElMessage.success('AI 内容已生成并插入')
-  } else {
-    ElMessage.error(result.error || 'AI 生成失败')
+  // AI 网关失败时的两条出路必须都堵上：askAi 自己抛错（网络中断、
+  // 网关 5xx 反序列化失败）时原来没有任何 catch，generating 永真——
+  // "生成并插入文书"按钮永久转圈并禁用，对话框再也提交不了。
+  try {
+    const result = await casyContext.ai.askAi(prompt, props.caseData)
+    if (result.ok && result.text) {
+      editor.value?.chain().focus().insertContent(result.text).run()
+      copilotDialog.visible = false
+      copilotDialog.prompt = ''
+      ElMessage.success('AI 内容已生成并插入')
+    } else {
+      ElMessage.error(result.error || 'AI 生成失败')
+    }
+  } catch (e) {
+    ElMessage.error(e instanceof Error && e.message ? e.message : 'AI 生成失败')
+  } finally {
+    copilotDialog.generating = false
   }
 }
 
@@ -303,7 +281,7 @@ function insertEvidenceLink(attrs) {
   editor.value.chain().focus().insertEvidenceLink(attrs).run()
 }
 
-// 点击证据链接：散发 CustomEvent（供其他模块监听）+ 默认路由跳转
+// 点击证据链接：直接走路由跳转
 function handleEditorClick(e) {
   const el = e.target?.closest?.('span[data-evidence-link]')
   if (!el) return
@@ -317,7 +295,10 @@ function handleEditorClick(e) {
     label: el.getAttribute('data-label') || el.textContent || null,
     caseId: el.getAttribute('data-case-id') || null,
   }
-  window.dispatchEvent(new CustomEvent('casy:evidence-link-activate', { detail }))
+  // 原来这里还散发了一个 `casy:evidence-link-activate` CustomEvent，
+  // 全仓库 grep 不到任何一个监听者（EvidenceLink.ts:65 的注释是唯一
+  // 另一处提到它的地方）。一个没人接的事件只会让人误以为别的模块
+  // 已经接到了通知——而点击的实际效果全部来自下面的路由跳转。
   navigateEvidenceLink(detail)
 }
 
@@ -386,31 +367,66 @@ function handleContextMenu(e) {
 function handleDrop(e) {
   const data = e.dataTransfer.getData('application/x-casy-reference')
   if (!data) return
-  
+
   e.preventDefault()
+  let item
   try {
-    const item = JSON.parse(data)
-    
+    item = JSON.parse(data)
+  } catch {
+    // 拖拽数据解析失败不能只写 console：用户在编辑器里松了手，
+    // 什么都没发生，也没有任何提示，只会以为拖拽功能坏了。
+    ElMessage.error('拖入的内容无法识别，插入失败')
+    return
+  }
+  if (!item?.id || typeof item.id !== 'string') {
+    ElMessage.error('拖入的内容缺少标识，插入失败')
+    return
+  }
+
+  try {
     // 获取拖拽释放位置
     const coordinates = editor.value.view.posAtCoords({ left: e.clientX, top: e.clientY })
     if (coordinates) {
       editor.value.chain().focus().setTextSelection(coordinates.pos).run()
     }
-    
+
     if (item.type === 'knowledge' && editor.value.commands.insertBlockReference) {
       editor.value.commands.insertBlockReference(item.id)
     } else {
       // 文件或其他类型，插入超链接或文本标识
-      editor.value.chain().focus().insertContent(` <a href="#" data-ref-id="${item.id}" data-ref-type="${item.type}">📄 [${item.item_type === 'file' ? '案卷' : '知识'}] ${item.title}</a> `).run()
+      // item.type 由 KnowledgeSidebar 的 globalSearch 结果带上（itemType），
+      // 写死 item_type 会让案卷也走 else 分支插一条死锚点。
+      //
+      // 原来把 item.title 直接拼进 HTML 字符串——`insertContent(字符串)`
+      // 在 TipTap 里是 **HTML 解析**，而标题来自知识条目/案卷名
+      // （用户输入 / 导入 / OCR / 飞书同步），`<img src=x onerror=...>`
+      // 会被插成真节点。这里按 JSON 节点插入，全程不经过 HTML 解析。
+      const kind = item.type === 'file' ? '案卷' : '知识'
+      editor
+        .value.chain()
+        .focus()
+        .insertContent({
+          type: 'text',
+          marks: [
+            {
+              type: 'link',
+              attrs: { href: '#', 'data-ref-id': item.id, 'data-ref-type': item.type || '' },
+            },
+          ],
+          text: `📄 [${kind}] ${item.title || '未命名'}`,
+        })
+        .run()
     }
   } catch (err) {
-    console.error('Drop parsing error', err)
+    ElMessage.error(err instanceof Error && err.message ? err.message : '插入拖入内容失败')
   }
 }
 
 function captureAs(category) {
   captureDialog.text = contextMenu.selectedText
-  captureDialog.title = contextMenu.selectedText.substring(0, 40)
+  // 按码点切，不按 UTF-16 码元切：substring(0,40) 会把 emoji 或
+  // 生僻字切成半个代理对，标题末尾出现替换方块。
+  captureDialog.title = Array.from(contextMenu.selectedText).slice(0, 40).join('')
   captureDialog.category = category
   captureDialog.tags = ''
   captureDialog.visible = true
@@ -421,24 +437,31 @@ async function doCapture() {
   if (!captureDialog.text) return
   captureDialog.capturing = true
 
-  const result = await casyContext.knowledge.create({
-    title: captureDialog.title,
-    category: captureDialog.category,
-    content: captureDialog.text,
-    tags: captureDialog.tags || null,
-    sourceType: 'editor',
-    sourceId: props.sourceId || null,
-    linkedCaseId: props.caseId || null,
-    status: 'current',
-  })
+  // 同 generateWithAI：没有 try/finally 时 create 一旦抛错，
+  // capturing 永真，"确认沉淀"按钮永久转圈并禁用。
+  try {
+    const result = await casyContext.knowledge.create({
+      title: captureDialog.title,
+      category: captureDialog.category,
+      content: captureDialog.text,
+      tags: captureDialog.tags || null,
+      sourceType: 'editor',
+      sourceId: props.sourceId || null,
+      linkedCaseId: props.caseId || null,
+      status: 'current',
+    })
 
-  captureDialog.capturing = false
-  if (result.ok) {
-    ElMessage.success('已沉淀至知识库')
-    captureDialog.visible = false
-    emit('knowledge-captured', result.data)
-  } else {
-    ElMessage.error(result.error || '入库失败')
+    if (result.ok) {
+      ElMessage.success('已沉淀至知识库')
+      captureDialog.visible = false
+      emit('knowledge-captured', result.data)
+    } else {
+      ElMessage.error(result.error || '入库失败')
+    }
+  } catch (e) {
+    ElMessage.error(e instanceof Error && e.message ? e.message : '入库失败')
+  } finally {
+    captureDialog.capturing = false
   }
 }
 
@@ -509,7 +532,11 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  transition: all var(--motion-fast);
+  /* 修前 transition: all：all 会把 padding/border-radius/width 一起插值，
+     行卡在 hover 时边缘会"呼吸"（同排多张卡时整行抖）。改成显式属性列表。 */
+  transition: background var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    transform var(--motion-fast) var(--ease-out);
 }
 
 .bubble-btn:hover {

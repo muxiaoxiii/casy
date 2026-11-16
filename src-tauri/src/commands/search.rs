@@ -13,13 +13,29 @@ pub struct GlobalSearchResult {
     pub case_id: Option<String>,
 }
 
-fn global_search_inner(
+pub fn global_search_inner(
     conn: &rusqlite::Connection,
     query: &str,
 ) -> anyhow::Result<Vec<GlobalSearchResult>> {
     let fts_query = to_safe_fts_phrase(query);
     // S1：开庭、期限、案件（含富字段）此前完全搜不到——cases_fts 建了却没进 global_search
+    //
+    // 两条取数纪律（都是实测结论，别当猜测删掉）：
+    //
+    // 1. `cases_fts` / `knowledge_fts` / `files_fts` 用的是默认 unicode61 分词器，
+    //    它把**一整段连续 CJK 当成一个 token**。所以 `MATCH '"侵权"'` 匹配不到
+    //    token "侵权案件"——中文查询下这三个 FTS 分支基本是死的，结果全靠后面的
+    //    `instr` 兜底分支。knowledge 和 file 都有兜底，唯独 cases 原来没有：
+    //    搜中文案件名 / 委托人 / 相对方 / 专利名一条都返回不了（实测：案件叫
+    //    "侵权案件"、案号 "A-1"，搜"侵权"只返回得到 file，case 整个消失）。
+    //    knowledge_trigram / document_pages_fts 是 trigram 分词器，那段才真的能匹配 CJK。
+    //
+    // 2. 去重必须发生在 `LIMIT` 之前。原来 `ORDER BY rank LIMIT 50` 收口、
+    //    `(item_type,id)` 去重在 Rust 里逐行做，占额度的是重复行——同一条知识会同时被
+    //    `knowledge_fts MATCH` 和 `instr` 兜底命中（ASCII 查询下必然如此），
+    //    30 条命中吃掉 60 个额度，用户在毫不知情的情况下少看一半结果。
     let sql = r#"
+        WITH all_hits AS (
         SELECT 'case' as item_type, c.id, COALESCE(NULLIF(c.display_name,''), c.case_name) as title,
                COALESCE(c.case_no,'') as category, substr(COALESCE(c.notes,''), max(1, instr(lower(COALESCE(c.notes,'')), lower(?2))-30), 180) as snippet,
                90 as rank, c.id as case_id
@@ -29,6 +45,14 @@ fn global_search_inner(
         SELECT 'case', c.id, COALESCE(NULLIF(c.display_name,''), c.case_name), COALESCE(c.case_no,''), '', 90, c.id
         FROM cases_fts f JOIN cases c ON c.rowid = f.rowid
         WHERE cases_fts MATCH ?1
+        UNION ALL
+        -- 中文案件富字段的兜底分支（见上面第 1 条）
+        SELECT 'case', c.id, COALESCE(NULLIF(c.display_name,''), c.case_name), COALESCE(c.case_no,''),
+               substr(COALESCE(c.notes,''), max(1, instr(lower(COALESCE(c.notes,'')), lower(?2))-30), 180), 100, c.id
+        FROM cases c
+        WHERE instr(lower(COALESCE(c.case_name,'') || ' ' || COALESCE(c.display_name,'') || ' '
+                   || COALESCE(c.client_name,'') || ' ' || COALESCE(c.opponent_name,'') || ' '
+                   || COALESCE(c.patent_name,'') || ' ' || COALESCE(c.notes,'')), lower(?2))>0
         UNION ALL
         SELECT 'hearing' as item_type, h.id,
                COALESCE(NULLIF(h.hearing_name,''), h.hearing_record) as title,
@@ -89,6 +113,22 @@ fn global_search_inner(
         FROM document_pages dp JOIN case_files cf ON cf.id=dp.file_id JOIN document_processing_jobs j ON j.id=dp.job_id
         WHERE cf.deleted_at IS NULL AND j.status='completed' AND j.id=(SELECT j2.id FROM document_processing_jobs j2 WHERE j2.file_id=cf.id AND j2.status='completed' ORDER BY j2.rowid DESC LIMIT 1)
         AND (instr(lower(dp.plain_text),lower(?2))>0 OR instr(lower(dp.markdown),lower(?2))>0)
+        ),
+        capped AS (
+            -- 每类来源封顶 12 条。FTS 分支的 rank 是 bm25（负数），而 case/hearing/
+            -- deadline 用的是字面量 80/90，ORDER BY rank 升序时 FTS 行永远排在前面：
+            -- 只要 FTS 凑满 50 行，开庭和期限就一条都不返回——S1 把它们加进来白加了。
+            -- 中文查询下三个 unicode61 FTS 分支基本是死的（见上面第 1 条），
+            -- 那时这个封顶不起作用；ASCII 查询下它是唯一的均衡手段。
+            -- (item_type, id) 的最终去重仍由下面的 HashSet 负责：每条分支对同一个条目
+            -- 最多产出一行、且各分支的 rank 互不重叠，所以封顶数到的本来就是不同条目。
+            SELECT item_type, id, title, category, snippet, rank, case_id,
+                   ROW_NUMBER() OVER (PARTITION BY item_type ORDER BY rank) AS type_rank
+            FROM all_hits
+        )
+        SELECT item_type, id, title, category, snippet, rank, case_id
+        FROM capped
+        WHERE type_rank <= 12
         ORDER BY rank LIMIT 50
     "#;
 

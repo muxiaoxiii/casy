@@ -43,7 +43,19 @@ let request = 0
 watch(() => props.modelValue, async open => {
   const current = ++request
   if (!open) return
-  const result = await casyContext.cases.listAll()
+  // 修前这个 immediate watcher 的回调是 async 且没有任何 try/catch：
+  // casyContext.cases 在服务未就绪时是 undefined（Proxy 对缺失服务返回
+  // undefined、不抛），于是 `.listAll()` 抛 TypeError，没人接这个拒绝，
+  // 目标案件下拉框空着且不给任何原因——而对话框照样允许提交一个空选择。
+  let result
+  try { result = await casyContext.cases.listAll() }
+  catch (error) {
+    if (current === request) {
+      allCases.value = []
+      ElMessage.error(`案件列表加载失败：${error instanceof Error ? error.message : '未知原因'}`)
+    }
+    return
+  }
   if (current !== request) return
   if (result.ok && result.data) allCases.value = result.data
   else { allCases.value = []; ElMessage.error(result.error || '案件加载失败') }
@@ -152,9 +164,18 @@ async function handleSubmit() {
   margin-top: 6px;
   color: var(--el-text-color-secondary);
 }
+/* 修前 background-color: var(--el-color-warning-light-9)：
+   theme.css 重映射了 --el-color-{success,warning,danger,info} 四个基色，
+   但**没有**任何一个 *-light-9 变体（只有 --el-color-primary-light-3..9 有）。
+   所以这里恒为 Element Plus 默认的 #fdf6ec（近白暖奶油），
+   而 color 取的是有重映射的 --el-color-warning。
+   三套暗色主题下 #E0A33E / #C9922E 一类琥珀压在 #fdf6ec 上约 2.1:1，
+   这条"反向关系会被镜像同步"的提示读起来是灰的。
+   DiffView 与 ExportView 已经先后踩过同一族的坑（*-light-9 与
+   --el-fill-color-dark），这里是最后一处。改用 9 套主题全定义的语义令牌。 */
 .warning-tip {
-  color: var(--el-color-warning);
-  background-color: var(--el-color-warning-light-9);
+  color: var(--c-warning);
+  background-color: var(--c-warning-light);
   padding: 8px;
   border-radius: 4px;
 }

@@ -125,7 +125,12 @@ const showSlot = computed(() => {
   gap: 6px;
   cursor: pointer;
   color: var(--c-text-primary);
-  transition: all 0.2s;
+  /* 修前 transition: all 0.2s —— 三个违规叠在一句里：all、
+     硬编码 200ms（没有 --motion-*）、没有 --ease-*。 */
+  transition:
+    background var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out);
 }
 
 .btn-retry:hover {

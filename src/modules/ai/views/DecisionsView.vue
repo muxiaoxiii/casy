@@ -1,8 +1,9 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import { casyContext } from '../../../core/plugin/context'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { Refresh, Filter, View } from '../../../shared/icons'
+import { promptAction } from '../../../shared/composables/useConfirmAction'
 import EmptyState from '../../../shared/components/EmptyState.vue'
 
 const loading = ref(false)
@@ -50,7 +51,11 @@ const statusLabels = {
   voided: '已作废',
 }
 
-// 确认等级颜色
+// 确认等级颜色 / 文案。
+// ⚠️ 这两个对象连同 `ConfirmDialog.vue`（src/modules/ai/components/，356 行、全仓库
+// 零引用）是同一批被孤儿的"声明式确认等级"机制：requestConfirm（context.ts:479）
+// 实际走的是 ElMessageBox，没有用到这里。全仓库 grep 无第二个消费方。
+// 只记录不删——按模块 06 对孤儿组件的先例，删 356 行是产品判断而非打磨。
 const confirmLevelColors = {
   L1: '#67C23A',
   L2: '#E6A23C',
@@ -83,17 +88,38 @@ const stats = computed(() => ({
   rejected: decisions.value.filter(d => d.status === 'rejected').length,
 }))
 
+let decisionsReqId = 0
+
 async function loadDecisions() {
+  // 序号守卫：三个调用点（onMounted / 刷新按钮 / markReviewed 成功路径，后者还没 await）
+  // 没有任何互斥，谁最后 resolve 谁赢。冷启动那次 onMounted 请求慢（库被占），
+  // 用户先在待复核卡里把 X 作废（B 请求返回，表格正确显示 voided），
+  // 然后 A 迟到的旧快照覆盖回来——表格显示 confirmed，库里是 voided，
+  // 屏幕上再没有任何东西会纠正它。
+  const reqId = ++decisionsReqId
   loading.value = true
   decisionsError.value = ''
-  const result = await casyContext.ai.listDecisions({ limit: 200 })
-  if (result.ok) {
-    decisions.value = result.data || []
-  } else {
+  try {
+    const result = await casyContext.ai.listDecisions({ limit: 200 })
+    if (reqId !== decisionsReqId) return
+    if (result.ok) {
+      decisions.value = result.data || []
+    } else {
+      decisions.value = []
+      decisionsError.value = result.error || '决策记录加载失败'
+    }
+  } catch (e) {
+    // 同文件另外两个 loader（AIAuditView / AICompanionView 的五个 loader）都有
+    // try/catch+finally，这里原来是全文件唯一没有的。listDecisions 只转 tauriCallSafe
+    // （按设计不 reject），所以当前不可达；但 registerServices 中途抛错、或未来有人给
+    // Service 加 async 初始化时，症状是表格永久转圈、decisionsError 永不赋值——
+    // 没有错误条、没有重试按钮、没有任何出口。按邻居的写法补齐。
+    if (reqId !== decisionsReqId) return
     decisions.value = []
-    decisionsError.value = result.error || '决策记录加载失败'
+    decisionsError.value = e instanceof Error && e.message ? e.message : '决策记录加载失败'
+  } finally {
+    if (reqId === decisionsReqId) loading.value = false
   }
-  loading.value = false
 }
 
 function viewDetail(decision) {
@@ -133,44 +159,54 @@ const pendingReviews = ref([])
 const pendingLoading = ref(false)
 const pendingError = ref('')
 const decisionsError = ref('')
-const reviewBusyId = ref(null)              // 正在写回复核结果的决策 id
-const recursiveCheckingId = ref(null)       // 正在递归核对的决策 id
-const recursiveResults = ref({})            // id -> { consistent, gaps, source }
+// 用集合而不是单值：每个 ref 只存一个 id，而守卫是逐行的。两张卡片同时在飞时，
+// 第二次赋值会盖掉第一次，第一个请求完成时又把槽位无条件清成 null——
+// 于是仍在飞的那一行转圈消失、按钮提前复活，用户可以在核对还没回来时就把决策作废。
+const reviewBusyIds = ref([])               // 正在写回复核结果的决策 id 集合
+const recursiveCheckingIds = ref([])        // 正在递归核对的决策 id 集合
+const recursiveResults = ref({})            // id -> { consistent, gaps, aiUsed }
 
 async function loadPendingReviews() {
   pendingLoading.value = true
   pendingError.value = ''
-  const result = await casyContext.ai.pendingDecisionReviews()
-  if (result.ok) {
-    pendingReviews.value = result.data || []
-  } else pendingError.value = result.error || '待复核决策读取失败'
-  pendingLoading.value = false
+  try {
+    const result = await casyContext.ai.pendingDecisionReviews()
+    if (result.ok) {
+      pendingReviews.value = result.data || []
+    } else pendingError.value = result.error || '待复核决策读取失败'
+  } catch (e) {
+    // 同上：pendingDecisionReviews 当前不抛，补齐是为了"服务注册失败/未来 async 初始化"
+    // 时不要让待复核卡片永久转圈。
+    pendingError.value = e instanceof Error && e.message ? e.message : '待复核决策读取失败'
+  } finally {
+    pendingLoading.value = false
+  }
 }
 
 /** 复核：仍有效 / 已失效（失效需填说明） */
 async function markReviewed(item, stillValid) {
   let note = null
   if (!stillValid) {
-    try {
-      const { value } = await ElMessageBox.prompt(
-        '请填写失效说明（将追加到决策依据，决策将被作废）',
-        '标记已失效',
-        {
-          confirmButtonText: '确认作废',
-          cancelButtonText: '取消',
-          inputPlaceholder: '如：案件已和解，该决策不再适用',
-          inputValidator: (v) => (v && v.trim() ? true : '请填写失效说明'),
-        }
-      )
-      note = value.trim()
-    } catch {
-      return // 用户取消
-    }
+    // 原来 catch{ return // 用户取消 }：输入框没能打开时"标记已失效"按钮
+    // 完全没反应，也看不出和取消有什么区别。
+    const value = await promptAction(
+      '请填写失效说明（将追加到决策依据，决策将被作废）',
+      '标记已失效',
+      {
+        confirmButtonText: '确认作废',
+        cancelButtonText: '取消',
+        inputPlaceholder: '如：案件已和解，该决策不再适用',
+        inputValidator: (v) => (v && v.trim() ? true : '请填写失效说明'),
+        failureHint: '失效说明输入框未能打开，请重试',
+      }
+    )
+    if (value === null) return
+    note = value
   }
 
-  reviewBusyId.value = item.id
+  reviewBusyIds.value = [...reviewBusyIds.value, item.id]
   const result = await casyContext.ai.markDecisionReviewed(item.id, stillValid, note)
-  reviewBusyId.value = null
+  reviewBusyIds.value = reviewBusyIds.value.filter(id => id !== item.id)
 
   if (result.ok) {
     ElMessage.success(stillValid ? '已标记为仍有效' : '决策已作废')
@@ -184,9 +220,9 @@ async function markReviewed(item, stillValid) {
 
 /** L3 递归核对：AI 核对决策与案件状态的一致性，失败时降级为规则核对 */
 async function runRecursiveCheck(item) {
-  recursiveCheckingId.value = item.id
+  recursiveCheckingIds.value = [...recursiveCheckingIds.value, item.id]
   const result = await casyContext.ai.runRecursiveCheck(item.id)
-  recursiveCheckingId.value = null
+  recursiveCheckingIds.value = recursiveCheckingIds.value.filter(id => id !== item.id)
 
   if (result.ok && result.data) {
     recursiveResults.value = { ...recursiveResults.value, [item.id]: result.data }
@@ -256,11 +292,11 @@ onMounted(() => {
           <!-- 递归核对结果 -->
           <div v-if="recursiveResults[item.id]" class="recursive-result">
             <template v-if="recursiveResults[item.id].consistent">
-              <span class="recursive-ok">核对一致（{{ recursiveResults[item.id].source === 'ai' ? 'AI' : '规则' }}核对）</span>
+              <span class="recursive-ok">核对一致（{{ recursiveResults[item.id].aiUsed ? 'AI' : '规则' }}核对）</span>
             </template>
             <template v-else>
               <span class="recursive-warn">
-                发现缺口（{{ recursiveResults[item.id].source === 'ai' ? 'AI' : '规则' }}核对）：
+                发现缺口（{{ recursiveResults[item.id].aiUsed ? 'AI' : '规则' }}核对）：
               </span>
               <ul class="gap-list">
                 <li v-for="(gap, i) in recursiveResults[item.id].gaps" :key="i">{{ gap }}</li>
@@ -272,22 +308,22 @@ onMounted(() => {
         <div class="review-actions">
           <el-button
             size="small"
-            :loading="recursiveCheckingId === item.id"
-            :disabled="reviewBusyId === item.id"
+            :loading="recursiveCheckingIds.includes(item.id)"
+            :disabled="reviewBusyIds.includes(item.id)"
             @click="runRecursiveCheck(item)"
           >递归核对</el-button>
           <el-button
             size="small"
             type="success"
-            :loading="reviewBusyId === item.id"
-            :disabled="recursiveCheckingId === item.id"
+            :loading="reviewBusyIds.includes(item.id)"
+            :disabled="recursiveCheckingIds.includes(item.id)"
             @click="markReviewed(item, true)"
           >仍有效</el-button>
           <el-button
             size="small"
             type="danger"
-            :loading="reviewBusyId === item.id"
-            :disabled="recursiveCheckingId === item.id"
+            :loading="reviewBusyIds.includes(item.id)"
+            :disabled="recursiveCheckingIds.includes(item.id)"
             @click="markReviewed(item, false)"
           >已失效</el-button>
         </div>
@@ -350,8 +386,13 @@ onMounted(() => {
       </el-table-column>
     </el-table>
 
+    <!-- 上限提示：listDecisions 写死 limit 200，服务端 clamp 到 1..=500，
+         不告诉用户的话，超过 200 条之后记录会无声消失，而上面的统计卡还是按
+         decisions.length 算的——卡片本身就在加强"200 就是全部"这个错觉。 -->
+    <div v-if="decisions.length >= 200" class="list-cap-note">仅显示最近 200 条，更早的记录未加载</div>
+
     <!-- 空状态 / 筛选无结果 -->
-    <div v-if="!loading && filteredDecisions.length === 0" class="empty-state">
+    <div v-if="!loading && !decisionsError && filteredDecisions.length === 0" class="empty-state">
       <EmptyState
         v-if="selectedType || selectedStatus"
         type="search"
@@ -425,7 +466,9 @@ onMounted(() => {
 .stat-value {
   font-size: 24px;
   font-weight: 600;
-  color: #303133;
+  /* 修前 #303133：el-card 在暗色主题里是 --c-bg-card（#181D27 一类深底），
+     深灰压深底 = 1.29:1 ——「决策记录」页四角统计卡的 24px 数字完全不可见。 */
+  color: var(--c-text);
 }
 
 .stat-label {
@@ -434,9 +477,10 @@ onMounted(() => {
   margin-top: 4px;
 }
 
-.stat-success .stat-value { color: #67C23A; }
-.stat-danger .stat-value { color: #F56C6C; }
-.stat-warning .stat-value { color: #E6A23C; }
+/* 修前 Element Plus 默认色 #67C23A/#F56C6C/#E6A23C，不随主题翻面 */
+.stat-success .stat-value { color: var(--c-success); }
+.stat-danger .stat-value { color: var(--c-danger); }
+.stat-warning .stat-value { color: var(--c-warning); }
 
 .filter-left {
   display: flex;
@@ -452,6 +496,14 @@ onMounted(() => {
 
 .clickable-row {
   cursor: pointer;
+}
+
+.list-cap-note {
+  padding: 8px 12px;
+  font-size: 11.5px;
+  color: var(--c-text-secondary);
+  text-align: center;
+  border-top: 1px dashed var(--c-border-light);
 }
 
 .empty-state {
@@ -470,16 +522,20 @@ onMounted(() => {
 .basis-section h4 {
   margin: 0 0 8px 0;
   font-size: 14px;
-  color: #303133;
+  /* 修前 #303133，暗色主题下 1.29:1：「决策依据」小标题不可见 */
+  color: var(--c-text);
 }
 
 .basis-json {
-  background: var(--gray-50);
+  /* 修前 var(--gray-50)：暗色主题里是 #111318 一类近黑，配 12px 等宽 JSON
+     几乎读不出来 */
+  background: var(--c-bg-subtle);
   padding: 12px;
   border-radius: 4px;
   font-family: monospace;
   font-size: 12px;
-  color: #606266;
+  /* 修前 #606266，暗色主题下 3.03:1 */
+  color: var(--c-text-secondary);
   overflow-x: auto;
   margin: 0;
 }
@@ -499,7 +555,8 @@ onMounted(() => {
   align-items: flex-start;
   gap: 16px;
   padding: 10px 0;
-  border-bottom: 1px solid #F3F4F6;
+  /* 修前 #F3F4F6：暗色主题里一条近白分隔线 */
+  border-bottom: 1px solid var(--c-border-light);
 }
 
 .review-item:last-child {
@@ -530,7 +587,8 @@ onMounted(() => {
 
 .review-decision {
   font-size: 13px;
-  color: #303133;
+  /* 修前 #303133，暗色主题下 1.29:1：待复核决策区每一条的决策正文不可见 */
+  color: var(--c-text);
   line-height: 1.5;
 }
 

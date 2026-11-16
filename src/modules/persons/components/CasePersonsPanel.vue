@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { Plus, Link, Edit } from '../../../shared/icons'
-import { tauriCall, tauriCallSafe } from '../../../core/tauriBridge'
+import { tauriCallSafe } from '../../../core/tauriBridge'
+import { confirmAction } from '../../../shared/composables/useConfirmAction'
 import EmptyState from '../../../shared/components/EmptyState.vue'
+import DegradedBanner from '../../../shared/components/DegradedBanner.vue'
 import PersonFormDrawer from './PersonFormDrawer.vue'
 import {
   KIND_META,
@@ -27,6 +29,9 @@ const emit = defineEmits<{ (e: 'change'): void }>()
 
 const links = ref<CasePersonDto[]>([])
 const loading = ref(false)
+const loadError = ref('')
+/** 请求序号：案件切换或连续刷新时，过期响应不许写状态 */
+let loadRevision = 0
 
 /** 按类型分组（固定顺序） */
 const grouped = computed(() => {
@@ -44,9 +49,19 @@ const grouped = computed(() => {
 })
 
 async function load() {
+  const request = ++loadRevision
   loading.value = true
-  const data = await tauriCall('list_case_persons', { caseId: props.caseId })
-  links.value = data ?? []
+  loadError.value = ''
+  // 原来是裸的 tauriCall 加 `?? []`：读取失败与"本案没有挂载实体"无法区分，
+  // 面板于是显示"尚未挂载任何实体"——把故障说成事实。
+  const result = await tauriCallSafe('list_case_persons', { caseId: props.caseId })
+  if (request !== loadRevision) return
+  if (result.ok) {
+    links.value = result.data ?? []
+  } else {
+    links.value = []
+    loadError.value = result.error || '涉案人员读取失败'
+  }
   loading.value = false
 }
 
@@ -63,6 +78,9 @@ const attaching = ref(false)
 const selectedPersonId = ref('')
 const candidates = ref<PersonDto[]>([])
 const searching = ref(false)
+const searchError = ref('')
+/** 与 loadRevision 同理：远程搜索是每个按键一发，乱序返回会互相覆盖 */
+let searchRevision = 0
 
 // 快速新建
 const newKind = ref<PersonKind>('judge')
@@ -84,13 +102,22 @@ function openAttach() {
 }
 
 async function searchPersons(keyword: string) {
+  const request = ++searchRevision
   searching.value = true
-  const data = await tauriCall('list_persons', {
+  const result = await tauriCallSafe('list_persons', {
     kind: null,
     keyword: keyword || null,
   })
-  candidates.value = data ?? []
+  if (request !== searchRevision) return
   searching.value = false
+  if (!result.ok) {
+    // 失败时**不能**把 candidates 清空——那会让下拉的
+    // "无可挂载的实体"把读取失败说成事实（data ?? [] 正是这么干的）
+    searchError.value = result.error || '实体搜索失败'
+    return
+  }
+  searchError.value = ''
+  candidates.value = result.data ?? []
 }
 
 async function confirmAttach() {
@@ -143,19 +170,25 @@ async function confirmAttach() {
   }
 }
 
+function cancelAttach() {
+  // 原来取消按钮没有 attaching 守卫：挂载请求在飞的时候点取消，
+  // 对话框关了、attachVisible 归零，但 confirmAttach 里的
+  // upsert_person / attach_person_to_case 照样写库——用户明确拒绝的
+  // 动作静默发生了，下一次打开对话框还带着上一次的残留状态。
+  if (attaching.value) return
+  attachVisible.value = false
+}
+
 // ---------- 解除挂载 ----------
 const detachingId = ref('')
 
 async function detach(item: CasePersonDto) {
-  try {
-    await ElMessageBox.confirm(
-      `确定将「${item.person.name}」从本案解除挂载吗？实体档案本身会保留。`,
-      '解除挂载',
-      { type: 'warning', confirmButtonText: '解除', cancelButtonText: '取消' }
-    )
-  } catch {
-    return
-  }
+  const ok = await confirmAction(
+    `确定将「${item.person.name}」从本案解除挂载吗？实体档案本身会保留。`,
+    '解除挂载',
+    { type: 'warning', confirmButtonText: '解除', cancelButtonText: '取消', failureHint: '解除确认未能打开，请重试' },
+  )
+  if (!ok) return
   detachingId.value = item.linkId
   const res = await tauriCallSafe('detach_person_from_case', { linkId: item.linkId })
   detachingId.value = ''
@@ -196,6 +229,13 @@ async function onSaved() {
     </div>
 
     <div v-loading="loading" class="panel-body">
+      <DegradedBanner
+        v-if="loadError"
+        title="涉案人员读取失败"
+        :reason="loadError"
+        :dismissible="false"
+        @retry="load"
+      />
       <template v-if="grouped.length">
         <div v-for="group in grouped" :key="group.kind" class="kind-group">
           <div class="kind-group-title" :style="{ color: group.meta.color }">
@@ -245,7 +285,7 @@ async function onSaved() {
       </template>
 
       <EmptyState
-        v-else-if="!loading"
+        v-else-if="!loading && !loadError"
         type="custom"
         :icon="Link"
         title="尚未挂载任何实体"
@@ -289,7 +329,8 @@ async function onSaved() {
             </span>
           </el-option>
           <template #empty>
-            <div class="option-empty ui-text ui-text--secondary">无可挂载的实体（已挂载的不会重复显示）</div>
+            <div v-if="searchError" class="option-empty option-empty--error">{{ searchError }}</div>
+            <div v-else class="option-empty ui-text ui-text--secondary">无可挂载的实体（已挂载的不会重复显示）</div>
           </template>
         </el-select>
       </template>
@@ -323,7 +364,7 @@ async function onSaved() {
       />
 
       <template #footer>
-        <el-button @click="attachVisible = false">取消</el-button>
+        <el-button :disabled="attaching" @click="cancelAttach">取消</el-button>
         <el-button type="primary" :loading="attaching" @click="confirmAttach">挂载</el-button>
       </template>
     </el-dialog>
@@ -463,5 +504,11 @@ async function onSaved() {
 .option-empty {
   padding: 12px;
   text-align: center;
+}
+
+.option-empty--error {
+  color: var(--c-warning-dark);
+  background: var(--c-warning-light);
+  border-radius: 0 0 4px 4px;
 }
 </style>

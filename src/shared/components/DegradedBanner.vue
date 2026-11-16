@@ -1,5 +1,5 @@
 <script setup>
-import { ref, computed, watch } from 'vue'
+import { ref, computed } from 'vue'
 import { Warning, Close, RefreshRight } from '../icons'
 
 const props = defineProps({
@@ -21,17 +21,31 @@ const storageKey = computed(() => `casy_degraded_dismissed_${props.feature}`)
 
 const visible = ref(true)
 
+// localStorage 在隐私模式 / 存储被禁用时会抛。兄弟组件 ListToolbar 和
+// TasksView 的自定义透视都做了兜底，这里原来没有——而 DegradedBanner 是
+// UiDataState 的子组件，setup 期抛异常会把整个列表页变成空白。
+function readDismissed() {
+  try {
+    const dismissed = localStorage.getItem(storageKey.value)
+    return dismissed ? parseInt(dismissed, 10) : null
+  } catch { return null }
+}
+function writeDismissed(value) {
+  try { localStorage.setItem(storageKey.value, value); return true } catch { return false }
+}
+function forgetDismissed() {
+  try { localStorage.removeItem(storageKey.value) } catch { /* 忽略 */ }
+}
+
 // 初始化时检查是否已关闭
 function checkDismissed() {
-  const dismissed = localStorage.getItem(storageKey.value)
-  if (dismissed) {
-    const dismissedTime = parseInt(dismissed, 10)
-    // 24 小时内不再显示
-    if (Date.now() - dismissedTime < 24 * 60 * 60 * 1000) {
-      visible.value = false
-    } else {
-      localStorage.removeItem(storageKey.value)
-    }
+  const dismissed = readDismissed()
+  if (dismissed === null || Number.isNaN(dismissed)) return
+  // 24 小时内不再显示
+  if (Date.now() - dismissed < 24 * 60 * 60 * 1000) {
+    visible.value = false
+  } else {
+    forgetDismissed()
   }
 }
 
@@ -39,7 +53,9 @@ if (props.dismissible) checkDismissed()
 
 function handleClose() {
   visible.value = false
-  localStorage.setItem(storageKey.value, String(Date.now()))
+  // 写不进去（隐私模式/配额满）时也要照常通知调用方：横幅已经收起，
+  // 静默失败会让调用方以为偏好已持久化，下次打开又弹一遍。
+  writeDismissed(String(Date.now()))
   emit('close')
 }
 
@@ -121,13 +137,16 @@ function handleRetry() {
 
 .banner-reason {
   font-size: 12px;
-  color: #A16207;
+  /* 修前 #A16207：--c-warning-light 在三个暗色主题里是 #3D3308 / #362912 /
+     #342d1f（极深棕），深琥珀压深棕 ≈ 2.3:1，12px 正文读不了。
+     --c-warning 自己会翻面（暗色主题里是 #f1c76e 一类亮琥珀），跟底色配。 */
+  color: var(--c-warning);
   line-height: 1.4;
 }
 
 .banner-alt {
   font-size: 12px;
-  color: #A16207;
+  color: var(--c-warning);
   line-height: 1.4;
 }
 
@@ -142,13 +161,16 @@ function handleRetry() {
   margin-right: 2px;
 }
 
-/* 过渡动画 */
+/* 过渡动画 —— 修前 transition: all：all 会把 margin-bottom / border-radius
+   一起插值，横幅进出时整块内容跟着抖。改成显式属性列表。 */
 .banner-slide-enter-active {
-  transition: all var(--motion-base)  ease-out;
+  transition: opacity var(--motion-base) var(--ease-out),
+    transform var(--motion-base) var(--ease-out);
 }
 
 .banner-slide-leave-active {
-  transition: all var(--motion-base)  ease-in;
+  transition: opacity var(--motion-base) var(--ease-in),
+    transform var(--motion-base) var(--ease-in);
 }
 
 .banner-slide-enter-from {

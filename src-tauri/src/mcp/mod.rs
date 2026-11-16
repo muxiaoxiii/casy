@@ -804,13 +804,14 @@ async fn execute_document_list(args: serde_json::Value) -> Result<serde_json::Va
     let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(30).min(100) as i64;
     let conn = crate::db::open_db().map_err(|e| e.to_string())?;
-    let like = format!("%{}%", query.trim());
+    // MCP 的 query 由外部客户端（AI agent）直接给：`%` 会把整个知识库捞出来
+    let like = crate::commands::like_pattern(query.trim());
     let rows = {
         let mut stmt = conn
             .prepare(
                 "SELECT id,title,COALESCE(category,'') FROM knowledge_items
                  WHERE (parent_id IS NULL OR parent_id='')
-                   AND (?1 = '' OR title LIKE ?2)
+                   AND (?1 = '' OR title LIKE ?2 ESCAPE '\\')
                  ORDER BY COALESCE(updated_at,created_at) DESC LIMIT ?3",
             )
             .map_err(|e| e.to_string())?;

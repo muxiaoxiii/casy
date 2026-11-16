@@ -46,7 +46,31 @@ pub struct ImapAccountConfig {
 /// 保存 IMAP 账号配置到 imap_accounts 表
 pub fn save_imap_account(config: &ImapAccountConfig) -> Result<String> {
     let conn = crate::db::open_db()?;
-    let id = config.id.clone().unwrap_or_else(new_id);
+    // 以邮箱地址定位既有行，而不是无脑 new_id()。
+    //
+    // imap_accounts 的 PRIMARY KEY 只有 id，email_address 上没有 UNIQUE。
+    // 前端「保存账号」表单里没有 id 字段，configure_imap 永远收不到 id，
+    // 于是 id=None → new_id() → 同一地址每保存一次就多一行。
+    // 后果不只是列表里出现两条：load_enabled_accounts 把两条都返回，
+    // 监听器轮询同一个邮箱两遍，收件箱里每封邮件导入两次。
+    // 而 delete_imap_account 是按 email_address 删、一次全删掉，
+    // 所以这个重复从界面上看不出来，只会被当成"邮件重复导入"的灵异事件。
+    let id = match config.id.clone() {
+        Some(id) => id,
+        None => conn
+            .query_row(
+                "SELECT id FROM imap_accounts WHERE email_address = ?1
+                 ORDER BY created_at ASC, rowid ASC LIMIT 1",
+                rusqlite::params![config.email_address],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap_or_else(|_| new_id()),
+    };
+    // 顺手清掉历史上已经重复的行，保留最早那条（下面 ON CONFLICT(id) 更新的就是它）。
+    conn.execute(
+        "DELETE FROM imap_accounts WHERE email_address = ?1 AND id <> ?2",
+        rusqlite::params![config.email_address, id],
+    )?;
 
     // 密码优先写入 OS keychain（service "casy-imap"，account 为邮箱地址）；
     // keychain 不可用时回退 base64，保证保存不失败（兼容旧逻辑）
@@ -152,6 +176,24 @@ pub fn load_enabled_accounts() -> Result<Vec<ImapAccountConfig>> {
 type ImapSession = Session<tokio_native_tls::TlsStream<tokio::net::TcpStream>>;
 
 /// 建立 IMAP 连接
+/// 实际监听的文件夹：取 `watch_folders` 里第一个非空项。
+///
+/// 目前只监听第一个文件夹：字段名是复数、UI 也写"监听文件夹"，
+/// 但多文件夹从未实现，别让用户以为 Archive 也在被监听。
+///
+/// 原来是 `split(',').next().unwrap_or("INBOX")`，两个问题：
+/// 1. `unwrap_or` 是死代码——`split` 至少产出一次，永远返回 `Some`；
+/// 2. 用户把字段清空保存（前端这一项没有必填校验）时得到 `""`，
+///    `select("")` 必然被服务器拒绝，于是 watch_account 每 30 秒重试一次
+///    直到天荒地老，而界面仍显示绿色"监听中"。
+fn primary_watch_folder(watch_folders: &str) -> &str {
+    watch_folders
+        .split(',')
+        .map(str::trim)
+        .find(|folder| !folder.is_empty())
+        .unwrap_or("INBOX")
+}
+
 async fn connect_imap(config: &ImapAccountConfig) -> Result<ImapSession> {
     let tcp = TcpStream::connect(format!("{}:{}", config.imap_server, config.imap_port))
         .await
@@ -368,11 +410,14 @@ fn process_email(config: &ImapAccountConfig, raw_email: &[u8], uid: u32) -> Resu
         ],
     )?;
 
-    // 更新 IMAP 账号的 last_sync_uid
+    // 更新 IMAP 账号的 last_sync_uid。
+    // 单调递增：和白名单分支（上面 :312）保持同一条 SQL。原来这里是
+    // 无条件 `SET last_sync_uid = ?1`，万一调用顺序不是升序就会把水位写小，
+    // 已经处理过的邮件会被重新拉取一遍。
     if let Some(ref account_id) = config.id {
         conn.execute(
-            "UPDATE imap_accounts SET last_sync_uid = ?1 WHERE id = ?2",
-            params![uid.to_string(), account_id],
+            "UPDATE imap_accounts SET last_sync_uid=?1 WHERE id=?2 AND CAST(COALESCE(last_sync_uid,'0') AS INTEGER) < ?3",
+            params![uid.to_string(), account_id, uid],
         )?;
     }
 
@@ -561,7 +606,7 @@ async fn probe_account(config: &ImapAccountConfig) -> Result<()> {
     .await
     .map_err(|_| anyhow::anyhow!("IMAP 连接超时（{}s）", IMAP_PROBE_TIMEOUT_SECS))??;
 
-    let folder = config.watch_folders.split(',').next().unwrap_or("INBOX");
+    let folder = primary_watch_folder(&config.watch_folders);
     session
         .select(folder)
         .await
@@ -628,7 +673,7 @@ async fn connect_and_idle(config: &ImapAccountConfig, running: &Arc<AtomicBool>)
     let mut session = Some(connect_imap(config).await?);
 
     // 选择监听文件夹
-    let folder = config.watch_folders.split(',').next().unwrap_or("INBOX");
+    let folder = primary_watch_folder(&config.watch_folders);
     session
         .as_mut()
         .unwrap()
@@ -718,6 +763,19 @@ async fn connect_and_idle(config: &ImapAccountConfig, running: &Arc<AtomicBool>)
 async fn fetch_new_emails(session: &mut ImapSession, config: &ImapAccountConfig) -> Result<()> {
     crate::processing::tracked("email","收取新邮件",fetch_new_emails_inner(session,config)).await
 }
+/// 把 `uid_search` 的 `HashSet<Uid>` 整理成升序 `Vec`。
+///
+/// 这不是洁癖：`process_email` 有一条 `uid <= last_sync_uid 就丢弃` 的守卫，
+/// 而它每成功一条就把水位写成当前 uid。HashSet 的迭代顺序是进程级随机哈希序，
+/// 一旦先吐出较大的 UID，比它小的全部被守卫判成"已处理"丢掉，水位却已越过
+/// 它们——下一轮 `UID last+1:*` 再也搜不到，这些邮件永久消失。
+/// 守卫成立的前提就是"调用顺序必然升序"，所以顺序必须在这里钉死。
+fn sorted_uids(uids: std::collections::HashSet<u32>) -> Vec<u32> {
+    let mut uids: Vec<u32> = uids.into_iter().collect();
+    uids.sort_unstable();
+    uids
+}
+
 async fn fetch_new_emails_inner(session: &mut ImapSession, config: &ImapAccountConfig) -> Result<()> {
     // 获取上次同步的 UID
     let last_uid = {
@@ -735,7 +793,7 @@ async fn fetch_new_emails_inner(session: &mut ImapSession, config: &ImapAccountC
 
     // 搜索新邮件
     let search_query = if last_uid > 0 {
-        format!("UID {}:*", last_uid + 1)
+        format!("UID {}:*", last_uid.saturating_add(1))
     } else {
         "ALL".to_string()
     };
@@ -745,7 +803,15 @@ async fn fetch_new_emails_inner(session: &mut ImapSession, config: &ImapAccountC
         .await
         .context("搜索邮件失败")?;
 
-    for uid in uids.iter() {
+    // `uid_search` 返回的是 `HashSet<Uid>`，**迭代顺序是进程级随机哈希序，
+    // 不保证升序**。而 process_email 每处理成功一条就把水位写成"当前这一条"的
+    // uid，且开头有 `uid <= last_uid 就丢弃` 的守卫——于是一个 batch 里只要
+    // 先吐出较大的 UID，所有比它小的都被守卫判成"已处理"直接丢掉，水位却已经
+    // 越过它们：下一轮的搜索窗口 `UID last+1:*` 再也覆盖不到，这些邮件
+    // **永久消失**且没有任何报错。
+    // 丢掉多少取决于哈希序，邮箱越大越可能一半以上中招；顺序在这里钉死之后，
+    // 守卫的前提（调用必然升序）才真正成立。见 uid_watermark_tests。
+    for uid in sorted_uids(uids) {
         if config.id.is_none() {
             continue;
         }
@@ -755,11 +821,10 @@ async fn fetch_new_emails_inner(session: &mut ImapSession, config: &ImapAccountC
             .uid_fetch(uid.to_string(), "RFC822")
             .await
             .context("拉取邮件失败")?;
-
         while let Some(fetch) = fetches.next().await {
             let fetch = fetch.context("获取邮件数据失败")?;
             if let Some(body) = fetch.body() {
-                if let Err(e) = process_email(config, body, *uid) {
+                if let Err(e) = process_email(config, body, uid) {
                     log::error!("处理邮件失败 (uid={}): {}", uid, e);
                 }
             }
@@ -957,11 +1022,22 @@ mod status_shape_tests {
     }
 }
 
+/// 进程级测试库锁。
+///
+/// `db_path()` 在 test 模式下是 OnceLock，指向同一个临时文件；`open_db()` 的连接池
+/// 在同一路径第二次调用时会新建连接。两个用例并发 `init_db()` 时都读到
+/// `user_version = 0`，于是都去 seed_deadline_rules →
+#[cfg(test)]
+fn test_db_lock() -> std::sync::MutexGuard<'static, ()> {
+    crate::db::TEST_DB_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod atomic_intake_tests {
     use super::*;
     #[test]
     fn message_and_inbox_commit_together_and_filtered_uid_advances() {
+        let _guard = test_db_lock();
         let root=tempfile::tempdir().unwrap();
         std::env::set_var("CASY_TEST_DATA_DIR",root.path());
         crate::db::enable_test_mode();
@@ -978,5 +1054,196 @@ mod atomic_intake_tests {
         config.filter_from=Some("allowed.invalid".into());
         assert!(!process_email(&config,raw,8).unwrap());
         assert_eq!(conn.query_row("SELECT last_sync_uid FROM imap_accounts WHERE id='atomic-mail'",[],|r|r.get::<_,String>(0)).unwrap(),"8");
+    }
+}
+
+#[cfg(test)]
+mod imap_account_identity_tests {
+    use super::*;
+
+    /// 这些用例只走 save_imap_account 的行定位逻辑，密码统一留空：
+    /// 非空密码会让它去写真正的系统钥匙串，单元测试不能碰。
+    /// 也不要设 CASY_TEST_DATA_DIR——那是进程级 env，和别的用例相互串台；
+    /// enable_test_mode() 已经会把 db_path 指到独立的临时文件。
+    fn config(email: &str, port: u16) -> ImapAccountConfig {
+        ImapAccountConfig {
+            id: None,
+            email_address: email.into(),
+            imap_server: "imap.example.invalid".into(),
+            imap_port: port,
+            username: email.into(),
+            password: String::new(),
+            use_tls: true,
+            watch_folders: "INBOX".into(),
+            filter_from: None,
+            filter_subject: None,
+            enabled: true,
+        }
+    }
+
+    /// 测试库在进程内共享（db_path 是 once-cell），先把自己要用的地址清干净，
+    /// 否则上一次用例留下的行会让断言数不对。
+    fn reset(conn: &rusqlite::Connection, emails: &[&str]) {
+        for email in emails {
+            conn.execute("DELETE FROM imap_accounts WHERE email_address = ?1", [email])
+                .unwrap();
+        }
+    }
+
+    fn account_rows(conn: &rusqlite::Connection, email: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT id FROM imap_accounts WHERE email_address = ?1 ORDER BY rowid")
+            .unwrap();
+        stmt.query_map([email], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    /// ManagedConnection 实现了 Deref<Target=Connection>，直接用即可；
+    /// 它 drop 时会把连接还回池子，所以用例之间不要同时持有两个。
+    fn fresh_db() -> crate::db::ManagedConnection {
+        crate::db::enable_test_mode();
+        let conn = crate::db::open_db().unwrap();
+        crate::db::init_db(&conn).unwrap();
+        conn
+    }
+
+    /// 前端「保存账号」表单没有 id 字段，configure_imap 永远收不到 id。
+    /// 重复保存同一个邮箱必须落在同一行上——否则 load_enabled_accounts 返回两条，
+    /// 监听器轮询两遍，收件箱里每封邮件导入两次。
+    #[test]
+    fn saving_the_same_mailbox_twice_updates_one_row() {
+        let _guard = test_db_lock();
+        let conn = fresh_db();
+        reset(&conn, &["dup@example.invalid"]);
+
+        save_imap_account(&config("dup@example.invalid", 993)).unwrap();
+        save_imap_account(&config("dup@example.invalid", 143)).unwrap();
+
+        assert_eq!(account_rows(&conn, "dup@example.invalid").len(), 1, "同一地址只应有一行");
+        let port: u16 = conn
+            .query_row(
+                "SELECT imap_port FROM imap_accounts WHERE email_address='dup@example.invalid'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(port, 143, "第二次保存应更新端口，而不是新插一行");
+    }
+
+    /// 修好写入路径之后，历史遗留的重复行也要在下次保存时被清掉。
+    #[test]
+    fn pre_existing_duplicate_rows_are_collapsed_on_save() {
+        let _guard = test_db_lock();
+        let conn = fresh_db();
+        reset(&conn, &["dup@example.invalid"]);
+        conn.execute_batch(
+            "INSERT INTO imap_accounts(id,email_address,imap_server,imap_port,username,password_enc)
+             VALUES('old-a','dup@example.invalid','imap.example.invalid',993,'dup@example.invalid',''),
+                    ('old-b','dup@example.invalid','imap.example.invalid',993,'dup@example.invalid','')",
+        )
+        .unwrap();
+        assert_eq!(account_rows(&conn, "dup@example.invalid").len(), 2);
+
+        save_imap_account(&config("dup@example.invalid", 993)).unwrap();
+
+        let rows = account_rows(&conn, "dup@example.invalid");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0], "old-a", "保留最早创建的那条，它的 last_sync_uid 是续传依据");
+    }
+
+    /// 不同邮箱互不影响。
+    #[test]
+    fn distinct_mailboxes_stay_distinct() {
+        let _guard = test_db_lock();
+        let conn = fresh_db();
+        reset(&conn, &["a@example.invalid", "b@example.invalid"]);
+
+        save_imap_account(&config("a@example.invalid", 993)).unwrap();
+        save_imap_account(&config("b@example.invalid", 993)).unwrap();
+
+        assert_eq!(account_rows(&conn, "a@example.invalid").len(), 1);
+        assert_eq!(account_rows(&conn, "b@example.invalid").len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod uid_watermark_tests {
+    use super::*;
+
+    /// HashSet 的迭代顺序不可控也不保证升序，而水位守卫 `uid <= last_uid`
+    /// 依赖升序。这个测试不断言哈希顺序（那不可复现），只断言**输出一定升序**。
+    #[test]
+    fn uid_search_results_are_always_processed_in_ascending_order() {
+        let mut set = std::collections::HashSet::new();
+        for uid in [103u32, 101, 102, 500, 42, 7] {
+            set.insert(uid);
+        }
+        assert_eq!(sorted_uids(set), vec![7, 42, 101, 102, 103, 500]);
+        assert!(sorted_uids(std::collections::HashSet::new()).is_empty());
+    }
+
+    /// 字段名是复数，但只有第一个文件夹生效；空值不能让监听永久失败。
+    #[test]
+    fn the_primary_watch_folder_is_the_first_non_empty_entry() {
+        assert_eq!(primary_watch_folder("INBOX"), "INBOX");
+        assert_eq!(primary_watch_folder("INBOX,Archive"), "INBOX");
+        assert_eq!(primary_watch_folder(" INBOX , Archive "), "INBOX");
+        // 用户清空这一项保存成功（前端没有必填校验）→ 必须回落，不能 select("")
+        assert_eq!(primary_watch_folder(""), "INBOX");
+        assert_eq!(primary_watch_folder("   "), "INBOX");
+        assert_eq!(primary_watch_folder(",Archive"), "Archive");
+    }
+
+    /// 水位只能前进。处理过 uid 7 之后，一个更小的 uid 既不能插入第二条记录，
+    /// 也不能把水位写回去——写回去会让下一轮重新拉取已经处理过的邮件。
+    #[test]
+    fn the_uid_watermark_never_moves_backwards() {
+        let _guard = test_db_lock();
+        // 测试库在进程内共享（db_path 是 OnceLock），先把自己要用的行清干净。
+        crate::db::enable_test_mode();
+        let conn = crate::db::open_db().unwrap();
+        crate::db::init_db(&conn).unwrap();
+        conn.execute("DELETE FROM imap_accounts WHERE id='uid-mail'", []).unwrap();
+        conn.execute("DELETE FROM email_records WHERE message_id LIKE '<%@example.invalid>'", []).unwrap();
+        conn.execute_batch("INSERT INTO imap_accounts(id,email_address,imap_server,username,password_enc) VALUES('uid-mail','u@example.invalid','example.invalid','user','')").unwrap();
+        let config = ImapAccountConfig {
+            id: Some("uid-mail".into()),
+            email_address: "u@example.invalid".into(),
+            imap_server: "example.invalid".into(),
+            imap_port: 993,
+            username: "user".into(),
+            password: String::new(),
+            use_tls: true,
+            watch_folders: "INBOX".into(),
+            filter_from: None,
+            filter_subject: None,
+            enabled: true,
+        };
+        let mail = |mid: &str| {
+            format!("From: Sender <sender@example.invalid>\r\nSubject: Mail {mid}\r\nMessage-ID: <{mid}@example.invalid>\r\n\r\nBody").into_bytes()
+        };
+        let watermark = || conn
+            .query_row("SELECT last_sync_uid FROM imap_accounts WHERE id='uid-mail'", [], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .unwrap()
+            .unwrap_or_default();
+
+        assert!(process_email(&config, &mail("first"), 7).unwrap());
+        assert_eq!(watermark(), "7");
+
+        // 更小的 uid：被守卫挡掉，不进库也不动水位
+        assert!(!process_email(&config, &mail("second"), 3).unwrap());
+        assert_eq!(watermark(), "7");
+        assert_eq!(
+            conn.query_row("SELECT count(*) FROM email_records", [], |r| r.get::<_, i64>(0)).unwrap(),
+            1
+        );
+
+        // 更大的 uid 照常入库，水位继续前进
+        assert!(process_email(&config, &mail("third"), 9).unwrap());
+        assert_eq!(watermark(), "9");
     }
 }

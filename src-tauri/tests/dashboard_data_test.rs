@@ -35,14 +35,21 @@ async fn dashboard_matches_live_records_and_preserves_hearing_boundaries() {
     for index in 0..51 {
         conn.execute("INSERT INTO hearings(id,case_id,hearing_record,hearing_name,hearing_date) VALUES(?1,'dashboard-case',?1,?1,?2)", params![format!("upcoming-{index}"),(today + Duration::days(1)).to_string()]).unwrap();
     }
-    for (id, offset, status) in [("today",0,"未开"),("last-day",30,"未开"),("beyond",31,"未开"),("already-held",1,"已开")] {
+    for (id, offset, status) in [("today",0,"未开"),("edge-day",29,"未开"),("last-day",30,"未开"),("beyond",31,"未开"),("already-held",1,"已开")] {
         conn.execute("INSERT INTO hearings(id,case_id,hearing_record,hearing_date,actual_status) VALUES(?1,'dashboard-case',?1,?2,?3)", params![id,format!("{} 15:37:00",today + Duration::days(offset)),status]).unwrap();
     }
     let hearings = dashboard::get_upcoming_hearings(Some(30)).await.unwrap();
+    // "未来 30 天"是今天起 30 个日历日：闭区间 today..today+29。
+    // 原来 end = today + 30，闭区间多算一天，最右边那根柱子被压在
+    // GanttTimeline 的 left:100% 上裁掉一半。51 场(+1) + 今天 + 边缘日
+    // (+29) = 53 场；+30 的 "last-day" 和 +31 的 "beyond" 都该落在窗外。
     assert_eq!(hearings.len(),53);
     assert_eq!(hearings.first().unwrap().days_left,0);
-    assert_eq!(hearings.last().unwrap().days_left,30);
-    assert_eq!(hearings.last().unwrap().id,"last-day");
+    assert_eq!(hearings.last().unwrap().days_left,29,"窗口最后一天是今天 +29");
+    assert_eq!(hearings.last().unwrap().id,"edge-day");
+    assert!(!hearings.iter().any(|hearing| hearing.id == "last-day"),"+30 天已超出 30 天窗口");
+    assert!(!hearings.iter().any(|hearing| hearing.id == "beyond"));
+    assert!(!hearings.iter().any(|hearing| hearing.id == "already-held"),"已开过的不算近期庭审");
     let kpis = dashboard::get_today_kpis().await.unwrap();
     assert_eq!((kpis.today_events,kpis.due_today,kpis.waiting_overdue,kpis.review_due),(1,2,2,1));
     for (id, date) in [("month-end", "2026-12-31 15:37:00"), ("next-month", "2027-01-01T09:15:00"), ("all-day", "2026-12-01")] {

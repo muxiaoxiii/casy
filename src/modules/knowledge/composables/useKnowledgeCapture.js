@@ -6,6 +6,7 @@
 import { ref } from 'vue'
 import { tauriCallSafe } from '../../../core/tauriBridge'
 import { ElMessage } from 'element-plus'
+import { KNOWLEDGE_CATEGORIES } from '../lib/knowledgeCategories'
 
 /**
  * @param {Object} options
@@ -25,15 +26,10 @@ export function useKnowledgeCapture(options = {}) {
     articleNo: '',
   })
 
-  // 6 职能分类
-  const captureCategories = [
-    { value: 'inspiration', label: '灵感', color: '#8B5CF6' },
-    { value: 'method', label: '方法', color: '#409EFF' },
-    { value: 'reference', label: '参考', color: '#67C23A' },
-    { value: 'question', label: '问题', color: '#F56C6C' },
-    { value: 'experience', label: '经验', color: '#E6A23C' },
-    { value: 'log', label: '日志', color: '#909399' },
-  ]
+  // 6 职能分类。修前这里写死一份 Element Plus 默认色（#8B5CF6/#409EFF/…），
+  // 与 KnowledgeView / KnowledgeNotebookView 那两份都不同——同一个分类在
+  // 捕获弹窗里又是一个颜色。统一走 lib/knowledgeCategories.ts。
+  const captureCategories = KNOWLEDGE_CATEGORIES.filter(c => c.value !== 'document_summary')
 
   /**
    * 从选中文本发起捕获流程
@@ -175,7 +171,6 @@ export function useKnowledgeCapture(options = {}) {
     showDialog,
     captureForm,
     captureCategories,
-    styleCategories,
     startCapture,
     confirmCapture,
     captureFromSelection,

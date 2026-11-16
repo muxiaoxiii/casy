@@ -7,6 +7,7 @@
 
 import { ref, shallowRef } from 'vue'
 import { tauriCallSafe } from '../../../core/tauriBridge'
+import { mdToSafeHtml } from '../../../shared/markdown/mdBridge'
 
 /**
  * Copilot composable
@@ -24,10 +25,15 @@ export function useCopilot(editorRef, options = {}) {
     cases: [],       // 相关判例
   })
   const searching = ref(false)
+  // 检索失败原因。原来没有这个字段：IPC 失败时 results 被清空，
+  // 侧栏三个区块一律渲染"未找到相关段落/法条/判例"——把故障说成事实。
+  const searchError = ref('')
 
   // AI 生成状态
   const generating = ref(false)
-  const aiSuggestion = ref(null)  // { text, intent, sources }
+  // AI 生成失败原因：generateWriting 失败时原来直接 return null，
+  // 对话框静默地什么也不发生，用户以为按钮坏了。
+  const generateError = ref('')
   const aiDialogVisible = ref(false)
   const aiIntent = ref('')
 
@@ -36,6 +42,9 @@ export function useCopilot(editorRef, options = {}) {
 
   // 搜索防抖计时器
   let searchTimer = null
+  // 检索请求序号：光标在编辑器里连续移动会连发多次检索，
+  // 慢响应不许覆盖新响应（与 useDocsyBridge / WikiLinkSuggestion 同款守卫）。
+  let searchSeq = 0
 
   /**
    * 根据查询文本检索知识库
@@ -44,16 +53,22 @@ export function useCopilot(editorRef, options = {}) {
    * @param {number} [limit=15] - 返回条数
    */
   async function searchKnowledge(query, limit = 15) {
-    if (!query || query.trim().length < 2) {
+    const trimmed = (query || '').trim()
+    if (trimmed.length < 2) {
+      searchSeq += 1 // 作废在飞的那一次，别让它回头覆盖空态
       searchResults.value = { paragraphs: [], laws: [], cases: [] }
+      searchError.value = ''
       return
     }
 
+    const seq = ++searchSeq
     searching.value = true
     const result = await tauriCallSafe('hybrid_search_knowledge', {
-      query: query.trim(),
+      query: trimmed,
       limit,
     })
+
+    if (seq !== searchSeq) return
 
     if (result.ok && result.data) {
       // 按 category 分组
@@ -90,8 +105,11 @@ export function useCopilot(editorRef, options = {}) {
       }
 
       searchResults.value = { paragraphs, laws, cases }
+      searchError.value = ''
     } else {
       searchResults.value = { paragraphs: [], laws: [], cases: [] }
+      // 失败要留痕，侧栏才知道该说"没查到"还是"没查成"
+      searchError.value = result.error || '知识库检索失败'
     }
 
     searching.value = false
@@ -129,6 +147,11 @@ export function useCopilot(editorRef, options = {}) {
     // 取段落前 100 字符作为检索查询
     const query = paragraphText.trim().substring(0, 100)
     if (query.length >= 4) {
+      // 要把查询词写回 searchQuery：侧栏三个区块的空态文案读的是它，
+      // 不写回去的话，光标检索明明已经跑完，区块里仍显示
+      // "输入关键词或在编辑器中移动光标自动检索"——用户会以为没触发。
+      // 另外这也会让 ElInput 的清除按钮从不可见变成可见。
+      searchQuery.value = query
       await searchKnowledge(query, 10)
     }
   }
@@ -193,7 +216,14 @@ export function useCopilot(editorRef, options = {}) {
     const editor = editorRef.value
     if (!editor || !item?.content) return
 
-    editor.chain().focus().insertContent(item.content).run()
+    // 知识正文是跨信任边界数据（导入 Markdown / OCR 卷宗 / 飞书同步 /
+    // AI 生成），`insertContent(字符串)` 在 TipTap 里是 **HTML 解析**
+    // （@tiptap/core createNodeFromContent 对 string 调 DOMParser.parseSlice），
+    // 于是一条含 `<img src=x onerror=...>` 的知识会被插成真的节点。
+    // 这里与 BlockReference / 知识笔记本同源处置：先走 mdToSafeHtml 消毒。
+    const html = mdToSafeHtml(item.content)
+    if (!html) return
+    editor.chain().focus().insertContent(html).run()
   }
 
   /**
@@ -227,15 +257,21 @@ export function useCopilot(editorRef, options = {}) {
     const source = item.tags ? `（来源：${item.tags}）` : ''
     const footnote = `\n【引用】${citation}${source}`
 
-    editor.chain().focus().insertContent(footnote).run()
+    // 同上：文本引用也是文书内容，不能走 HTML 解析
+    editor
+      .chain()
+      .focus()
+      .insertContent({ type: 'text', text: footnote })
+      .run()
   }
 
   /**
    * 复制知识条目内容到剪贴板
    * @param {Object} item
+   * @returns {Promise<boolean>} 是否复制成功——调用方据此决定提示"已复制"还是"复制失败"
    */
   async function copyContent(item) {
-    if (!item?.content) return
+    if (!item?.content) return false
     try {
       await navigator.clipboard.writeText(item.content)
       return true
@@ -243,11 +279,21 @@ export function useCopilot(editorRef, options = {}) {
       // fallback
       const textarea = document.createElement('textarea')
       textarea.value = item.content
+      textarea.style.position = 'fixed'
+      textarea.style.opacity = '0'
       document.body.appendChild(textarea)
       textarea.select()
-      document.execCommand('copy')
+      let ok = false
+      try {
+        ok = document.execCommand('copy')
+      } catch {
+        ok = false
+      }
       document.body.removeChild(textarea)
-      return true
+      // 两条路都失败时必须返回 false。原来无条件 return true，
+      // 调用方于是永远弹"已复制到剪贴板"——用户在非安全上下文
+      // （http、或权限被拒）里被告知复制成功，剪贴板里却是上一次的内容。
+      return ok
     }
   }
 
@@ -270,6 +316,7 @@ export function useCopilot(editorRef, options = {}) {
     if (!intent || intent.trim().length === 0) return null
 
     generating.value = true
+    generateError.value = ''
 
     // 将当前检索到的相关知识组装为上下文
     const allResults = [
@@ -282,94 +329,51 @@ export function useCopilot(editorRef, options = {}) {
       .map((item) => `【${item.title}】\n${item.content}`)
       .join('\n\n---\n\n')
 
-    const result = await tauriCallSafe('generate_writing_suggestion', {
-      intent: intent.trim(),
-      context: context || '',
-      knowledge: knowledgeText,
-      style: style || options.style || 'general',
-    })
+    try {
+      const result = await tauriCallSafe('generate_writing_suggestion', {
+        intent: intent.trim(),
+        context: context || '',
+        knowledge: knowledgeText,
+        style: style || options.style || 'general',
+      })
 
-    generating.value = false
-
-    if (result.ok && result.data) {
-      aiSuggestion.value = {
-        text: result.data,
-        intent,
-        sources: allResults.slice(0, 5).map((item) => ({
-          id: item.id,
-          title: item.title,
-        })),
+      if (result.ok && result.data) {
+        return result.data
       }
-      return result.data
-    }
 
-    return null
+      // 失败要留痕。原来直接 return null：对话框静默地什么也不发生，
+      // 用户既看不到生成结果也看不到原因，只会以为按钮是坏的。
+      generateError.value = result.error || 'AI 生成失败'
+      return null
+    } catch (e) {
+      generateError.value = e instanceof Error && e.message ? e.message : 'AI 生成失败'
+      return null
+    } finally {
+      // 没有 try/finally 时，任一环节抛错会让 generating 永真，
+      // "生成建议"按钮永久转圈并禁用。
+      generating.value = false
+    }
   }
 
   /**
-   * 将 AI 建议插入编辑器（灰色下划线 decoration）
+   * 将 AI 建议插入编辑器（高亮标记）
    * @param {string} text - 建议文本
    */
   function insertSuggestion(text) {
     const editor = editorRef.value
     if (!editor || !text) return
 
-    // 使用 Highlight extension 标记 AI 生成内容
-    // 插入带 mark 的内容
+    // AI 输出是不可信文本。原来拼成
+    // `insertContent('<mark class="ai-suggestion">' + text + '</mark>')`，
+    // 那是**HTML 解析**：模型吐出的 `<img src=x onerror=...>` 会被插成
+    // 真节点（文书里就是一段可执行脚本）。改成 JSON 文本节点 + highlight
+    // mark，全程不经过 HTML 解析。
+    // Highlight 扩展由 documentExtensions() 提供（schema.ts:154）。
     editor
       .chain()
       .focus()
-      .insertContent(`<mark class="ai-suggestion">${text}</mark>`)
+      .insertContent({ type: 'text', marks: [{ type: 'highlight' }], text })
       .run()
-  }
-
-  /**
-   * 接受 AI 建议：移除 decoration 标记
-   */
-  function acceptSuggestion() {
-    const editor = editorRef.value
-    if (!editor) return
-
-    // 移除所有 ai-suggestion mark
-    const { state } = editor
-    const { doc } = state
-    const tr = state.tr
-
-    doc.descendants((node, pos) => {
-      if (node.marks) {
-        node.marks.forEach((mark) => {
-          if (mark.type.name === 'highlight') {
-            // 简单方式：接受后移除高亮
-          }
-        })
-      }
-    })
-
-    // 实际上接受就是清除高亮
-    // 用户手动选中后移除高亮即可
-    aiSuggestion.value = null
-  }
-
-  /**
-   * 拒绝 AI 建议：删除标记的文本
-   */
-  function rejectSuggestion() {
-    const editor = editorRef.value
-    if (!editor) return
-
-    // 找到并删除带 ai-suggestion 标记的内容
-    const { state } = editor
-    const { doc } = state
-
-    let ranges = []
-    doc.descendants((node, pos) => {
-      if (node.isText && node.marks.some((m) => m.type.name === 'highlight')) {
-        // 检查是否是 AI suggestion（通过 class 判断在 DOM 层面）
-      }
-    })
-
-    // 简化处理：清空 suggestion 状态
-    aiSuggestion.value = null
   }
 
   /**
@@ -377,6 +381,7 @@ export function useCopilot(editorRef, options = {}) {
    */
   function openAiDialog() {
     aiIntent.value = ''
+    generateError.value = ''
     aiDialogVisible.value = true
   }
 
@@ -410,10 +415,11 @@ export function useCopilot(editorRef, options = {}) {
     searchQuery,
     searchResults,
     searching,
+    searchError,
 
     // AI 状态
     generating,
-    aiSuggestion,
+    generateError,
     aiDialogVisible,
     aiIntent,
 
@@ -432,8 +438,6 @@ export function useCopilot(editorRef, options = {}) {
     toggleExpand,
     generateWriting,
     insertSuggestion,
-    acceptSuggestion,
-    rejectSuggestion,
     openAiDialog,
     closeAiDialog,
     executeAiWriting,

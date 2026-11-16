@@ -69,7 +69,7 @@
           <el-select v-model="formData.sortBy" clearable placeholder="默认">
             <el-option label="截止日期" value="dueDate" />
             <el-option label="优先级" value="priority" />
-            <el-option label="创建时间" value="createdAt" />
+            <el-option label="创建时间" value="createdDate" />
             <el-option label="今日排序" value="todayIndex" />
           </el-select>
         </el-form-item>
@@ -92,6 +92,7 @@
 
 <script setup>
 import { ref, reactive, watch } from 'vue'
+import { ElMessage } from 'element-plus'
 
 const props = defineProps({
   visible: {
@@ -109,25 +110,43 @@ const emit = defineEmits(['update:visible', 'save'])
 const dialogVisible = ref(false)
 const editingPerspective = ref(null)
 
-const defaultFormData = {
-  name: '',
-  icon: '📋',
-  color: '#409eff',
-  filters: {
-    taskType: null,
-    priority: null,
-    context: null,
-    caseId: null,
-    areaId: null,
-    flagged: null,
-    completed: false,
-    dateRange: null,
-  },
-  sortBy: null,
-  sortOrder: 'asc',
+/**
+ * 必须是**工厂函数**，不能是共享常量。
+ *
+ * 原实现是模块级 `defaultFormData` 常量 + `reactive({ ...defaultFormData })`：
+ * 展开是浅拷贝，于是 `formData.filters === defaultFormData.filters`，
+ * 而模板里 8 个 `v-model="formData.filters.*"` 直接写在那个共享对象上。
+ * 两个后果都验证过：
+ * 1. `Object.assign(formData, defaultFormData)`（创建分支）等于把被污染的
+ *    defaults 赋回自己，"重置"完全无效——用户第二次点"新建自定义清单"，
+ *    看到的是上一次填留的名称/图标/过滤条件。
+ * 2. `emit('save', {...formData})` 把这个引用交给 store 的
+ *    `saveCustomPerspective`，后者原样存进 `customPerspectives`——
+ *    于是**每一个新建的透视都共享同一个 filters 对象**，
+ *    `_persistPerspectives()` 一序列化，后建的透视把先建的全部覆盖成同一份条件。
+ *    用户看到的是"老透视的筛选条件自己变了"。
+ */
+function blankForm() {
+  return {
+    name: '',
+    icon: '📋',
+    color: '#409eff',
+    filters: {
+      taskType: null,
+      priority: null,
+      context: null,
+      caseId: null,
+      areaId: null,
+      flagged: null,
+      completed: false,
+      dateRange: null,
+    },
+    sortBy: null,
+    sortOrder: 'asc',
+  }
 }
 
-const formData = reactive({ ...defaultFormData })
+const formData = reactive(blankForm())
 
 watch(() => props.visible, (val) => {
   dialogVisible.value = val
@@ -137,28 +156,51 @@ watch(dialogVisible, (val) => {
   emit('update:visible', val)
 })
 
-watch(() => props.perspective, (val) => {
+/**
+ * 重置表单。
+ *
+ * **必须在对话框每次打开时重置，而不是只在 props.perspective 变化时。**
+ * 原实现只 watch `() => props.perspective`，而 TasksView 的
+ * `openCreatePerspective()` 做的是 `editingPerspective.value = null`——
+ * 它本来就已经是 null，引用没变，watcher 根本不触发，
+ * 于是"新建"永远带着上一次的内容。
+ */
+function resetForm() {
+  const val = props.perspective
   if (val) {
     editingPerspective.value = val
-    Object.assign(formData, {
+    Object.assign(formData, blankForm(), {
       name: val.name,
       icon: val.icon || '',
       color: val.color || '#409eff',
-      filters: { ...defaultFormData.filters, ...val.filters },
+      // 编辑分支也要拷贝，不能把 props.perspective.filters 引用拿来直接改——
+      // 那是 store 里已持久化对象，改一下就等于绕过 updateCustomPerspective 改了库。
+      filters: { ...blankForm().filters, ...(val.filters || {}) },
       sortBy: val.sortBy || null,
       sortOrder: val.sortOrder || 'asc',
     })
   } else {
     editingPerspective.value = null
-    Object.assign(formData, defaultFormData)
+    Object.assign(formData, blankForm())
   }
-}, { immediate: true })
+}
+
+watch(() => props.perspective, resetForm, { immediate: true })
+
+// 每次打开都重置：关掉对话框再打开，或是连续新建两个透视，都必须是干净表单。
+watch(dialogVisible, (val) => {
+  if (val) resetForm()
+})
 
 function handleSave() {
   if (!formData.name.trim()) {
+    // 原实现是裸 return：用户点"保存"什么都没发生，对话框也不关，
+    // 看起来就是主按钮坏了。
+    ElMessage.warning('请输入透视名称')
     return
   }
-  emit('save', { ...formData })
+  // filters 传拷贝，别把 reactive 对象交出去让 store 存引用
+  emit('save', { ...formData, filters: { ...formData.filters } })
   dialogVisible.value = false
 }
 </script>

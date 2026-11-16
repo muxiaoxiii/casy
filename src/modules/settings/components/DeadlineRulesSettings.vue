@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { useFormBaseline } from '../../../composables/useFormBaseline'
 import { computed, onMounted, reactive, ref } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
+import { confirmAction } from '../../../shared/composables/useConfirmAction'
 import { Clock, Delete, Edit, Plus, RefreshRight } from '../../../shared/icons'
 import { tauriCall, tauriCallSafe } from '../../../core/tauriBridge'
 import DeadlineRuleAuditDrawer from './DeadlineRuleAuditDrawer.vue'
@@ -11,6 +12,9 @@ import EmptyState from '../../../shared/components/EmptyState.vue'
 // ── 列表数据 ─────────────────────────────────────────────────
 const rules = ref<DeadlineRuleDto[]>([])
 const loading = ref(false)
+// 读取失败不得伪装成"暂无期限规则"：库被备份锁住 / 迁移中途时，
+// 空态会让用户以为自己的规则全丢了，而实际上一条都没少。
+const loadError = ref('')
 
 const KNOWN_TRACK_ORDER = ['patent_invalidation', 'admin_litigation', 'civil_tort', 'other']
 
@@ -56,22 +60,37 @@ const trackOptions = computed(() => {
 })
 
 async function loadRules() {
+  const request = ++reloadSeq
   loading.value = true
+  loadError.value = ''
   try {
-    const data = await tauriCall('list_deadline_rules', {}, { silent: true })
-    rules.value = data || []
+    // 不用带静默参数的旧调用：失败时它返回 null，与"真的没有规则"同形，
+    // 用户看到的是空列表而不是失败原因。
+    const res = await tauriCallSafe('list_deadline_rules', {})
+    if (request !== reloadSeq) return
+    if (!res.ok) {
+      rules.value = []
+      loadError.value = res.error || '期限规则加载失败'
+      return
+    }
+    rules.value = res.data || []
   } finally {
-    loading.value = false
+    if (request === reloadSeq) loading.value = false
   }
 }
 
-// ── 重算（规则变更后触发；命令未注册时静默跳过计数提示）─────
+let reloadSeq = 0
+
+// ── 重算（规则变更后触发）──────────────────────────────────
 async function recalcTrack(track: string, baseMsg: string) {
-  const n = await tauriCall('recalculate_deadlines_for_track', { track }, { silent: true })
-  if (typeof n === 'number') {
-    ElMessage.success(`${baseMsg}，已重算 ${n} 个案件期限`)
+  // 重算失败必须说出来：期限引擎靠它把规则变更落到案件期限上，
+  // 静默跳过等于"规则已保存但期限永远不更新"，正是 deadline_rules.rs
+  // 里注释说的那种"期限静默过期"。
+  const res = await tauriCallSafe('recalculate_deadlines_for_track', { track })
+  if (res.ok && typeof res.data === 'number') {
+    ElMessage.success(`${baseMsg}，已重算 ${res.data} 个案件期限`)
   } else {
-    ElMessage.success(baseMsg)
+    ElMessage.warning(`${baseMsg}，但期限重算失败：${res.error || '未知错误'}，请刷新后核对案件期限`)
   }
 }
 
@@ -180,7 +199,17 @@ function normalizeProcedureTypes(raw: string): string | null {
   const text = raw.trim()
   if (!text) return null
   if (text.startsWith('[') || text.startsWith('{')) {
-    JSON.parse(text) // 不合法则抛错，由调用方捕获
+    const parsed: unknown = JSON.parse(text) // 不合法则抛错，由调用方捕获
+    // 引擎只认两种形态：字符串数组，或单键 { verdict_type } 条件对象
+    // （deadline/engine.rs 的 match 分支，其余一律 `_ => continue`）。
+    // 只校验"合法 JSON"不够——{"foo":"bar"} 能存进去，然后这条规则
+    // 对所有案件都不生效，界面上却看不出任何异常。
+    const isStringArray = Array.isArray(parsed) && parsed.every(v => typeof v === 'string')
+    const isVerdictCondition =
+      !!parsed && typeof parsed === 'object' && !Array.isArray(parsed) &&
+      Object.keys(parsed as object).length === 1 &&
+      typeof (parsed as Record<string, unknown>).verdict_type === 'string'
+    if (!isStringArray && !isVerdictCondition) throw new Error('unsupported procedure types shape')
     return text
   }
   return JSON.stringify([text])
@@ -192,6 +221,17 @@ async function saveRule() {
   if (!form.ruleName.trim()) return ElMessage.warning('请填写规则名称')
   if (!form.legalBasis.trim()) return ElMessage.warning('请填写法条依据')
   if (!form.triggerField) return ElMessage.warning('请选择触发字段')
+  // el-input-number 清空时 v-model 收到 null（valueOnClear 默认 null），
+  // 而 :min="1" 的钳位只对模糊路径生效。不拦的话 null 直接进 i64 参数，
+  // Tauri 在反序列化阶段就拒绝，用户看到一句原始 serde 报错。
+  if (!Number.isInteger(form.offsetValue) || form.offsetValue < 1) {
+    return ElMessage.warning('请填写偏移值（自然日 1–3650，日历月 1–120）')
+  }
+  // cases.track 有 CHECK 约束，只可能是这四个值；规则轨道对不上时
+  // 引擎整条跳过，保存成功但永远不生效。
+  if (!KNOWN_TRACK_ORDER.includes(form.track.trim())) {
+    return ElMessage.warning(`所属轨道「${form.track.trim()}」不是已知的案件轨道，该规则不会对任何案件生效`)
+  }
 
   let procedureTypes: string | null
   try {
@@ -239,20 +279,19 @@ async function onToggle(row: DeadlineRuleDto, enabled: string | number | boolean
 
 // ── 删除（二次确认）──────────────────────────────────────────
 async function onDelete(row: DeadlineRuleDto) {
-  try {
-    await ElMessageBox.confirm(
-      `确定删除规则「${row.ruleName}」？删除后该轨道案件将不再自动计算此期限，操作会记录留痕且不可恢复。`,
-      '删除确认',
-      {
-        type: 'warning',
-        confirmButtonText: '删除',
-        cancelButtonText: '取消',
-        confirmButtonClass: 'el-button--danger',
-      },
-    )
-  } catch {
-    return // 用户取消
-  }
+  // 注释写着"用户取消"，但裸 catch 也吃掉确认框没能打开的情况。
+  // 删规则会让该轨道案件不再自动算这个期限，不可恢复，必须让人知道。
+  if (!await confirmAction(
+    `确定删除规则「${row.ruleName}」？删除后该轨道案件将不再自动计算此期限，操作会记录留痕且不可恢复。`,
+    '删除确认',
+    {
+      type: 'warning',
+      confirmButtonText: '删除',
+      cancelButtonText: '取消',
+      confirmButtonClass: 'el-button--danger',
+      failureHint: '删除确认未能打开，请重试',
+    },
+  )) return
   const res = await tauriCallSafe('delete_deadline_rule', { id: row.id })
   if (!res.ok) {
     ElMessage.error(`删除失败: ${res.error || '未知错误'}`)
@@ -292,7 +331,17 @@ onMounted(loadRules)
     </div>
 
     <div v-loading="loading">
-      <EmptyState v-if="!loading && rules.length === 0" type="custom" compact hide-action title="暂无期限规则" />
+      <el-alert
+        v-if="loadError"
+        :title="loadError"
+        type="error"
+        :closable="false"
+        show-icon
+        class="load-error"
+      >
+        <el-button size="small" text type="primary" @click="loadRules">重新加载</el-button>
+      </el-alert>
+      <EmptyState v-else-if="!loading && rules.length === 0" type="custom" compact hide-action title="暂无期限规则" />
 
       <div v-for="group in trackGroups" :key="group.track" class="track-group">
         <div class="track-head ui-row">
@@ -364,6 +413,7 @@ onMounted(loadRules)
       :before-close="closeDialog"
       :close-on-click-modal="false"
       :close-on-press-escape="!saving"
+      :show-close="!saving"
       :title="editingRule ? '编辑期限规则' : '新建期限规则'"
       width="560px"
     >
@@ -451,6 +501,9 @@ onMounted(loadRules)
   color: var(--gray-400);
   margin: 0;
 }
+.load-error {
+  margin-bottom: 12px;
+}
 
 .track-group {
   margin-bottom: 20px;
@@ -459,10 +512,13 @@ onMounted(loadRules)
   gap: 8px;
   margin-bottom: 8px;
 }
+/* 修前 font-family: monospace：绕过了全站统一的 --font-mono。
+   轨道码是纯 ASCII 倒无所谓，但同一文件里 .offset-text 也是 monospace，
+   两处应该同源。 */
 .track-code {
   font-size: 12px;
   color: var(--c-text-placeholder);
-  font-family: monospace;
+  font-family: var(--font-mono);
 }
 .track-count {
   font-size: 12px;
@@ -476,7 +532,7 @@ onMounted(loadRules)
   line-height: 1.4;
 }
 .offset-text {
-  font-family: monospace;
+  font-family: var(--font-mono);
   font-size: 12px;
   color: var(--c-primary);
 }

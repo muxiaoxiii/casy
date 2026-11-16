@@ -116,12 +116,16 @@ export function useNotebookSave(options: {
           if (!result.ok) throw new Error(result.error || '保存失败，修改仍保留在编辑器中')
           baselineContent = data.content
           error.value = ''
+          // 先通知外部再等恢复草稿：recoveryPending 是恢复草稿的写入链，
+          // 它 reject 会掉进下面的 catch，把一次成功的保存报成"保存失败"，
+          // 并且跳过 onSaved——列表行的 updatedAt、双链面板、历史面板都不刷新。
+          options.onSaved(id, data)
           if (options.draft.value.id === id && revision === savingRevision) {
             dirty.value = false
             checkpoint(null)
-            await recoveryPending
+            try { await recoveryPending }
+            catch (cause) { console.error('恢复草稿清理失败（保存本身已成功）', cause) }
           }
-          options.onSaved(id, data)
         }
         return false
       } catch (cause) {

@@ -41,7 +41,13 @@
               <div class="template-info">
                 <div class="template-name">{{ tpl.name }}</div>
                 <div class="template-meta ui-row">
-                  <span class="field-count">{{ tpl.fieldCount }} 个字段</span>
+                  <!-- DocsyTemplate（src-tauri/src/docsy_engine/template.rs:19）没有
+     #[serde(rename_all = "camelCase")]，下行 JSON 就是 field_count。
+     原来读 tpl.fieldCount 恒为 undefined，Vue 渲染成空串——
+     每张模板卡上的"N 个字段"都是空白。
+     契约本身该统一成 camelCase，但那要重新生成 bindings.ts（specta），
+     超出本次范围，先按线上真实字段名读。 -->
+<span class="field-count">{{ tpl.field_count ?? tpl.fieldCount }} 个字段</span>
                   <span class="template-desc" v-if="tpl.description">
                     {{ tpl.description }}
                   </span>
@@ -67,6 +73,7 @@
 import { ref, computed, onMounted, reactive, watch } from 'vue'
 import { useDocsyBridge } from '../composables/useDocsyBridge.js'
 import EmptyState from '../../../shared/components/EmptyState.vue'
+import { ArrowRight, ArrowDown } from '../../../shared/icons'
 
 const props = defineProps({
   modelValue: {
@@ -182,7 +189,11 @@ onMounted(async () => {
   margin: 2px 0;
   border-radius: 6px;
   cursor: pointer;
-  transition: all var(--motion-fast) var(--ease-out);
+  /* 修前 transition: all：all 会把 padding/border-radius/width 一起插值，
+     行卡在 hover 时边缘会"呼吸"（同排多张卡时整行抖）。改成显式属性列表。 */
+  transition: background var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    transform var(--motion-fast) var(--ease-out);
   border: 1px solid transparent;
 }
 

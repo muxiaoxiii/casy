@@ -29,6 +29,8 @@ interface ProfileState {
   reminder_channels: string[]
   onboarding_completed: boolean
   loaded: boolean
+  /** 最近一次读取失败的原因；为空表示没失败（用于把"读失败"和"真的没填"分开） */
+  loadError: string
 }
 
 export const useProfileStore = defineStore('profile', {
@@ -40,6 +42,7 @@ export const useProfileStore = defineStore('profile', {
     reminder_channels: [],
     onboarding_completed: false,
     loaded: false,
+    loadError: '',
   }),
 
   getters: {
@@ -63,11 +66,17 @@ export const useProfileStore = defineStore('profile', {
     },
 
     async load() {
+      // loaded 只在成功时置位：原来无条件置 true，一次瞬时失败（库被备份锁住）
+      // 就让画像卡片永久显示"未设置 / 未填写"，而 ProfileSettings 只在
+      // !loaded 时重试—— remount 也不会再读一次，失败与"真的没填"同形。
       const result = await casyContext.settings.profile()
       if (result.ok && result.data) {
         this._apply(result.data as ProfilePayload)
+        this.loaded = true
+        this.loadError = ''
+      } else {
+        this.loadError = result.error || '律师画像加载失败'
       }
-      this.loaded = true
       return result
     },
 

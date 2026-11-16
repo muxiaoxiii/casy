@@ -15,6 +15,8 @@
     "prepare:embed-models": "node scripts/prepare-embed-models.mjs",
     "build:desktop": "tauri build --config src-tauri/tauri.full.conf.json",
     "test:unit": "vitest run",
+    "audit:sfc-undef": "node scripts/audit-sfc-undef.mjs",
+    "audit:ipc-contract": "node scripts/audit-ipc-contract.mjs",
     "test:e2e": "node --test tests/e2e/*.mjs",
     "release:validation": "node scripts/package-validation.mjs"
   },

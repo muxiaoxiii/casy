@@ -127,13 +127,28 @@ export function tasksForPerspective(
 }
 
 /**
+ * 读任务的父任务 id。
+ *
+ * **必须同时认两个字段名**：后端 `TaskDto` 是 `#[serde(rename_all = "camelCase")]`，
+ * `parent_task_id` 上线后叫 `parentTaskId`；前端 `Task` 类型和 `addChild` 发送的
+ * 是 `parentId`。只读一个字段就会让子任务整块消失：
+ * - 只读 `parentId`（childrenMap 的原实现）→ childrenMap 恒为空，展开箭头根本不渲染
+ *   （TaskRow 的 `v-if="hasChildren"`），"+ 添加子步骤" 输入框和子任务行永远看不到，
+ *   `addChild` 新建的子任务一创建就消失
+ * - 只读 `parentTaskId` → 本视图 `addChild` 用 `parentId` 创建的父子链读不回来
+ */
+export function taskParentId(task: Task): string | null {
+  return task.parentTaskId ?? task.parentId ?? null
+}
+
+/**
  * 顶级透视只渲染顶级任务：父任务已在列表中时，子任务仅在展开区出现；
  * 父任务不在当前透视时，子任务提升为独立可行动项。
  */
 export function topLevelPerspectiveTasks(tasks: Task[]): Task[] {
   const visible = new Map(tasks.map(t => [t.id, t]))
   return tasks.filter(t => {
-    const parentId = (t as Task & { parentTaskId?: string | null }).parentTaskId ?? t.parentId
+    const parentId = taskParentId(t)
     return !parentId || !visible.has(parentId)
   })
 }
@@ -261,37 +276,66 @@ export interface MatrixQuadrants {
   q4: MatrixQuadrant
 }
 
-/** 未完成任务按优先级/类型落进四象限 */
+/**
+ * 一个任务唯一归属的象限。
+ *
+ * 原实现是四个独立 `filter`，条件互相重叠，导致：
+ * 1. **同一任务同时出现在两个象限**——`priority: 'important'` 且 `taskType: 'waiting'`
+ *    的任务既在 q2 又在 q3；无优先级但有多日计划的任务既在 q2 又在 q4。
+ *    看板上它是两张卡片，拖其中一张只会改一次优先级，另一张不动，
+ *    用户看到的是"拖了没完全拖走"。
+ * 2. **拖拽对 waiting 任务完全无效**——q3 的条件含 `taskType === 'waiting'`（无优先级限定），
+ *    于是一个 `waiting` 任务无论被拖到哪一象限、优先级被改成什么，都仍然落在 q3。
+ *    `TasksView.onDropToQuadrant` 照旧弹"已将 X 移动至对应象限"——**假成功**。
+ *
+ * 改成先定象限再分组：有优先级就严格按优先级归位（这才让"拖拽改象限"这个交互成立），
+ * 仅在**没有**优先级时才用多日计划 / 等待中 / 普通兜底，兜底之间也互斥。
+ */
+export function quadrantOf(task: Task): MatrixQuadrant['key'] {
+  switch (task.priority) {
+    case 'urgent_important':
+    case 'important':
+    case 'urgent':
+    case 'normal':
+      return task.priority
+  }
+  if (hasMultiDayPlan(task)) return 'important'
+  if (task.taskType === 'waiting' || task.waitingFor) return 'urgent'
+  return 'normal'
+}
+
+/** 未完成任务按优先级/类型落进四象限（每个任务恰好出现一次） */
 export function buildMatrixQuadrants(tasks: Task[]): MatrixQuadrants {
   const uncompleted = tasks.filter(t => !t.completed)
+  const inQuadrant = (key: MatrixQuadrant['key']) => uncompleted.filter(t => quadrantOf(t) === key)
   return {
     q1: {
       key: 'urgent_important',
       title: '重要且紧急 (Do First)',
       desc: '诉讼举证截止、明日开庭准备、紧急保全',
       color: '#f56c6c',
-      tasks: uncompleted.filter(t => t.priority === 'urgent_important'),
+      tasks: inQuadrant('urgent_important'),
     },
     q2: {
       key: 'important',
       title: '重要不紧急 (Schedule)',
       desc: '起草长篇辩护词、战略推演、客户深度维系',
       color: '#e6a23c',
-      tasks: uncompleted.filter(t => t.priority === 'important' || (!t.priority && (hasMultiDayPlan(t)))),
+      tasks: inQuadrant('important'),
     },
     q3: {
       key: 'urgent',
       title: '紧急不重要 (Delegate)',
       desc: '调取常规档案、法庭文书盖章送达、助理跟进',
       color: '#409eff',
-      tasks: uncompleted.filter(t => t.priority === 'urgent' || t.taskType === 'waiting'),
+      tasks: inQuadrant('urgent'),
     },
     q4: {
       key: 'normal',
       title: '普通 / 不紧急 (Someday)',
       desc: '模板整理、行业合规资讯查阅、备忘归档',
       color: '#909399',
-      tasks: uncompleted.filter(t => t.priority === 'normal' || !t.priority),
+      tasks: inQuadrant('normal'),
     },
   }
 }
@@ -304,9 +348,10 @@ export function buildMatrixQuadrants(tasks: Task[]): MatrixQuadrants {
 export function buildChildrenMap(tasks: Task[]): Map<string, Task[]> {
   const m = new Map<string, Task[]>()
   for (const t of tasks) {
-    if (!t.parentId) continue
-    if (!m.has(t.parentId)) m.set(t.parentId, [])
-    m.get(t.parentId)!.push(t)
+    const parentId = taskParentId(t)
+    if (!parentId) continue
+    if (!m.has(parentId)) m.set(parentId, [])
+    m.get(parentId)!.push(t)
   }
   return m
 }

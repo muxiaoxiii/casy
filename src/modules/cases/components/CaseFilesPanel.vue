@@ -7,8 +7,9 @@
  * 数据全部经 casyContext.services 单一通路。
  */
 import { ref, computed, onMounted, onUnmounted } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
+import { confirmAction, promptAction } from '../../../shared/composables/useConfirmAction'
 import { Folder, Document, Picture, Box, Setting, FolderOpened, Plus, Search } from '../../../shared/icons'
 import { casyContext } from '../../../core/plugin/context'
 import EmptyState from '../../../shared/components/EmptyState.vue'
@@ -61,6 +62,23 @@ const unregisteredForSelected = computed(() =>
   unregistered.value.filter(u => !selectedRel.value || u.path.includes(`/${selectedRel.value}/`)),
 )
 
+/**
+ * casyContext.files.* 在服务未就绪时是 undefined（core/plugin/context.ts 的 Proxy
+ * 对缺失服务返回 undefined、不抛），直接调用会 TypeError。
+ * tauriCallSafe 自己不 reject，所以"抛出来"只可能是这一条路——但它真实存在
+ * （浏览器预览 / 插件未初始化 / 单元测试），而且拖拽回调和 :31 的事件监听
+ * 都没人接这个拒绝：按钮看着是死的，屏幕上什么都没有。
+ * 之前这文件里八处 casyContext.files.* 一个 try 都没有。
+ */
+async function guardFiles<T>(run: () => Promise<T>, failureHint: string): Promise<T | undefined> {
+  try {
+    return await run()
+  } catch (error) {
+    ElMessage.error(error instanceof Error ? error.message : failureHint)
+    return undefined
+  }
+}
+
 function fileIconType(fileName = '', ftype = '') {
   const ext = (ftype || fileName.split('.').pop() || '').toLowerCase()
   if (['pdf'].includes(ext)) return 'pdf'
@@ -71,53 +89,83 @@ function fileIconType(fileName = '', ftype = '') {
 
 async function load() {
   loading.value = true
-  const [dirsRes, filesRes] = await Promise.all([
-    casyContext.files.listCaseDirs(props.caseId),
-    casyContext.files.listByCase(props.caseId),
-  ])
-  loading.value = false
-  if (dirsRes.ok) dirs.value = dirsRes.data || []
-  else ElMessage.error(dirsRes.error || '加载卷宗目录失败')
+  try {
+    const [dirsRes, filesRes] = await Promise.all([
+      casyContext.files.listCaseDirs(props.caseId),
+      casyContext.files.listByCase(props.caseId),
+    ])
+    if (dirsRes.ok) dirs.value = dirsRes.data || []
+    else {
+      ElMessage.error(dirsRes.error || '加载卷宗目录失败')
+      // 目录列表失败时不要拿旧 dirs 去做自动选中：files 已经是新的一代，
+      // 用旧 dirs 选出来的 selectedRel 会指向一个可能已不存在的目录。
+      return
+    }
 
-  if (filesRes.ok) {
-    files.value = filesRes.data || []
-    if (!selectedRel.value && dirs.value.length) selectedRel.value = dirs.value[0].relPath
-    await rescanUnregistered()
-  } else {
-    ElMessage.error(filesRes.error || '加载文件失败')
+    if (filesRes.ok) {
+      files.value = filesRes.data || []
+      if (!selectedRel.value && dirs.value.length) selectedRel.value = dirs.value[0].relPath
+      await rescanUnregistered()
+    } else {
+      ElMessage.error(filesRes.error || '加载文件失败')
+    }
+  } catch (error) {
+    // 修前只有 finally 没有 catch：Promise.all 里任一句抛出去（服务未就绪）
+    // 就是个没人接的拒绝，而 :31 的 casy:file-drop 监听正是这么调 load() 的。
+    ElMessage.error(error instanceof Error ? error.message : '卷宗面板读取失败')
+  } finally {
+    loading.value = false
   }
 }
 
 async function rescanUnregistered() {
-  const r = await casyContext.files.scanUnregistered(props.caseId)
+  const r = await guardFiles(() => casyContext.files.scanUnregistered(props.caseId), '扫描未入库文件失败')
+  if (!r) return
   if (r.ok) unregistered.value = r.data || []
+  // 失败不能静默：原实现失败时 unregistered 保持上一次的值，
+  // 状态条上的"未入库 N 件"就是一个理直气壮显示着的过期计数。
+  else ElMessage.error(r.error || '扫描未入库文件失败')
 }
 
 // ── 操作 ──
 async function createSubdir() {
+  // 原来 try/catch 罩住 prompt 和 createSubdir 两段，catch 空着：
+  // 输入框没能打开、以及写操作抛异常都看不见。
+  const input = await promptAction(
+    selectedRel.value ? `在「${selectedRel.value}」内新建子文件夹` : '在卷宗根目录新建文件夹',
+    '新建文件夹',
+    { inputPlaceholder: '文件夹名称', inputValue: '',
+      failureHint: '文件夹名称输入框未能打开，请重试' },
+  )
+  if (input === null || !input.trim()) return
+  const name = input.trim()
   try {
-    const { value } = await ElMessageBox.prompt(
-      selectedRel.value ? `在「${selectedRel.value}」内新建子文件夹` : '在卷宗根目录新建文件夹',
-      '新建文件夹',
-      { inputPlaceholder: '文件夹名称', inputValue: '' },
-    )
-    if (!value || !value.trim()) return
-    const r = await casyContext.files.createSubdir(props.caseId, selectedRel.value, value.trim())
+    const r = await casyContext.files.createSubdir(props.caseId, selectedRel.value, name)
     if (r.ok) {
       ElMessage.success('已创建')
-      selectedRel.value = value.trim()
+      // selectedRel 必须是**完整相对路径**，不能只存叶子名。
+      //
+      // `list_case_dirs` 给出的 relPath 是相对案件根的路径（files.rs:443），
+      // 在 `01_起诉状` 里建的文件夹 relPath 是 `01_起诉状/补充材料`。
+      // 原实现 `selectedRel = name`，于是：
+      //   · 目录树高亮丢失（`selectedDir` 按 `d.relPath === selectedRel` 精确匹配）
+      //   · 紧接着拖文件进来会 `importToCase(caseId, "补充材料", …)`，
+      //     canonical_dir_in_case 的 fs::canonicalize 直接失败（files.rs:337），
+      //     整批导入以一个光秃秃的"导入失败"收场
+      // 注意不能用 `r.data`：create_case_subdir 返回的是**绝对路径**（files.rs:505）。
+      selectedRel.value = [selectedRel.value, name].filter(Boolean).join('/')
       await load()
     } else ElMessage.error(r.error || '创建失败')
-  } catch { /* 取消 */ }
+  } catch (error) { ElMessage.error(error instanceof Error ? error.message : '创建文件夹失败') }
 }
 
 async function importPaths(paths: string[]) {
   if (!paths.length) return
-  const r = await casyContext.files.importToCase(
-    props.caseId,
-    selectedRel.value,
-    paths,
+  const r = await guardFiles(
+    () => casyContext.files.importToCase(props.caseId, selectedRel.value, paths),
+    '导入失败',
   )
+  if (!r) return
   if (r.ok) {
     ElMessage.success(`已归档 ${r.data?.length ?? 0} 个文件`)
     await load()
@@ -133,7 +181,8 @@ function onDropFiles(e: Event) {
 }
 
 async function registerOne(u: any) {
-  const r = await casyContext.files.registerExisting(props.caseId, [u.path])
+  const r = await guardFiles(() => casyContext.files.registerExisting(props.caseId, [u.path]), '登记失败')
+  if (!r) return
   if (r.ok) {
     ElMessage.success(`已登记 ${u.fileName}`)
     await load()
@@ -143,7 +192,8 @@ async function registerOne(u: any) {
 async function registerAll() {
   const paths = unregisteredForSelected.value.map(u => u.path)
   if (!paths.length) return
-  const r = await casyContext.files.registerExisting(props.caseId, paths)
+  const r = await guardFiles(() => casyContext.files.registerExisting(props.caseId, paths), '批量登记失败')
+  if (!r) return
   if (r.ok) {
     ElMessage.success(`已批量登记 ${r.data ?? 0} 个文件`)
     await load()
@@ -151,30 +201,31 @@ async function registerAll() {
 }
 
 async function revealFile(f: any) {
-  const r = await casyContext.files.reveal(f.filePath)
-  if (!r.ok) ElMessage.error(r.error || '定位失败')
+  const r = await guardFiles(() => casyContext.files.reveal(f.filePath), '定位失败')
+  if (r && !r.ok) ElMessage.error(r.error || '定位失败')
 }
 async function openFile(f: any) {
-  const r = await casyContext.files.openDefault(f.filePath)
-  if (!r.ok) ElMessage.error(r.error || '打开失败')
+  const r = await guardFiles(() => casyContext.files.openDefault(f.filePath), '打开失败')
+  if (r && !r.ok) ElMessage.error(r.error || '打开失败')
 }
 async function openRoot() {
-  const dirs0 = await casyContext.files.listCaseDirs(props.caseId)
-  void dirs0
-  // reveal 根目录：用第一个已知文件或 case 目录推断——后端提供根路径更直接，这里复用 reveal 第一个文件
-  const first = files.value[0]
+  // 后端 `reveal_path` 只认**已登记文件**（files.rs:743-751 按 file_path 查
+  // case_files），定位不了目录，所以"在 Finder 中显示（文件夹）"这件事做不到。
+  // 退而定位当前目录下的第一个文件；原实现还多打了一次 listCaseDirs
+  // 又把结果 `void` 掉——一次纯浪费的磁盘遍历，已删。
+  const first = visibleFiles.value[0] || files.value[0]
   if (first) return revealFile(first)
-  ElMessage.info('卷宗为空，先拖入或创建文件')
+  ElMessage.info('当前目录还没有已登记文件，先拖入或创建文件')
 }
 
 async function removeFile(f: any) {
-  try {
-    await ElMessageBox.confirm(`删除登记「${f.fileName}」？（磁盘文件保留）`, '删除登记', {
-      type: 'warning',
-      confirmButtonText: '仅移除登记',
-    })
-  } catch { /* 用户取消：属预期 */ return }
-  const r = await casyContext.files.remove(f.id)
+  // 注释写着"用户取消：属预期"，但裸 catch 也吃掉确认框没能打开。
+  if (!await confirmAction(`删除登记「${f.fileName}」？（磁盘文件保留）`, '删除登记', {
+    type: 'warning', confirmButtonText: '仅移除登记',
+    failureHint: '删除确认未能打开，请重试',
+  })) return
+  const r = await guardFiles(() => casyContext.files.remove(f.id), '移除登记失败')
+  if (!r) return
   if (r.ok) await load()
 }
 
@@ -226,14 +277,18 @@ onUnmounted(() => {
         >
           {{ renameMode ? '退出重命名' : '智能重命名' }}
         </el-button>
-        <el-button size="small" :icon="Search" @click="rescanUnregistered(); load()">扫描未入库</el-button>
+        <!-- load() 内部已经会 rescanUnregistered()，原实现两个都调 = 每次点击扫两遍盘 -->
+        <el-button size="small" :icon="Search" @click="load()">扫描未入库</el-button>
       </div>
     </div>
 
     <div class="files-layout">
       <!-- 左：目录树 -->
       <div class="ui-col dir-tree">
-        <div class="dir-stage"><span class="st-dot" style="background: var(--green)" />{{ rootName }}</div>
+        <!-- 修前 style="background: var(--green)"：--green 在整个仓库里被引用一次、
+             定义零次，所以这颗状态点从来没有背景色——它是隐形的。
+             同一个文件里 .circle-dot 用的就是 var(--c-success)。 -->
+        <div class="dir-stage"><span class="st-dot" style="background: var(--c-success)" />{{ rootName }}</div>
         <div
           v-for="d in dirs"
           :key="d.relPath"
@@ -290,7 +345,10 @@ onUnmounted(() => {
           <span v-if="panelQuery" class="panel-filter-count">{{ filteredPanelFiles.length }} / {{ visibleFiles.length }}</span>
         </div>
         <div v-if="filteredPanelFiles.length" class="ui-col--tight fg-body">
-          <div v-for="f in visibleFiles" :key="f.id" class="ui-row file-card" style="gap:12px">
+          <!-- 必须遍历 filteredPanelFiles：原实现这里是 visibleFiles，
+               于是搜索框只改计数器（"N / M"），列表永远不收敛，
+               0 匹配时也照样渲染全部文件。 -->
+          <div v-for="f in filteredPanelFiles" :key="f.id" class="ui-row file-card" style="gap:12px">
             <div class="ui-row f-ico" :class="fileIconType(f.fileName, f.fileType)">
               <el-icon><Document /></el-icon>
             </div>
@@ -314,7 +372,7 @@ onUnmounted(() => {
         <EmptyState
           v-if="!loading && !filteredPanelFiles.length && !dragging"
           type="custom"
-          icon="📄"
+          icon="Document"
           title="此目录暂无已登记文件"
           description="把文件从访达拖进本窗口即可自动复制归档并登记；磁盘上已有但未登记的文件可用上方「一键入库」。"
           compact
@@ -369,7 +427,7 @@ onUnmounted(() => {
 .di-count { font-size: 10.5px; color: var(--c-text-secondary); font-family: var(--font-mono); }
 .di-state { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
 .di-state.ok { background: var(--c-success); }
-.di-state.empty { background: #D8DBE0; }
+.di-state.empty { background: var(--c-border-strong); }
 .files-toolbar {
   padding: 8px 2px 0; margin-top: auto; border-top: 1px solid var(--c-border);
 }
@@ -430,11 +488,19 @@ onUnmounted(() => {
   transition: opacity var(--motion-fast) var(--ease-out);
 }
 .file-card:hover .f-ops { opacity: 1; }
+/* 修前只有 :hover 一条路。触屏/触控板没有 hover，于是"定位 / 打开 / 移除登记"
+   三个操作在那些设备上永远点不到——而没有鼠标就没法删掉一条登记。
+   没有 hover 能力的设备上直接常显。 */
+@media (hover: none) {
+  .f-ops { opacity: 1; }
+}
 .drop-hint {
   position: absolute; inset: 0; z-index: 5;
   display: flex; align-items: center; justify-content: center;
   font-size: 14px; font-weight: 600; color: var(--c-primary);
-  background: rgba(237, 241, 248, 0.85);
+  /* 修前 rgba(237,241,248,.85)：一层近白的蒙版上面压 var(--c-primary) 的字，
+     暗色主题下对比度约 1.3:1。 */
+  background: var(--c-primary-light);
   border-radius: var(--c-radius-lg);
   pointer-events: none;
 }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, type PropType } from 'vue'
-import { Close, CopyDocument, Download, Refresh } from '../icons'
+import { computed, nextTick, ref, watch, type PropType } from 'vue'
+import { Close, CopyDocument, Download, Document, Refresh } from '../icons'
 import { ElMessage } from 'element-plus'
 import html2canvas from 'html2canvas'
 import waxSealOxblood from '../../assets/briefing/wax-seal-oxblood.png'
@@ -27,6 +27,10 @@ const props = defineProps({
   dateRange: { type: String, default: '' },
   loading: { type: Boolean, default: false },
   preview: { type: Boolean, default: false },
+  /** 正文所依据的数据在加载后是否又变过（任务勾选/完成、日程变更）。
+   *  后端 get_today_brief 只读当天已落库的那一行，数据变了它也不会自动重算 ——
+   *  不提示的话，用户会在同一份报告里看到互相矛盾的两个数字。 */
+  stale: { type: Boolean, default: false },
   nextAction: { type: Object as PropType<FocusItem | null>, default: null },
   redlines: { type: Array as PropType<RedlineItem[]>, default: () => [] },
   hearings: { type: Array as PropType<HearingItem[]>, default: () => [] },
@@ -39,7 +43,18 @@ const props = defineProps({
 const emit = defineEmits(['update:visible', 'regenerate'])
 const reportSheetRef = ref<HTMLElement | null>(null)
 const exporting = ref(false)
-const generatedAt = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' }).format(new Date())
+/**
+ * 页脚那个"生成时间 HH:mm"。
+ *
+ * 修前是 `new Intl.DateTimeFormat(...).format(new Date())`，在**组件 setup 时**求值。
+ * 而 BriefingModal 由 HomeView 常驻挂载（v-model 控制显隐，不销毁），
+ * 于是这个时间戳实际是"首页挂载的时刻"：早上 9 点启动、晚上 8 点打开早报，
+ * 页脚写着 09:0x，哪怕这份报告是下午重新生成过的。
+ * 现在改成打开时取，每次 visible 由 false→true 都重新盖一次。 */
+const generatedAt = ref('')
+watch(() => props.visible, (open) => {
+  if (open) generatedAt.value = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' }).format(new Date())
+}, { immediate: true })
 
 const {
   activeStyle,
@@ -121,6 +136,30 @@ async function decodeImages(root: HTMLElement) {
       })
     }
   }))
+}
+
+/**
+ * 导出 Markdown 原文。
+ *
+ * 长图适合收藏和分享，但用户要改内容时（补一句备注、删一条预警、把"一句送你"
+ * 挪到别处）只能对着一张 PNG 发呆。日报/周报的正文本来就是规则拼接的 Markdown，
+ * 落成 .md 就能进任何编辑器——改完再存回知识库，这条闭环不需要 AI 参与。
+ */
+function exportMarkdown() {
+  const text = displayContent.value
+  if (!text) {
+    ElMessage.warning('暂无正文可导出')
+    return
+  }
+  const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  const safeDate = effectiveDate.value.replace(/[^0-9.\-年月日]/g, '') || 'report'
+  link.download = `CASY_${props.type === 'daily' ? '早报' : '周报'}_${safeDate}.md`
+  link.href = url
+  link.click()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  ElMessage.success('Markdown 已保存，可直接编辑')
 }
 
 async function exportImage() {
@@ -332,7 +371,10 @@ async function exportImage() {
         </div>
 
         <footer class="modal-control-footer">
-          <p>图片按当前显示内容生成，不自动脱敏</p>
+          <p v-if="stale && !preview" class="stale-note" role="status">
+            正文是加载时生成的，其间的任务/日程变更没有反映进来；上方指标已是实时值。需要一致请点「重新生成」。
+          </p>
+          <p v-else>图片按当前显示内容生成，不自动脱敏</p>
           <div class="footer-actions">
             <button v-if="!preview" class="utility-action" type="button" :disabled="loading" title="重新生成" @click="onRegenerate">
               <el-icon><Refresh /></el-icon>
@@ -341,6 +383,17 @@ async function exportImage() {
             <button v-if="!preview" class="utility-action" type="button" title="复制全文" @click="copyContent">
               <el-icon><CopyDocument /></el-icon>
               <span>复制</span>
+            </button>
+            <button
+              v-if="!preview"
+              class="utility-action"
+              type="button"
+              :disabled="!displayContent"
+              title="导出 Markdown 原文，可在任意编辑器里改"
+              @click="exportMarkdown"
+            >
+              <el-icon><Document /></el-icon>
+              <span>导出 Markdown</span>
             </button>
             <button class="export-action" type="button" :disabled="exporting" @click="exportImage">
               <el-icon><Download /></el-icon>
@@ -535,6 +588,7 @@ async function exportImage() {
 .modal-close { position: absolute; z-index: 10; top: 14px; right: -52px; display: grid; width: 38px; height: 38px; place-items: center; color: #f8fafc; background: rgba(15, 23, 42, 0.58); border: 1px solid rgba(255, 255, 255, 0.18); border-radius: 50%; cursor: pointer; backdrop-filter: blur(8px); }
 .modal-close:hover { background: rgba(15, 23, 42, 0.86); }
 .modal-control-footer { justify-content: space-between; gap: 16px; padding: 12px 14px; color: var(--c-text-secondary); background: var(--c-bg-card); border-top: 1px solid var(--c-border); border-radius: 0 0 var(--c-radius-lg) var(--c-radius-lg); box-shadow: 0 18px 50px rgba(2, 6, 23, 0.22); }
+.stale-note { max-width: 46ch; color: var(--c-warning); }
 .modal-control-footer p { margin: 0; font-size: 10.5px; }
 .footer-actions { gap: 6px; }
 .utility-action, .export-action { display: inline-flex; align-items: center; gap: 5px; min-height: 32px; padding: 0 10px; border-radius: var(--c-radius-md); font-size: 11px; font-weight: 700; cursor: pointer; }
@@ -994,8 +1048,13 @@ async function exportImage() {
 .is-exporting { box-sizing: border-box; }
 .is-exporting .sample-ribbon { print-color-adjust: exact; }
 
-.brief-modal-fade-enter-active, .brief-modal-fade-leave-active { transition: opacity 180ms ease-out; }
-.brief-modal-fade-enter-active .brief-modal-shell, .brief-modal-fade-leave-active .brief-modal-shell { transition: transform 180ms ease-out; }
+/* 修前写的是 ease-out **关键字**（= cubic-bezier(0,0,0.58,1)），
+   而令牌 --ease-out 是 cubic-bezier(0.16,1,0.3,1) —— 两条完全不同的曲线。
+   同一个 transition 块里遮罩用关键字、面板用关键字，看起来一致，
+   但和全站其它过渡不同步。GlobalSearch.vue:599-603 已经为同一个缺陷
+   修过一次并留了注释，这里是漏掉的第二处。 */
+.brief-modal-fade-enter-active, .brief-modal-fade-leave-active { transition: opacity var(--motion-base) var(--ease-out); }
+.brief-modal-fade-enter-active .brief-modal-shell, .brief-modal-fade-leave-active .brief-modal-shell { transition: transform var(--motion-base) var(--ease-out); }
 .brief-modal-fade-enter-from, .brief-modal-fade-leave-to { opacity: 0; }
 .brief-modal-fade-enter-from .brief-modal-shell, .brief-modal-fade-leave-to .brief-modal-shell { transform: translateY(10px) scale(0.985); }
 

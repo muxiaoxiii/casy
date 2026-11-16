@@ -2,14 +2,16 @@
 import { ref, computed, onMounted } from 'vue'
 import { useUnsavedForm } from '../../../composables/useUnsavedForm'
 import { casyContext } from '../../../core/plugin/context'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import { Plus, Delete, Edit, VideoPlay, RefreshRight, Bell } from '../../../shared/icons'
+import { ElMessage } from 'element-plus'
+import { Plus, Delete, Edit, VideoPlay, RefreshRight, Bell, Warning } from '../../../shared/icons'
+import { confirmAction } from '../../../shared/composables/useConfirmAction'
 
 const saving = ref(false)
 const loadError = ref('')
 const rules = ref([])
 const logs = ref([])
 const engineRunning = ref(false)
+const engineCheckError = ref('')
 const dialogVisible = ref(false)
 const editingRule = ref(null)
 const form = ref({ name: '', triggerType: 'deadline_before', triggerValue: 7, channels: ['local'], messageTemplate: '', caseTypes: [], enabled: true })
@@ -43,20 +45,43 @@ const triggerTypeLabels = {
 }
 const channelLabels = { local: '本地弹窗', system: '系统通知', feishu_message: '飞书消息', feishu_task: '飞书任务' }
 
+// 修前这六个函数一个 try/catch 都没有，而每一个都在读 casyContext.reminder.*。
+// 插件 Proxy 的 get 落到 Reflect.get 返回 undefined（不是抛错），所以服务没注册上时
+// 读 .rules 就是一次同步 TypeError -> rejected promise 没人接。
+// onMounted 里 loadRules / loadLogs / checkEngine 三连发且都不 await，
+// 整页的三个数据源同时死，页面只剩空表格和"引擎未启动"的徽标，
+// 而徽标会把"读不到状态"谎报成"引擎没开"。
 async function loadRules() {
-  const res = await casyContext.reminder.rules()
-  if (res.ok && res.data) { rules.value = res.data; loadError.value = '' }
-  else loadError.value = res.error || '提醒规则加载失败'
+  try {
+    const res = await casyContext.reminder.rules()
+    if (res.ok && res.data) { rules.value = res.data; loadError.value = '' }
+    else loadError.value = res.error || '提醒规则加载失败'
+  } catch (error) {
+    loadError.value = String(error) || '提醒规则加载失败'
+  }
 }
+// 修前日志读失败只弹一次 ElMessage：用户切个分栏再回来，toast 没了，
+// 表格空着且没有任何说明——"最近 20 条"看着像"从来没有触发过"。
+const logsError = ref('')
 async function loadLogs() {
-  const res = await casyContext.reminder.log(20)
-  if (res.ok && res.data) logs.value = res.data
-  else ElMessage.error(res.error || '提醒记录加载失败')
+  try {
+    const res = await casyContext.reminder.log(20)
+    if (res.ok && res.data) { logs.value = res.data; logsError.value = '' }
+    else logsError.value = res.error || '提醒记录加载失败'
+  } catch (error) {
+    logsError.value = String(error) || '提醒记录加载失败'
+  }
 }
 async function checkEngine() {
-  // 引擎是否在运行：通过启动命令幂等探测（已在运行则直接返回）
-  const res = await casyContext.reminder.startEngine(300)
-  engineRunning.value = res.ok
+  // 引擎是否在运行：通过启动命令幂等探测（已在运行则直接返回）。
+  // 失败不能写成"引擎未启动"——那会让用户以为要再点一次启动，而真相是读不到状态。
+  try {
+    const res = await casyContext.reminder.startEngine(300)
+    if (res.ok) engineRunning.value = true
+    else if (!engineRunning.value) engineCheckError.value = res.error || '无法读取提醒引擎状态'
+  } catch (error) {
+    if (!engineRunning.value) engineCheckError.value = String(error) || '无法读取提醒引擎状态'
+  }
 }
 function openCreate() {
   editingRule.value = null
@@ -84,7 +109,10 @@ async function saveRule() {
   if (!form.value.channels.length) return ElMessage.warning('请至少选择一个提醒通道')
   saving.value = true
   try {
-    const payload = { ...form.value, name: form.value.name.trim(), channels: JSON.stringify(form.value.channels), caseTypes: form.value.caseTypes.length ? JSON.stringify(form.value.caseTypes) : null }
+    // channels 直接送数组：ReminderRuleInput.channels 声明的是 string[] | string，
+    // 而 Rust 侧对字符串形态会再做一次序列化，送字符串会落库成双重编码的 JSON，
+    // 引擎 from_str::<Vec<String>> 解析失败 → 规则永远不触发。
+    const payload = { ...form.value, name: form.value.name.trim(), channels: form.value.channels, caseTypes: form.value.caseTypes.length ? JSON.stringify(form.value.caseTypes) : null }
     const res = editingRule.value
       ? await casyContext.reminder.updateRule(editingRule.value.id, payload)
       : await casyContext.reminder.createRule(payload)
@@ -96,28 +124,43 @@ async function saveRule() {
 }
 
 async function removeRule(id) {
-  try { await ElMessageBox.confirm('删除后将不再按此规则触发提醒，已有记录会保留。', '删除提醒规则', { type: 'warning', confirmButtonText: '删除规则', cancelButtonText: '取消' }) } catch { return }
-  const res = await casyContext.reminder.removeRule(id)
-  if (res.ok) {
-    ElMessage.success('已删除')
-    loadRules()
-  } else ElMessage.error(res.error || '删除失败')
+  // 确认框没能打开要点出来：删规则是个不可逆动作，静默返回会让用户以为已经删了。
+  if (!await confirmAction('删除后将不再按此规则触发提醒，已有记录会保留。', '删除提醒规则', {
+    type: 'warning', confirmButtonText: '删除规则', cancelButtonText: '取消',
+    failureHint: '删除确认未能打开，请重试',
+  })) return
+  try {
+    const res = await casyContext.reminder.removeRule(id)
+    if (res.ok) {
+      ElMessage.success('已删除')
+      loadRules()
+    } else ElMessage.error(res.error || '删除失败')
+  } catch (error) { ElMessage.error(String(error) || '删除失败') }
 }
 async function testRule(rule) {
-  const res = await casyContext.reminder.test({
-    ruleId: rule.id,
-    channel: 'local',
-    message: `测试提醒：${rule.name}`,
-  })
-  if (res.ok) ElMessage.success('测试提醒已发送（本地弹窗）')
-  else ElMessage.error(res.error || '测试提醒发送失败')
+  try {
+    const res = await casyContext.reminder.test({
+      ruleId: rule.id,
+      channel: 'local',
+      message: `测试提醒：${rule.name}`,
+    })
+    if (res.ok) ElMessage.success('测试提醒已发送（本地弹窗）')
+    else ElMessage.error(res.error || '测试提醒发送失败')
+  } catch (error) { ElMessage.error(String(error) || '测试提醒发送失败') }
 }
 async function startEngine() {
-  const res = await casyContext.reminder.startEngine(300)
-  if (res.ok) {
-    engineRunning.value = true
-    ElMessage.success('提醒引擎已启动（每 5 分钟检查）')
-  }
+  try {
+    const res = await casyContext.reminder.startEngine(300)
+    if (res.ok) {
+      engineRunning.value = true
+      engineCheckError.value = ''
+      ElMessage.success('提醒引擎已启动（每 5 分钟检查）')
+    } else {
+      // 没有 else 分支时失败是静默的：按钮点下去毫无反应，徽标仍显示"引擎未启动"，
+      // 用户只会反复点。
+      ElMessage.error(res.error || '提醒引擎启动失败')
+    }
+  } catch (error) { ElMessage.error(String(error) || '提醒引擎启动失败') }
 }
 
 onMounted(() => {
@@ -142,6 +185,9 @@ onMounted(() => {
           {{ engineRunning ? '引擎运行中' : '引擎未启动' }}
         </span>
         <el-button size="small" @click="startEngine">启动引擎</el-button>
+        <el-tooltip v-if="engineCheckError" :content="engineCheckError" placement="top">
+          <span class="engine-warn"><el-icon><Warning /></el-icon></span>
+        </el-tooltip>
         <el-button size="small" type="primary" @click="openCreate">
           <el-icon><Plus /></el-icon> 新建规则
         </el-button>
@@ -186,6 +232,9 @@ onMounted(() => {
       </div>
       <el-button size="small" @click="loadLogs"><el-icon><RefreshRight /></el-icon> 刷新</el-button>
     </div>
+    <el-alert v-if="logsError" :title="logsError" type="error" :closable="false" show-icon class="list-error">
+      <el-button size="small" text type="primary" @click="loadLogs">重新加载</el-button>
+    </el-alert>
     <el-table :data="logs" size="small" style="width: 100%">
       <el-table-column prop="sentAt" label="时间" width="160" />
       <el-table-column label="通道" width="100">
@@ -194,7 +243,10 @@ onMounted(() => {
       <el-table-column prop="message" label="内容" min-width="240" show-overflow-tooltip />
       <el-table-column label="状态" width="80">
         <template #default="{ row }">
-          <el-tag :type="row.status === 'sent' ? 'success' : 'danger'" size="small">{{ row.status }}</el-tag>
+          <!-- 修前是 `row.status === 'sent' ? 'success' : 'danger'`：
+               reminder_log.status 的 CHECK 允许 sent/failed/snoozed/deferred，
+               后两种（已延后/已推迟）被判成红色 danger，看着像出错。 -->
+          <el-tag :type="row.status === 'sent' ? 'success' : row.status === 'failed' ? 'danger' : 'info'" size="small">{{ row.status }}</el-tag>
         </template>
       </el-table-column>
     </el-table>
@@ -213,7 +265,9 @@ onMounted(() => {
           <el-input-number v-model="form.triggerValue" :min="0" :max="60" />
         </el-form-item>
         <el-form-item label="分发通道">
-          <el-checkbox-group v-model="form.channels">
+          <!-- 修前四个 el-checkbox 一条直线：460px 宽的弹窗减去 80px 标签
+               只剩 380px，四项中文标签（含"飞书消息"）会溢出弹窗。 -->
+          <el-checkbox-group v-model="form.channels" class="chan-group">
             <el-checkbox value="local">本地弹窗</el-checkbox>
             <el-checkbox value="system">系统通知</el-checkbox>
             <el-checkbox value="feishu_message">飞书消息</el-checkbox>
@@ -244,7 +298,17 @@ onMounted(() => {
 <style scoped>
 
 .section-head h4 { margin: 0 0 4px; }
-.desc { font-size: 12px; color: var(--gray-400); margin: 0; }
+.desc { font-size: 12px; color: var(--c-text-secondary); margin: 0; }
+
+/* 修前 .head-actions 是死 flex-row：徽标 + 启动引擎 + 新建规则 + 可能的 ⚠
+   在窄设置栏（<640px）里互相挤压，按钮文字被截成"新建…"。
+   两张表的 min-width 合计已超 700px，el-table 自己会出横向滚动，
+   但操作行不该跟着烂。 */
+.head-actions { flex-wrap: wrap; }
+.list-error { margin: 0 0 12px; }
+@media (max-width: 640px) {
+  .head-actions { width: 100%; }
+}
 
 .engine-badge {
   display: inline-flex;
@@ -256,7 +320,18 @@ onMounted(() => {
   background: var(--gray-50);
   color: var(--gray-400);
 }
-.engine-badge.running { background: #f0f9eb; color: #67c23a; }
+/* 修前 #f0f9eb 底 + #67c23a 字，以及 .engine-warn 的 #e6a23c。
+   这三颗是 Element Plus 默认亮色主题的常量：三套暗色主题下
+   "引擎运行中"是一粒惨绿药丸，"⚠"是一颗亮橙点，
+   与同一行里走令牌的徽标底色（var(--gray-50)）完全脱节。 */
+.engine-badge.running { background: var(--bg-success-weak); color: var(--c-success); }
+.engine-warn {
+  display: inline-flex;
+  align-items: center;
+  color: var(--c-warning);
+  cursor: help;
+}
 .chan-tag { margin-right: 4px; }
+.chan-group { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .form-hint { display: block; font-size: 11px; color: var(--c-text-secondary); line-height: 1.6; }
 </style>

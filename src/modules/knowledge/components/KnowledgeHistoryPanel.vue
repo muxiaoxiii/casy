@@ -1,7 +1,8 @@
 <script setup>
 import { formatTimestamp, relativeTimestamp } from '../../../shared/utils/date'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
+import { confirmAction } from '../../../shared/composables/useConfirmAction'
 import { Clock, RefreshLeft } from '../../../shared/icons'
 import { casyContext } from '../../../core/plugin/context'
 
@@ -79,9 +80,11 @@ async function restore() {
   if (!selected.value || restoring.value) return
   const noteId = props.note?.id
   const versionId = selected.value.id
-  try {
-    await ElMessageBox.confirm('恢复后，当前正文会先保存为一个快照，可以再次找回。', '恢复历史版本', { type: 'warning', confirmButtonText: '恢复此版本', cancelButtonText: '保留当前正文' })
-  } catch { /* 用户取消：属预期 */ return }
+  // 注释写着"用户取消：属预期"，但裸 catch 也吃掉确认框没能打开的情况。
+  if (!await confirmAction('恢复后，当前正文会先保存为一个快照，可以再次找回。', '恢复历史版本', {
+    type: 'warning', confirmButtonText: '恢复此版本', cancelButtonText: '保留当前正文',
+    failureHint: '恢复确认未能打开，请重试',
+  })) return
   if (noteId !== props.note?.id || versionId !== selected.value?.id) return
   restoring.value = true
   try {

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { Document, Refresh, EditPen, FolderOpened } from '../../../shared/icons'
+import { confirmAction } from '../../../shared/composables/useConfirmAction'
 import { tauriCallSafe } from '../../../core/tauriBridge'
 import { casyContext } from '../../../core/plugin/context'
 import DocumentMarkdown from '../../../shared/components/DocumentMarkdown.vue'
@@ -46,8 +47,10 @@ async function process() {
 async function optimizeStorage() {
   if (!storage.value?.canOptimize || processing.value) return
   const fileId = props.source.fileId, jobId = storage.value.jobId
-  try { await ElMessageBox.confirm('仅优化 OCR 配图存储，不重新识别、不修改原件；原产物保留以便回退。', '优化文档存储') }
-  catch { return }
+  // 确认框没能打开要点出来，否则按钮看着没反应。
+  if (!await confirmAction('仅优化 OCR 配图存储，不重新识别、不修改原件；原产物保留以便回退。', '优化文档存储', {
+    failureHint: '优化确认未能打开，请重试',
+  })) return
   if (fileId !== props.source.fileId || jobId !== storage.value?.jobId) return
   processing.value = true
   try {
@@ -73,10 +76,15 @@ async function rollbackStorage() {
 }
 async function editCopy() {
   processing.value = true
-  const result = await casyContext.knowledge.importPageIndex(props.source.fileId)
-  processing.value = false
-  if (result.ok && result.data) emit('note', result.data.knowledgeId)
-  else ElMessage.error(result.error || '创建知识快照失败')
+  // 修前 processing 只有成功路径上的 false：抛错时"编辑知识快照"按钮
+  // 一直转圈。同文件的 optimizeStorage / rollbackStorage 都写了 try/finally，
+  // 只有这里漏了。
+  try {
+    const result = await casyContext.knowledge.importPageIndex(props.source.fileId)
+    if (result.ok && result.data) emit('note', result.data.knowledgeId)
+    else ElMessage.error(result.error || '创建知识快照失败')
+  } catch (e) { ElMessage.error(e instanceof Error ? e.message : '创建知识快照失败') }
+  finally { processing.value = false }
 }
 </script>
 <template>

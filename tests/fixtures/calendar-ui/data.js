@@ -32,5 +32,9 @@ export function fixtureServices(mode = 'mixed') {
     tasks: { list: () => ok(work ? tasks : []) },
     cases: { list: () => ok({ items: [{ id: 'case1', caseName }, { id: 'case2', caseName: '另一案件' }], total: 2 }) },
     settings: { get: () => ok({personal_calendar_days:personal}), save: data => {personal=data.personal_calendar_days;return ok(null)} },
+    // 日程详情里的「附件（N）」。fixture 一律给空数组：这一批用例关心时间轴排布，
+    // 不关心附件；但不给这个桩会让 EntityAssetLinks 的 watch 抛未捕获拒绝，
+    // 整批 run 以 5 个 Unhandled Error 收场（测试仍全绿，退出码却非 0）。
+    capture: { entityLinks: () => ok([]), read: () => ok({ data: '', mediaType: 'image/png' }), info: () => ok({ mediaType: 'image/png' }) },
   }
 }

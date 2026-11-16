@@ -38,13 +38,19 @@ function daysLeftLabel(item: DeadlineResult) {
 async function load() {
   loading.value = true
   error.value = ''
-  const result = await casyContext.calendar.deadlineWarnings()
-  loading.value = false
-  if (result.ok && Array.isArray(result.data)) {
-    items.value = result.data
-  } else {
+  try {
+    const result = await casyContext.calendar.deadlineWarnings()
+    if (result.ok && Array.isArray(result.data)) {
+      items.value = result.data
+    } else {
+      items.value = []
+      error.value = result.error || '期限引擎读取失败'
+    }
+  } catch (e) {
     items.value = []
-    error.value = result.error || '期限引擎读取失败'
+    error.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    loading.value = false
   }
 }
 

@@ -51,8 +51,13 @@ describe('taskDisplay · 任务类型映射', () => {
     expect(getTaskTypeLabel('action')).toBe('行动')
     expect(getTaskTypeLabel('waiting')).toBe('等待')
     expect(getTaskTypeLabel('unknown_x')).toBe('unknown_x')
-    expect(getTaskTypeColor('waiting')).toMatch(/^#/)
-    expect(getTaskTypeColor('')).toBe('#909399')
+    // 颜色改成"语义名"了：真实色值由 TaskRow 的 scoped CSS 用 --c-*-light/--c-* 拼。
+    // 原来是 EP palette 的 hex，el-tag 的 effect="dark" 会把字强制成白色，
+    // 白字压 #E6A23C 只有 2.2:1，而且那四个 hex 不属于 8 套主题里的任何一套。
+    expect(getTaskTypeColor('waiting')).toBe('warning')
+    expect(getTaskTypeColor('delegated')).toBe('info')
+    expect(getTaskTypeColor('')).toBe('secondary')
+    expect(getTaskTypeColor('unknown_x')).toBe('secondary')
   })
 })
 

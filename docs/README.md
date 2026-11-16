@@ -16,6 +16,10 @@
 | [程序期限](procedure-deadline-rules.md) | 规则语义与人工核实边界 |
 | [运行时分发](runtime-distribution-plan.md) | 模型、运行库、许可证、平台 |
 | [数据与安全](DATA_AND_SECURITY.md) | 存储、密钥、网络、备份 |
+| [案卷升级调研 2026-11-13](DOSSIER_UPGRADE_RESEARCH_2026-11-13.md) | 浦项真实样本、现有能力、外部产品调研与需求优先级 |
+| [案卷插件设计 2026-11-13](DOSSIER_PLUGIN_DESIGN_2026-11-13.md) | dossier 插件的领域模型、规则+AI、去重、索引、迁移与验收设计 |
+| [案卷实施计划 2026-11-13](DOSSIER_IMPLEMENTATION_PLAN_2026-11-13.md) | M0–M5 分里程碑落地顺序、硬约束与退出条件 |
+| [案卷计划外问题登记](DOSSIER_ISSUES.md) | M0 落地时发现的偏差、计划自身不一致与已修缺陷 |
 
 ## 2026-09-23 证据归档
 

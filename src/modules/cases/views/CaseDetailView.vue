@@ -8,7 +8,8 @@ import { todayLocalISO } from '../../../shared/utils/date'
 import CaseFilesPanel from '../components/CaseFilesPanel.vue'
 import CasePersonsPanel from '../../persons/components/CasePersonsPanel.vue'
 import WhiteboardEntry from '../../whiteboard/components/WhiteboardEntry.vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
+import { confirmAction } from '../../../shared/composables/useConfirmAction'
 import {
   ArrowLeft, Edit, Calendar, Finished, Document,
   Folder, Collection, Clock, Warning, Check,
@@ -195,6 +196,19 @@ const taskStats = computed(() => {
   return { total, completed, pending, overdue }
 })
 
+/** 进度环的扇形角度。total 为 0 时给 0%（不是 100%：一个没有任务的案件
+    "推进率 100%" 比 "0%" 更容易让人误解）。 */
+const donutPercent = computed(() => {
+  if (!taskStats.value.total) return 0
+  return Math.round((taskStats.value.completed / taskStats.value.total) * 100)
+})
+
+/** 环的背景走内联 style：conic-gradient 的停止点是个运行时值，
+   没法用一个静态 class 表达。颜色部分仍然全部是 token，不掺 hex。 */
+const donutStyle = computed(() => ({
+  background: `conic-gradient(var(--c-primary) ${donutPercent.value}%, var(--gray-200) 0)`,
+}))
+
 const nextAction = computed(() => {
   return tasks.value.find(t => !t.completed && t.blocked === 0 && t.taskType === 'action') || null
 })
@@ -214,6 +228,16 @@ const sequentialCompletionRate = computed(() => {
 
 // 案件类型差异化指标
 const typeMetrics = ref(null)
+
+/** 后端 CaseTypeMetrics = { caseId, caseType, metrics: {...} }
+ *  （commands/cases.rs:282，bindings.ts:103）。五个指标值全在 .metrics 底下，
+ *  caseType 才是顶层字段。原来这里直接读 typeMetrics.onTimeRate，
+ *  于是卡片恒显示「按时完成率 — / 逾期项 0 / 阶段推进 0 次 / 顺序解锁 0/0」——
+ *  比不显示更糟：那是一张理直气壮告诉你"这个案件没有逾期项"的假报表。 */
+const metricsValues = computed(() => {
+  const m = typeMetrics.value?.metrics
+  return m && typeof m === 'object' ? m : {}
+})
 
 const metricsCaseType = computed(() => {
   const t = typeMetrics.value?.caseType || 'generic'
@@ -276,7 +300,17 @@ async function loadCase() {
   if (result.ok) {
     caseData.value = result.data
     goalInput.value = result.data.caseGoal || ''
-  }else {caseData.value=null;loadError.value=result.error || '案件不存在或无法读取'}
+    loadError.value = ''
+  } else {
+    // 刷新失败**不能**把已经渲染好的案件清空。
+    //
+    // case:updated 事件（别的视图或 AI 工具刚保存过）会走这里。
+    // 原来失败时无条件 `caseData.value = null`，于是每个 `v-if="caseData"`
+    // 的 pane 全部消失，只剩一条没有重试按钮的错误横幅——一次瞬时的
+    // 数据库锁 / IPC 超时就能把整个详情页打成白板。
+    // 首次加载时 caseData 本来就是 null，不赋值也一样，所以这里什么都不做。
+    loadError.value = result.error || '案件不存在或无法读取'
+  }
 }
 
 /** 开庭变更链（A1）：audit_events 里 hearing_updated 的 before/after/reason */
@@ -425,7 +459,9 @@ function openEditHearing(h) {
     contactInfo: h.contactInfo || '',
     actualStatus: h.actualStatus || '未开',
     lifecycleStatus: h.lifecycleStatus || (h.actualStatus==='已开'?'held':'scheduled'),
-    changeReason: '',
+    // 预填已有的通知/决定依据。原先恒为 ''，而保存时又会把这个空串原样提交，
+    // 后端据此把已记录的依据清空——用户既看不见自己正在覆盖什么，也无从恢复。
+    changeReason: h.changeReason || '',
   }
   showHearingDialog.value = true
 }
@@ -561,8 +597,10 @@ async function saveHearing() {
 }
 
 async function deleteHearing(h) {
-  try { await ElMessageBox.confirm('删除这条庭审记录？此操作不能撤销。', '确认删除', { type: 'warning' }) }
-  catch { return }
+  // 确认框没能打开要点出来：删庭审记录不可撤销，静默返回会让用户以为已经删了。
+  if (!await confirmAction('删除这条庭审记录？此操作不能撤销。', '确认删除', {
+    type: 'warning', failureHint: '删除确认未能打开，请重试',
+  })) return
   const res = await casyContext.cases.deleteHearing(h.id)
   if (res.ok) {
     ElMessage.success('庭审记录已删除')
@@ -692,7 +730,9 @@ onUnmounted(() => {
       </button>
     </div>
 
-    <el-alert v-if="loadError" :title="loadError" type="error" :closable="false" />
+    <el-alert v-if="loadError" :title="loadError" type="error" :closable="false">
+      <el-button text @click="loadCaseData">重试</el-button>
+    </el-alert>
     <el-alert v-if="sectionErrors.length" :title="`部分案件数据读取失败：${sectionErrors.join('；')}`" type="error" :closable="false"><el-button text @click="loadCaseData">重试</el-button></el-alert>
     <!-- ═══ 案件概要 Hero Card ═══ -->
     <div v-if="caseData" class="ui-row ui-row--top case-hero-card" style="gap:16px">
@@ -700,7 +740,10 @@ onUnmounted(() => {
         <h1 class="case-title">{{ caseData.caseName }}</h1>
         <div class="ui-row ui-row--wrap case-subtitle" style="gap:10px">
           <span v-if="caseData.caseNo" class="sub-item mono">{{ caseData.caseNo }}</span>
-          <span v-if="caseData.patentNo" class="sub-item mono">{{ caseData.patentNo }}</span>
+          <!-- Case 上没有 patentNo，只有 patentAppNo / patentName
+               （src/types/index.ts）。原来这里读一个不存在的字段，
+               专利号在标题副栏里永远不显示，而概览标签页里其实是有的。 -->
+          <span v-if="caseData.patentAppNo" class="sub-item mono">{{ caseData.patentAppNo }}</span>
           <span v-if="caseData.clientName" class="sub-item">客户：{{ caseData.clientName }}</span>
           <span v-if="caseData.court" class="sub-item">受理机构：{{ caseData.court }}</span>
         </div>
@@ -715,9 +758,13 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- 进度环 (5/8) -->
+      <!-- 进度环。
+           修前环形是写死的 65%：`background: conic-gradient(var(--c-primary) 65%, …)`，
+           而环正中间的数字是真实的 taskStats.completed/taskStats.total。
+           于是一个 0/8 的案件显示"空心环 + 0/8"，一个 8/8 的案件显示
+           "三分之二满的环 + 8/8"——用户第一眼读到的是环，环在说谎。 -->
       <div class="hero-donut-wrap">
-        <div class="ui-row donut-outer">
+        <div class="ui-row donut-outer" :style="donutStyle">
           <div class="donut-inner">
             <span class="donut-num">{{ taskStats.completed }}/{{ taskStats.total || 0 }}</span>
             <span class="donut-sub">推进率</span>
@@ -728,9 +775,12 @@ onUnmounted(() => {
 
     <!-- ═══ 下一步行动 Hero Card（原则一：顺序项目唯一入口） ═══ -->
     <div v-if="nextAction" class="ui-row next-card" style="gap:12px">
-      <div class="ui-row play" @click="openTaskEdit(nextAction)">
-        <el-icon :size="14" color="#FFFFFF"><CaretRight /></el-icon>
-      </div>
+      <!-- 修前是 <div @click>：顺序项目唯一入口的开始按钮键盘走不到。
+           #FFFFFF 是硬编码，但这颗图标压在 --c-primary 实底上，改用
+           --c-primary-contrast（三个暗色主题的主色不同，白字不一定够对比）。 -->
+      <button type="button" class="ui-row play" @click="openTaskEdit(nextAction)" aria-label="开始推进当前步骤">
+        <el-icon :size="14" :color="'var(--c-primary-contrast)'"><CaretRight /></el-icon>
+      </button>
       <div class="info">
         <div class="n">{{ nextAction.taskName }}</div>
         <div class="s">
@@ -743,6 +793,12 @@ onUnmounted(() => {
     </div>
 
     <!-- ═══ 详情 Tab 切换栏（C2：按 概览 / 进程 / 资料 / 关系 分组）═══ -->
+    <!-- 修前：整个 tab 栏和下面所有面板只被 caseData 门住的是顶部那张 Hero Card，
+         tab 区一个门闩都没有。loadCaseData 失败时 caseData 保持 null，
+         于是页面在"读取失败"横幅下面照常渲染一整套总览：任务统计 0/0/0/0、
+         关联案件 (0)、"暂无顺序项目步骤"——一张理直气壮的全员通过单，
+         而实际只是没读到。用户没有任何线索知道这些 0 不是真的 0。 -->
+    <template v-if="caseData">
     <div class="ui-row detail-tabs" style="gap:6px">
       <template v-for="group in tabGroups" :key="group.label">
         <span class="tab-group-label">{{ group.label }}</span>
@@ -805,25 +861,33 @@ onUnmounted(() => {
                 active: !task.completed && !task.blocked,
               }"
             >
-              <div class="ui-row seq-check" @click="toggleTaskComplete(task)">
+              <!-- 修前 <div @click>：勾选完成是这条路径上最常点的东西，键盘走不到。 -->
+              <button type="button" class="ui-row seq-check" @click="toggleTaskComplete(task)" :aria-label="task.completed ? '标记为未完成' : '标记为已完成'">
                 <el-icon v-if="task.completed" :size="12"><Check /></el-icon>
                 <el-icon v-else-if="task.blocked" :size="12"><Lock /></el-icon>
-              </div>
-              <div class="ui-col seq-content" style="gap:2px" @click="openTaskEdit(task)">
+              </button>
+              <!-- 修前 <div @click>：打开任务编辑器键盘走不到。 -->
+              <button type="button" class="ui-col seq-content" style="gap:2px" @click="openTaskEdit(task)">
                 <span class="seq-name">{{ task.taskName }}</span><span v-if="task.planDefined" class="seq-hint">{{ taskPlanLabel(task) }}</span>
                 <span v-if="task.blocked" class="seq-hint">等待前置步骤完成</span>
-              </div>
+              </button>
               <span v-if="task.completed" class="tag green">已完成</span>
               <span v-else-if="task.blocked" class="tag text-3">已锁定</span>
               <span v-else class="tag solid-blue">当前推进</span>
             </div>
           </div>
+          <!-- 修前：presets.tasks 自带 actionText='添加任务'，而这里没接 @action
+               （EmptyState.vue:14 自己写明"有 actionText 但没接 @action，按钮点了没反应"）
+               → 空态里摆着一颗点了什么都不发生的按钮。
+               文案也指错了地方：说"可在任务管理中…添加"，却把用户按向一颗死按钮。
+               现在直接送到本案的任务列表（?caseId= 会带上案件筛选）。 -->
           <EmptyState
             v-else
             type="tasks"
             compact
             title="暂无顺序项目步骤"
-            description="可在任务管理中为本案添加阶段步骤"
+            description="在任务管理里为本案添加阶段步骤，这里会按顺序列出"
+            @action="router.push({ name: 'tasks', query: { caseId } })"
           />
         </div>
 
@@ -837,22 +901,22 @@ onUnmounted(() => {
             </div>
             <div class="sep"></div>
             <div class="ui-grid task-stats-row" style="gap:8px">
-              <div class="ui-col stat-cell" style="gap:0" @click="router.push({ name: 'tasks', query: { caseId } })">
+              <button type="button" class="ui-col stat-cell" style="gap:0" aria-label="查看本案全部任务" @click="router.push({ name: 'tasks', query: { caseId } })">
                 <span class="num">{{ taskStats.total }}</span>
                 <span class="lbl">总计</span>
-              </div>
-              <div class="ui-col stat-cell" style="gap:0" @click="router.push({ name: 'tasks', query: { caseId } })">
+              </button>
+              <button type="button" class="ui-col stat-cell" style="gap:0" aria-label="查看本案待办任务" @click="router.push({ name: 'tasks', query: { caseId } })">
                 <span class="num">{{ taskStats.pending }}</span>
                 <span class="lbl">待办</span>
-              </div>
-              <div class="ui-col stat-cell" style="gap:0" @click="router.push({ name: 'tasks', query: { caseId } })">
+              </button>
+              <button type="button" class="ui-col stat-cell" style="gap:0" aria-label="查看本案已完成任务" @click="router.push({ name: 'tasks', query: { caseId } })">
                 <span class="num text-success">{{ taskStats.completed }}</span>
                 <span class="lbl">已完成</span>
-              </div>
-              <div class="ui-col stat-cell" style="gap:0" @click="router.push({ name: 'tasks', query: { caseId } })">
+              </button>
+              <button type="button" class="ui-col stat-cell" style="gap:0" aria-label="查看本案逾期任务" @click="router.push({ name: 'tasks', query: { caseId } })">
                 <span class="num" :class="{ 'text-danger': taskStats.overdue > 0 }">{{ taskStats.overdue }}</span>
                 <span class="lbl">逾期</span>
-              </div>
+              </button>
             </div>
           </div>
 
@@ -866,27 +930,27 @@ onUnmounted(() => {
               <template v-if="metricsCaseType === 'computational'">
                 <div class="m-row">
                   <span class="m-k">按时完成率</span>
-                  <span class="m-v">{{ percentText(typeMetrics.onTimeRate) }}</span>
+                  <span class="m-v">{{ percentText(metricsValues.onTimeRate) }}</span>
                 </div>
                 <div class="m-row">
                   <span class="m-k">逾期项</span>
-                  <span class="m-v text-danger">{{ typeMetrics.overdueCount ?? 0 }}</span>
+                  <span class="m-v text-danger">{{ metricsValues.overdueCount ?? 0 }}</span>
                 </div>
               </template>
               <template v-else-if="metricsCaseType === 'exploratory'">
                 <div class="m-row">
                   <span class="m-k">阶段推进</span>
-                  <span class="m-v">{{ typeMetrics.trackTransitions90d ?? 0 }} 次</span>
+                  <span class="m-v">{{ metricsValues.trackTransitions90d ?? 0 }} 次</span>
                 </div>
                 <div class="m-row">
                   <span class="m-k">顺序解锁</span>
-                  <span class="m-v">{{ typeMetrics.blockedResolved ?? 0 }}/{{ typeMetrics.blockedTotal ?? 0 }}</span>
+                  <span class="m-v">{{ metricsValues.blockedResolved ?? 0 }}/{{ metricsValues.blockedTotal ?? 0 }}</span>
                 </div>
               </template>
               <template v-else>
                 <div class="m-row">
                   <span class="m-k">总完成率</span>
-                  <span class="m-v">{{ percentText(typeMetrics.completionRate) }}</span>
+                  <span class="m-v">{{ percentText(metricsValues.completionRate) }}</span>
                 </div>
               </template>
             </div>
@@ -899,21 +963,26 @@ onUnmounted(() => {
             </div>
             <div class="sep"></div>
             <div class="ui-col resource-links" style="gap:6px">
-              <div class="ui-row res-item" @click="activeTab = 'files'" style="gap:10px">
+              <!-- 修前 <div @click>：切换 tab 的入口键盘走不到。 -->
+              <button type="button" class="ui-row res-item" @click="activeTab = 'files'" style="gap:10px">
                 <el-icon :size="16" class="res-ico blue"><Folder /></el-icon>
                 <span class="res-name">卷宗文件</span>
                 <span class="res-count">{{ files.length }}</span>
-              </div>
-              <div class="ui-row res-item" @click="router.push({ name: 'knowledge' })" style="gap:10px">
+              </button>
+              <button type="button" class="ui-row res-item" @click="router.push({ name: 'knowledge' })" style="gap:10px">
                 <el-icon :size="16" class="res-ico purple"><Collection /></el-icon>
                 <span class="res-name">关联知识</span>
                 <span class="res-count">{{ knowledge.length }}</span>
-              </div>
+              </button>
             </div>
           </div>
 
-          <!-- 关联案件快速跳转 -->
-          <div class="card" v-if="relatedCases.length > 0 || true">
+          <!-- 关联案件快速跳转。
+               这里原来写着 `v-if="relatedCases.length > 0 || true"` ——
+               一个永真的条件。卡片里除了列表还有"新建关联案 / 添加关联"两个
+               按钮，本来就应该常驻，所以直接把条件删掉，比留一个
+               自欺欺人的表达式清楚。 -->
+          <div class="card">
             <div class="ui-row ui-row--between ch">
               <span class="t">关联案件 ({{ relatedCases.length }})</span>
               <el-button link type="primary" size="small" :icon="Plus" @click="showRelatedWizard = true">新建关联案</el-button>
@@ -923,19 +992,31 @@ onUnmounted(() => {
             </div>
             <div class="sep"></div>
             <div class="related-cases-list">
-              <div 
-                v-for="rc in relatedCases" 
+              <!-- 修前这里引用了五个全仓库都不存在的 CSS 变量：
+                   var(--bg-hover) / var(--text-1) / rgba(var(--primary-rgb),.1) /
+                   var(--bg-card) / var(--text-3) / var(--border-light)。
+                   自定义属性在计算值阶段非法时，整个声明变成 unset——
+                   background 退回 transparent、color 退回 inherit、
+                   border 简写退回 `medium none`。用户看到的是三条没有底色、
+                   没有边框、和卡片背景糊成一片的纯文字行，只是恰好还能点。
+                   本文件别处用的都是 --c-* 那套（--c-bg-hover / --c-text /
+                   --c-bg-card / --c-text-secondary / --c-border-light），
+                   这里纯粹是抄错了命名空间。
+                   另外这行原来是 <div @click>：跳转到另一个案件是个导航动作，
+                   键盘走不到，改成 <button>。 -->
+              <button
+                v-for="rc in relatedCases"
                 :key="rc.relationId"
+                type="button"
                 class="related-case-item"
                 @click="router.push({name:'case-detail',params:{id:rc.caseId}})"
-                style="cursor: pointer; padding: 12px; margin-bottom: 8px; background: var(--bg-hover); border-radius: 6px; display: flex; flex-direction: column; gap: 4px;"
               >
-                <span style="font-size: 13px; font-weight: 500; color: var(--text-1);">{{ rc.caseName }}</span>
-                <div style="display: flex; gap: 8px; align-items: center;">
-                  <span class="tag sm" style="background: rgba(var(--primary-rgb), 0.1); color: var(--primary);">{{ rc.track }}</span>
-                  <span class="tag sm" style="background: var(--bg-card); color: var(--text-3); border: 1px solid var(--border-light);">{{ rc.relationType }}</span>
-                </div>
-              </div>
+                <span class="rc-name">{{ rc.caseName }}</span>
+                <span class="ui-row rc-tags">
+                  <span class="tag sm rc-track">{{ rc.track }}</span>
+                  <span class="tag sm rc-relation">{{ rc.relationType }}</span>
+                </span>
+              </button>
             </div>
           </div>
         </div>
@@ -944,7 +1025,15 @@ onUnmounted(() => {
 
     <!-- ═══ Tab 2: 程序期限与统筹 ═══ -->
     <div v-if="activeTab === 'tracks'" class="ui-col tab-pane" style="gap:14px">
-      <ProcedureBoard :case-id="String(caseId)" @open-case="router.push({name:'case-detail',params:{id:$event},query:{tab:'tracks'}})" />
+      <!-- @changed 必须接：ProcedureBoard 存了一条程序事件之后，
+           兄弟面板（时间轴 / 开庭列表）不重查就一直是保存前的数据，
+           要等整个视图重新挂载才更新。CaseListView.vue:1492 一直接着，
+           只有详情页漏了。 -->
+      <ProcedureBoard
+        :case-id="String(caseId)"
+        @changed="loadTimeline(); loadHearings()"
+        @open-case="router.push({name:'case-detail',params:{id:$event},query:{tab:'tracks'}})"
+      />
     </div>
 
     <!-- ═══ Tab 3: 案卷管理 ═══ -->
@@ -1070,7 +1159,9 @@ onUnmounted(() => {
                       <template v-if="reminderSummaryOf(h.id).cancelled"> · 已取消 {{ reminderSummaryOf(h.id).cancelled }}</template>
                       <template v-if="reminderSummaryOf(h.id).failed"> · 失败 {{ reminderSummaryOf(h.id).failed }}</template>
                     </span>
-                    <el-popover v-if="reminderSummaryOf(h.id).detail.length" placement="right" :width="280" trigger="hover">
+                    <!-- 修前 trigger="hover"：reference 是个能聚焦的 el-button，但聚焦从不展开
+     气泡——键盘用户永远读不到"提醒明细"，而那正是判断"提醒到底发没发"的唯一地方。 -->
+                    <el-popover v-if="reminderSummaryOf(h.id).detail.length" placement="right" :width="280" trigger="hover focus">
                       <template #reference><el-button text size="small">明细</el-button></template>
                       <ol class="reminder-detail">
                         <li v-for="(line, index) in reminderSummaryOf(h.id).detail" :key="index">{{ line }}</li>
@@ -1102,12 +1193,33 @@ onUnmounted(() => {
             </tbody>
           </table>
         </div>
+        <!-- 筛完是空 和 本来就是空，说的是两件不同的事。
+             原来是同一个 v-else：筛选把所有开庭都排除掉时，正文会叫用户
+             "点击右上角添加开庭"——让他去录一条他已经录过的数据，
+             而表头上其实写着"筛选出 0 次"。
+             修前这里的条件是 `filteredHearings.length && hearings.length`，
+             和上面表格的 v-if 一模一样，于是两头都不对：
+             · 筛出结果时，表格和"没有符合当前筛选的开庭"**同时**渲染（上下摞着）；
+             · 筛出 0 条时两个 v-if 都不成立、v-else-if 也不成立 → 卡片正文全空，
+               没有表、没有空态、没有任何一句话。 -->
         <EmptyState
-          v-else
+          v-if="!filteredHearings.length && hearings.length"
+          type="search"
+          compact
+          title="没有符合当前筛选的开庭"
+          description="调整上方筛选条件，或清空筛选查看全部开庭"
+        />
+        <!-- 修前：presets.calendar 的 actionText 是"添加日程"，而这是一个**开庭**
+             列表；按钮没接 @action，点了什么都不发生。文案还把用户指向
+             "右上角按钮"，等于让空态里的主按钮去描述别人的功能。
+             现在按钮直接开新增开庭弹窗，文案也跟着改。 -->
+        <EmptyState
+          v-else-if="!hearings.length"
           type="calendar"
           compact
           title="暂无开庭排期"
-          description="点击右上角「添加开庭/口审」录入庭审信息"
+          description="录入庭审/口审的时间、法庭与合议庭，期限引擎会按它排提醒"
+          @action="openAddHearing"
         />
       </div>
     </div>
@@ -1188,12 +1300,15 @@ onUnmounted(() => {
             </tbody>
           </table>
         </div>
+        <!-- 修前：同样是一颗没接 @action 的"添加任务"死按钮。现在打开新建待办弹窗，
+             与右上角那颗主按钮做同一件事。 -->
         <EmptyState
           v-else
           type="tasks"
           compact
           title="本案暂无关联任务"
-          description="点击右上角「添加任务」创建办案待办"
+          description="把本案的下一步拆成待办，期限与进度会跟着一起算"
+          @action="addNewTask"
         />
       </div>
     </div>
@@ -1201,6 +1316,16 @@ onUnmounted(() => {
     <div v-if="activeTab === 'fields'" class="ui-col tab-pane" style="gap:14px">
       <CaseAttributes v-if="caseData" :case-data="caseData" @saved="loadCase" />
       <CaseSourceRecords :case-id="String(caseId)" />
+    </div>
+    </template>
+
+    <!-- caseData 读不到时（上面的模板整块不渲染），这里给一句人能行动的话。
+         原来这种情况下 tab 栏和所有面板照常渲染，用户看到的是一堆 0，
+         分不清"这个案件真的是空的"和"根本没读上来"。 -->
+    <div v-else-if="!loading" class="card ui-col" style="gap:8px;align-items:flex-start">
+      <span class="t">案件内容读取失败</span>
+      <span class="s">上面的错误说明写了原因。可以点「重试」再读一次，或先返回列表换一个案件。</span>
+      <button class="btn-sm primary" @click="loadCaseData">重试</button>
     </div>
 
     <!-- 庭审排期新增/编辑弹窗 -->
@@ -1378,12 +1503,19 @@ onUnmounted(() => {
 .next-card .play {
   width: 32px;
   height: 32px;
+  padding: 0;
+  border: none;
   border-radius: 50%;
   background: var(--c-primary);
   justify-content: center;
   flex-shrink: 0;
   cursor: pointer;
+  /* 修前没有任何 transition / :active：这是"顺序项目唯一入口"的开始按钮，
+     按下去屏幕上什么变化都没有。 */
+  transition: transform var(--motion-fast) var(--ease-spring), box-shadow var(--motion-fast) var(--ease-out);
 }
+.next-card .play:active { transform: scale(0.9); }
+.next-card .play:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--focus-ring); }
 
 .next-card .info {
   flex: 1;
@@ -1417,12 +1549,17 @@ onUnmounted(() => {
   cursor: pointer;
   border-bottom: 2px solid transparent;
   margin-bottom: -1px;
-  transition: all var(--motion-fast) var(--ease-out);
+  /* 修前 transition: all + 没有 :active。tab 是整页点得最频的控件之一，
+     all 会把 font-weight 一起插值（weight 不可插值，浏览器每帧跳字）；
+     补 :active 让"按下去"有反馈。 */
+  transition: color var(--motion-fast) var(--ease-out), border-bottom-color var(--motion-fast) var(--ease-out);
 }
 
 .dtab:hover {
   color: var(--c-text);
 }
+
+.dtab:active { transform: translateY(1px); }
 
 .dtab.active {
   color: var(--c-primary);
@@ -1485,13 +1622,19 @@ onUnmounted(() => {
   color: var(--c-text-secondary);
 }
 
+/* 修前 .btn-text 一个 transition 都没有（同文件的 .btn-back / .res-item /
+   .stat-cell 都有），而它散落在编辑/保存这类"点完要等结果"的地方——
+   鼠标移上去颜色瞬闪，看起来像页面抖了一下。 */
 .btn-text {
   background: transparent;
   border: none;
   font-size: 11px;
   color: var(--c-primary);
   cursor: pointer;
+  transition: color var(--motion-fast) var(--ease-out), opacity var(--motion-fast) var(--ease-out);
 }
+.btn-text:hover { color: var(--c-primary-hover, var(--c-primary)); opacity: .85; }
+.btn-text:active { opacity: .7; }
 
 .goal-text {
   font-size: 12.5px;
@@ -1499,6 +1642,9 @@ onUnmounted(() => {
   line-height: 1.5;
 }
 
+/* 修前 `background: #fff` 且没有 color：暗色三主题下 body 的
+   var(--c-text) 是 #F5F7FA / #EEE8D5，等于在纯白输入框里写白字——
+   用户根本看不见自己打进去的办案目标。 */
 .goal-input {
   width: 100%;
   padding: 6px 8px;
@@ -1506,7 +1652,13 @@ onUnmounted(() => {
   border-radius: var(--c-radius);
   font-size: 12px;
   outline: none;
-  background: #fff;
+  background: var(--c-surface);
+  color: var(--c-text);
+  transition: border-color var(--motion-fast) var(--ease-out), box-shadow var(--motion-fast) var(--ease-out);
+}
+.goal-input:focus {
+  border-color: var(--c-primary);
+  box-shadow: 0 0 0 2px var(--focus-ring);
 }
 
 .goal-ops {
@@ -1523,7 +1675,9 @@ onUnmounted(() => {
   border: 1px solid var(--c-border-light);
   border-radius: var(--c-radius);
   background: var(--c-surface);
-  transition: all var(--motion-fast) var(--ease-out);
+  /* 修前 transition: all —— .seq-item 上有 padding/border-radius/opacity，
+     all 会把它们一起插值，状态切换时整张卡会"抖"一下尺寸。 */
+  transition: border-color var(--motion-fast) var(--ease-out), background var(--motion-fast) var(--ease-out);
 }
 
 .seq-item.active {
@@ -1535,26 +1689,44 @@ onUnmounted(() => {
   opacity: 0.65;
 }
 
+/* 下面几颗原先是 <div @click>，本轮改成了 <button type="button">（键盘可达），
+   所以要把浏览器默认按钮外观抹掉，否则会出现按钮底框和聚焦外框。 */
 .seq-check {
   width: 18px;
   height: 18px;
+  padding: 0;
   border-radius: 50%;
   border: 1.5px solid var(--gray-300);
+  background: transparent;
   justify-content: center;
   cursor: pointer;
   flex-shrink: 0;
+  color: var(--c-success-contrast);
+  transition: background var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out);
 }
+.seq-check:active { transform: scale(0.88); }
+.seq-check:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--focus-ring); }
 
 .seq-item.done .seq-check {
   background: var(--c-success);
   border-color: var(--c-success);
-  color: #fff;
+  color: var(--c-success-contrast);
 }
 
 .seq-content {
   flex: 1;
+  padding: 0;
+  border: none;
+  background: transparent;
+  text-align: left;
   cursor: pointer;
   min-width: 0;
+  color: inherit;
+}
+.seq-content:focus-visible {
+  outline: none;
+  border-radius: var(--c-radius);
+  box-shadow: 0 0 0 2px var(--focus-ring);
 }
 
 .seq-name {
@@ -1573,17 +1745,33 @@ onUnmounted(() => {
   grid-template-columns: repeat(4, 1fr);
 }
 
+/* 这四个格子是可点的（跳到任务页按案件筛选），所以必须是 <button> 而不是 <div>：
+   原来是 div + @click，键盘和读屏软件完全到不了。改成 button 之后要把浏览器
+   默认按钮样式清掉，并把 focus-visible 补上（全局那条只对可聚焦元素生效）。 */
 .stat-cell {
   align-items: center;
   padding: 8px;
   background: var(--gray-50);
+  border: 0;
   border-radius: var(--c-radius);
+  font: inherit;
+  color: var(--c-text);
+  text-align: center;
   cursor: pointer;
-  transition: background var(--motion-fast) var(--ease-out);
+  transition: background var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out);
 }
 
 .stat-cell:hover {
   background: var(--c-bg-hover);
+}
+
+.stat-cell:active {
+  transform: scale(0.98);
+}
+
+.stat-cell:focus-visible {
+  outline: 2px solid var(--c-primary);
+  outline-offset: 2px;
 }
 
 .stat-cell .num {
@@ -1620,6 +1808,10 @@ onUnmounted(() => {
 
 .res-item {
   padding: 8px 10px;
+  border: none;
+  background: transparent;
+  text-align: left;
+  color: inherit;
   border-radius: var(--c-radius);
   cursor: pointer;
   transition: background var(--motion-fast) var(--ease-out);
@@ -1627,6 +1819,11 @@ onUnmounted(() => {
 
 .res-item:hover {
   background: var(--c-bg-hover);
+}
+.res-item:active { transform: scale(0.995); }
+.res-item:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--focus-ring);
 }
 
 .res-name {
@@ -1643,6 +1840,82 @@ onUnmounted(() => {
 
 .res-ico.blue { color: var(--c-primary); }
 .res-ico.purple { color: var(--c-info); }
+
+/* ── 关联案件快速跳转 ──────────────────────────────────────── */
+/* 补漏：.related-cases-list / .resource-links / .metrics-list / .vstack /
+   .row-ops / .empty-hint 这几个类在模板里挂了一路，但一个规则都没有。
+   前三个只是"有个类名没样式"（flex 的 gap 都在行内 style 里补了，暂时不出错）；
+   .row-ops 是开庭表和任务表里那排操作按钮的容器——**完全没有定义**，
+   于是按钮之间没有间距、也不参与 flex 对齐，看起来像粘在一起。 */
+.related-cases-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.related-case-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--c-radius);
+  background: var(--c-bg-hover);
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    transform var(--motion-fast) var(--ease-out);
+}
+.related-case-item:hover {
+  background: var(--c-bg-subtle);
+  border-color: var(--c-border);
+}
+.related-case-item:active { transform: scale(0.99); }
+.related-case-item:focus-visible {
+  outline: none;
+  border-color: var(--c-primary);
+  box-shadow: 0 0 0 2px var(--focus-ring);
+}
+
+.rc-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--c-text);
+}
+
+.rc-tags { gap: 6px; }
+
+.rc-track {
+  background: var(--c-primary-light);
+  color: var(--c-primary);
+}
+
+.rc-relation {
+  background: var(--c-bg-card);
+  color: var(--c-text-secondary);
+  border: 1px solid var(--c-border-light);
+}
+
+.row-ops {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 补漏：开庭表和任务表里用了几个 Tailwind 命名的工具类
+   （.font-mono / .text-primary / .font-semibold / .text-xs / .text-text-muted），
+   本项目没有 Tailwind，这些类一个都没定义过——开庭日期本该等宽加粗主色，
+   实际渲染成普通正文。值全部走既有 token。
+   （命名不统一这件事留到模块 11 的共享工具类收敛时再改，这里先让样式生效。） */
+.font-mono { font-family: var(--font-mono); }
+.text-primary { color: var(--c-primary); }
+.font-semibold { font-weight: 600; }
+.text-xs { font-size: 11px; }
+.text-text-muted { color: var(--c-text-muted); }
 
 /* ── 程序期限与统筹 ──────────────────────────────────────────────── */
 .tracks-container {
@@ -1774,6 +2047,41 @@ onUnmounted(() => {
   color: var(--c-text-secondary);
 }
 
+/* 补漏：模板里 (.t-head) 实际渲染的是 .t-title / .t-author / .t-desc，
+   但本地样式块只定义了 .t-date/.t-track/.t-dot/.t-body/.t-summary/.t-detail
+   ——后两个从来没有元素用。结果整条动态没有任何排版层级：标题不加粗、
+   作者不弱化、描述不缩小，三条信息一样重，一条动态轨迹读起来像一堵字墙。
+   min-width:0 + ellipsis：标题栏是 flex 行，长标题会把 .t-author 挤出行外。 */
+.t-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.t-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--c-text);
+}
+
+.t-author {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--c-text-muted);
+}
+
+.t-desc {
+  font-size: 11.5px;
+  color: var(--c-text-secondary);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
 /* ── 药丸标签 ──────────────────────────────────────────────── */
 .tag {
   display: inline-flex;
@@ -1791,8 +2099,17 @@ onUnmounted(() => {
 .tag.green { background: var(--c-success-light); color: var(--c-success); }
 .tag.amber { background: var(--c-warning-light); color: var(--c-warning); }
 .tag.red { background: var(--c-danger-light); color: var(--c-danger); }
-.tag.solid-blue { background: var(--c-primary); color: #fff; }
+.tag.solid-blue { background: var(--c-primary); color: var(--c-primary-contrast); }
 .tag.text-3 { background: var(--gray-100); color: var(--c-text-secondary); }
+/* 补漏：`smartTags`（:177/:180）推的 'tag gradient-purple' / 'tag gradient-red'
+   两个类此前在全仓库没有任何定义，于是"多轨并行 / 民刑交织"两颗药丸只剩 .tag
+   的底子——一个没有底色也没有字色的空心圆角框。
+   直接复用 .tag.purple / .tag.red 的语义 token：不搞真渐变，
+   渐变里必然要写 hex，而那正是暗色主题下必瞎的那一类。 */
+.tag.gradient-purple { background: var(--c-info-light); color: var(--c-info); }
+.tag.gradient-red { background: var(--c-danger-light); color: var(--c-danger); }
+/* `.tag.sm` 同样没有定义过。关联案件卡里两颗小药丸用的是它。 */
+.tag.sm { height: 16px; padding: 0 6px; font-size: 9.5px; }
 
 .btn-sm {
   display: inline-flex;
@@ -1808,7 +2125,9 @@ onUnmounted(() => {
   background: var(--c-surface);
   color: var(--c-text-regular);
   font-family: inherit;
-  transition: all var(--motion-fast) var(--ease-out);
+  /* 修前 transition: all + 没有 :active。all 会把 height/padding/border-radius
+     一起插值；这颗按钮在开庭表、任务表、Hero 卡里到处都是，是全页最密的控件。 */
+  transition: background var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out), transform var(--motion-fast) var(--ease-out);
 }
 
 .btn-sm:hover {
@@ -1816,15 +2135,19 @@ onUnmounted(() => {
   color: var(--c-text);
 }
 
+.btn-sm:active { transform: translateY(1px); }
+
 .btn-sm.primary {
   background: var(--c-primary);
-  color: #fff;
+  color: var(--c-primary-contrast);
   border-color: transparent;
 }
 
 .btn-sm.primary:hover {
   background: var(--c-primary-hover);
 }
+
+.btn-sm.primary:active { transform: translateY(1px); }
 
 .text-danger { color: var(--c-danger) !important; }
 .text-success { color: var(--c-success) !important; }

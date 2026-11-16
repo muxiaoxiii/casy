@@ -104,9 +104,21 @@ button { touch-action: manipulation; }
 }
 
 /* Hover-revealed actions remain reachable by keyboard and on touch screens. */
-.content-scroll :is(.person-card, .draft-item, .task-card, .file-card, .area-row, .whiteboard-entry__row):focus-within :is(.card-actions, .draft-delete, .task-actions, .row-actions, .f-ops, .area-actions, .whiteboard-entry__arrow) { opacity: 1; }
+/* 修前这份名单里有两处问题：
+   · .area-actions 是**死选择器**——全仓没有任何元素带这个类
+     （AreasDialog 用的是 .row-actions，它已经通过 .area-row 父级覆盖到了）；
+   · 漏了 BacklinksPanel 的 .backlink-item / .bl-delete，那是机器枚举全仓
+     9 条 hover 显现规则后唯一没有被任一全局名单或组件内 :focus-within
+     覆盖的一条，键盘和触屏用户看不见那枚"取消关联"。 */
+.content-scroll :is(.person-card, .draft-item, .task-card, .file-card, .area-row, .whiteboard-entry__row, .backlink-item):focus-within :is(.card-actions, .draft-delete, .task-actions, .row-actions, .f-ops, .whiteboard-entry__arrow, .bl-delete) { opacity: 1; }
+/* NotificationBell 的"处理掉"原来也靠 :hover 显现，但通知铃铛在顶栏、
+   不在 .content-scroll 里，这两条全局兜底都匹配不到它 —— 触屏上那枚按钮
+   永久不可见。它自己那份 :focus-within 补在组件内，这里的 hover:none
+   名单也把它加进去（不依赖 .content-scroll 前缀）。 */
+.nc-item:focus-within .nc-item-dismiss { opacity: 1; }
 @media (hover: none) {
-  .content-scroll :is(.card-actions, .draft-delete, .task-actions, .row-actions, .f-ops, .area-actions, .whiteboard-entry__arrow) { opacity: 1; }
+  .content-scroll :is(.card-actions, .draft-delete, .task-actions, .row-actions, .f-ops, .whiteboard-entry__arrow),
+  .nc-item .nc-item-dismiss { opacity: 1; }
 }
 /* Tall forms scroll inside the dialog so footer actions stay reachable. */
 .el-dialog { max-height: calc(100dvh - 32px); display: flex; flex-direction: column; }

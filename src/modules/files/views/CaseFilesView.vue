@@ -16,6 +16,7 @@ import DocumentSourceViewer from '../components/DocumentSourceViewer.vue'
 import BacklinksPanel from '../../knowledge/components/BacklinksPanel.vue'
 import ListToolbar from '../../../shared/components/ListToolbar.vue'
 import ViewSchemePicker from '../../../shared/components/ViewSchemePicker.vue'
+import { confirmAction, promptAction } from '../../../shared/composables/useConfirmAction'
 
 const route = useRoute()
 const router = useRouter()
@@ -73,6 +74,29 @@ let loadRevision = 0
 let lastIdlePoll = 0
 let disposed = false
 
+/**
+ * 忙碌标志的 try/finally 包装。
+ *
+ * 这个视图里每一个异步操作都是 `flag = true; await ...; flag = false` 的写法，
+ * 没有一处 try/finally。`tauriCallSafe` 正常不抛，但只要有一处抛了
+ * （IPC 桥接层反序列化失败、mock 回退里的意外、`Promise.all` 里某一个 reject），
+ * 对应的标志就**永真**：
+ *   - `mutating` 永真 → 视图里每一个写操作开头都有 `if (mutating.value) return`，
+ *     于是整个卷宗的增删改移全部永久锁死，只能刷新页面；
+ *   - `filesLoading` 永真 → 列表永久骨架，空态永远不出现；
+ *   - `uploading` / `metaSaving` / `batchOcrBusy` 永真 → 对应按钮永久转圈并禁用。
+ * 用这个助手把"置位—执行—复位"收成一处，抛错也一定复位。
+ */
+async function withBusy(flag, run) {
+  if (flag.value) return
+  flag.value = true
+  try {
+    return await run()
+  } finally {
+    flag.value = false
+  }
+}
+
 function selectFile(file) {
   selectedFile.value = file
   if (window.matchMedia('(max-width: 1120px)').matches) {
@@ -92,6 +116,7 @@ const ocrTextContent = ref('')
 const ocrTextTitle = ref('')
 const documentJobs = ref({})
 const documentEngine = ref(null)
+const engineBusy = ref(false)
 let documentPollTimer = null
 
 const OCR_BADGES = {
@@ -161,25 +186,34 @@ const jobVersions = ref([])
 const versionBusy = ref(false)
 
 async function loadJobVersions(fileId) {
-  const jobs = await tauriCall('list_case_document_jobs', { caseId: caseId.value }, { silent: true })
+  // 必须是 per-file 的 list_document_jobs。原来用的是
+  // list_case_document_jobs——它的 SQL 里写着
+  // `j.rowid=(SELECT max(newer.rowid) ... WHERE newer.file_id=j.file_id)`，
+  // **每个文件只保留 rowid 最大的那一行**。于是 filter 之后最多一条，
+  // 模板上的 `v-if="jobVersions.length > 1"` 永远为假：O5 的校订版本链
+  // 和"回退到此版"按钮从来就渲染不出来，用户无法切回早先的 OCR 版本。
+  const jobs = await tauriCall('list_document_jobs', { fileId }, { silent: true })
   if (!Array.isArray(jobs)) { jobVersions.value = []; return }
   jobVersions.value = jobs
-    .filter((job) => job.fileId === fileId)
     .slice()
+    // 与后端解析"当前生效版本"的口径一致：pinned 优先，然后 rowid 倒序。
+    // 后端（page_index / retrieval / workspace_sync / document_intelligence）
+    // 一律用 `ORDER BY pinned DESC, rowid DESC`，前端排序必须跟同一个规则，
+    // 否则"当前生效"标记会挂在另一条上。
     .sort((a, b) => Number(b.pinned ? 1 : 0) - Number(a.pinned ? 1 : 0) || String(b.createdAt || '').localeCompare(String(a.createdAt || '')))
 }
 
 async function pinVersion(job) {
   const file = selectedFile.value
-  if (!file || versionBusy.value) return
-  versionBusy.value = true
-  const result = await casyContext.files.pinDocumentJob(file.id, job.id)
-  versionBusy.value = false
-  if (!result.ok) { ElMessage.error(result.error || '切换版本失败'); return }
-  ElMessage.success(job.pinned ? '已回到该版本' : '已切换到该版本，检索索引将随之更新')
-  await loadJobVersions(file.id)
-  await loadDocumentJobs()
-  await loadOcrStates()
+  if (!file) return
+  await withBusy(versionBusy, async () => {
+    const result = await casyContext.files.pinDocumentJob(file.id, job.id)
+    if (!result.ok) { ElMessage.error(result.error || '切换版本失败'); return }
+    ElMessage.success(job.pinned ? '已回到该版本' : '已切换到该版本，检索索引将随之更新')
+    await loadJobVersions(file.id)
+    await loadDocumentJobs()
+    await loadOcrStates()
+  })
 }
 
 async function loadDocumentJobs() {
@@ -193,17 +227,42 @@ async function loadDocumentEngine() {
   documentEngine.value = await tauriCall('get_document_engine_status', {}, { silent: true })
 }
 
+// 引擎状态原来是 onMounted 时的一次性快照：本视图没有 keep-alive，
+// 正常"去设置里配好再回来"会重新挂载、重新探测；但用户在另一个窗口里
+// 把远端 Myna 拉起来、或在本页直接改完配置时，这一屏仍然显示"引擎未就绪"，
+// 且没有任何办法重新探测。补一个显式的"重新检测"。
+async function refreshEngine() {
+  await withBusy(engineBusy, loadDocumentEngine)
+}
+
 async function loadOcrStates() {
   if (!caseId.value) return
   const target = caseId.value
   const data = await tauriCall('list_case_ocr_states', { caseId: target }, { silent: true })
   if (disposed || target !== caseId.value || !Array.isArray(data)) return
   const map = {}
-  for (const item of data) map[item.fileId] = { status: item.ocrStatus, hasText: item.hasText }
+  for (const item of data) {
+    // indexStatus 必须一起带回来。后端 FileOcrStateDto 一直发这个字段
+    // （smart_rules.rs:394，rename_all 之后线上名就是 indexStatus），
+    // 但原来这里只取 ocrStatus / hasText，于是 indexBadge() 读到的
+    // state.indexStatus 恒为 undefined → status 退成 'pending' →
+    // `if (status === 'completed') return null` 那道提前返回永远不成立。
+    // 后果：每一个识别完成的文件都挂一枚"待索引"徽章（哪怕已经可检索），
+    // 而"已索引"/"索引失败"两种状态永远显示不出来——O2 的
+    // "索引失败可重新处理"提示也跟着失效。
+    map[item.fileId] = {
+      status: item.ocrStatus,
+      indexStatus: item.indexStatus,
+      hasText: item.hasText,
+    }
+  }
   ocrStates.value = map
 }
 
 async function ocrNow(file) {
+  // ocrBusy 是 fileId → boolean 的字典，不是单个 ref，用不了 withBusy；
+  // 但 try/finally 本来就写对了，缺的只是 catch——补上。
+  if (ocrBusy.value[file.id]) return
   ocrBusy.value = { ...ocrBusy.value, [file.id]: true }
   try {
     const result = await tauriCallSafe('queue_document_processing', { fileId: file.id })
@@ -211,6 +270,8 @@ async function ocrNow(file) {
     else ElMessage.success(result.data.status === 'completed' ? '已复用识别结果' : '已加入本地文档处理队列')
     await loadDocumentJobs()
     await loadOcrStates()
+  } catch (e) {
+    ElMessage.error(e instanceof Error && e.message ? e.message : '无法创建文档处理任务')
   } finally {
     ocrBusy.value = { ...ocrBusy.value, [file.id]: false }
   }
@@ -219,35 +280,35 @@ async function ocrNow(file) {
 /** 批量入队 OCR（O3 + X3：逐项成败明细，不用一次 toast 糊过去） */
 async function batchOcr() {
   const ids = selectedIds.value
-  if (!ids.length || batchOcrBusy.value) return
-  batchOcrBusy.value = true
-  const succeeded = []
-  const failed = []
-  for (const id of ids) {
-    const file = filteredFiles.value.find((item) => item.id === id)
-    // 只对可识别类型入队；文本类与已删除的直接记为跳过原因
-    if (!file || !isOcrCandidateFile(file)) {
-      failed.push({ name: file?.fileName || id.slice(0, 8), error: '不是可识别类型' })
-      continue
+  if (!ids.length || batchOcrBusy.value || mutating.value) return
+  await withBusy(batchOcrBusy, async () => {
+    const succeeded = []
+    const failed = []
+    for (const id of ids) {
+      const file = filteredFiles.value.find((item) => item.id === id)
+      // 只对可识别类型入队；文本类与已删除的直接记为跳过原因
+      if (!file || !isOcrCandidateFile(file)) {
+        failed.push({ name: file?.fileName || id.slice(0, 8), error: '不是可识别类型' })
+        continue
+      }
+      const result = await tauriCallSafe('queue_document_processing', { fileId: id })
+      if (result.ok) succeeded.push(file.fileName)
+      else failed.push({ name: file.fileName, error: result.error || '入队失败' })
     }
-    const result = await tauriCallSafe('queue_document_processing', { fileId: id })
-    if (result.ok) succeeded.push(file.fileName)
-    else failed.push({ name: file.fileName, error: result.error || '入队失败' })
-  }
-  batchOcrBusy.value = false
-  await loadDocumentJobs()
-  await loadOcrStates()
-  if (!failed.length) {
-    ElMessage.success(`已加入识别队列 ${succeeded.length} 项`)
+    await loadDocumentJobs()
+    await loadOcrStates()
+    if (!failed.length) {
+      ElMessage.success(`已加入识别队列 ${succeeded.length} 项`)
+      selectedIds.value = []
+      return
+    }
+    await ElMessageBox.alert(
+      `成功 ${succeeded.length} 项，失败 ${failed.length} 项：\n${failed.map((item) => `· ${item.name}：${item.error}`).join('\n')}`,
+      '批量识别结果',
+      { confirmButtonText: '知道了', type: 'warning', customClass: 'batch-result-dialog' },
+    )
     selectedIds.value = []
-    return
-  }
-  ElMessageBox.alert(
-    `成功 ${succeeded.length} 项，失败 ${failed.length} 项：\n${failed.map((item) => `· ${item.name}：${item.error}`).join('\n')}`,
-    '批量识别结果',
-    { confirmButtonText: '知道了', type: 'warning', customClass: 'batch-result-dialog' },
-  )
-  selectedIds.value = []
+  })
 }
 
 /** K2：把卷宗文件沉淀为知识条目（带原件出处，而不是一段无主文字） */
@@ -283,7 +344,7 @@ async function saveFileAsKnowledge(file) {
   try {
     // 有 OCR 正文则摘录前 1500 字，否则只留出处说明
     let excerpt = ''
-    const text = await tauriCallSafe('get_file_ocr_text', { fileId: file.id }, { silent: true })
+    const text = await tauriCallSafe('get_file_ocr_text', { fileId: file.id })
     if (text.ok && text.data) excerpt = String(text.data).replace(/\s+\n/g, '\n').trim().slice(0, 1500)
     const citation = [
       `> 出处：${file.fileName}`,
@@ -310,6 +371,16 @@ async function saveFileAsKnowledge(file) {
   }
 }
 
+async function openMarkdownBackup(file) {
+  const path = documentJobs.value[file.id]?.markdownPath
+  if (!path) return
+  // 原来模板里直接写 `@click="casyContext.files.openDefault(...)"`，
+  // Promise 的结果被整个丢掉：系统没有关联程序 / 权限被拒时
+  // 点下去什么都不发生，也没有任何提示。
+  const result = await casyContext.files.openDefault(path)
+  if (!result.ok) ElMessage.error(result.error || '无法打开 Markdown 备份')
+}
+
 async function openSearchablePdf(file) {
   const path = documentJobs.value[file.id]?.searchablePdfPath
   if (!path) return
@@ -321,8 +392,11 @@ async function retryDocument(file) {
   const job = documentJobs.value[file.id]
   if (!job) return ocrNow(file)
   if (job.status === 'completed') {
-    try { await ElMessageBox.confirm('使用当前引擎重新识别并建立新版本。旧结果保留；新识别不会自动继承旧版的手工校订。', '重新识别', { confirmButtonText: '生成新版本', cancelButtonText: '取消' }) }
-    catch { return }
+    // 重新识别会建新版本，确认框没能打开要点出来，否则按钮看着没反应。
+    if (!await confirmAction('使用当前引擎重新识别并建立新版本。旧结果保留；新识别不会自动继承旧版的手工校订。', '重新识别', {
+      confirmButtonText: '生成新版本', cancelButtonText: '取消',
+      failureHint: '重新识别确认未能打开，请重试',
+    })) return
   }
   const result = await tauriCallSafe('retry_document_job', { jobId: job.id })
   if (!result.ok) ElMessage.error(result.error || '重试失败')
@@ -342,9 +416,16 @@ async function cancelDocument(file) {
 }
 
 async function viewOcrText(file) {
-  const text = await tauriCall('get_file_ocr_text', { fileId: file.id })
-  if (text === null) return
-  ocrTextContent.value = text || '（该文件暂无 OCR 文本）'
+  // get_file_ocr_text 的后端签名是 Result<Option<String>, String>：后端明确说
+  // "这个文件没有 OCR 文本"（Ok(None)）和"读失败"（Err）是两回事。原来用
+  // tauriCall + `if (text === null) return`，两种情形都塌成 null——
+  // Ok(None) 时对话框根本不打开、也没有任何提示（下面那句
+  // '（该文件暂无 OCR 文本）' 是死代码），Err 时只有 tauriCall 内部弹的
+  // 一句 `get_file_ocr_text 失败`。改成与本文件其余命令一致的
+  // tauriCallSafe + !result.ok 分支，两种情形各自有明确反馈。
+  const result = await tauriCallSafe('get_file_ocr_text', { fileId: file.id })
+  if (!result.ok) { ElMessage.error(result.error || '读取 OCR 文本失败'); return }
+  ocrTextContent.value = result.data || '（该文件暂无 OCR 文本）'
   ocrTextTitle.value = file.fileName
   ocrTextDialog.value = true
 }
@@ -366,21 +447,21 @@ const currentCategory = computed(() =>
 
 async function loadCase() {
   if (!caseId.value) return
-  loading.value = true
   const target = caseId.value
-  const result = await casesStore.loadCase(target)
-  if (disposed || target !== caseId.value) return
-  if (result.ok) { caseData.value = result.data; caseError.value = '' }
-  // 案件头加载失败（审查 N10）：此前静默留空，改为与卷宗错误并列展示在同一错误条上
-  else caseError.value = result.error || '案件加载失败'
-  loading.value = false
+  await withBusy(loading, async () => {
+    const result = await casesStore.loadCase(target)
+    if (disposed || target !== caseId.value) return
+    if (result.ok) { caseData.value = result.data; caseError.value = '' }
+    // 案件头加载失败（审查 N10）：此前静默留空，改为与卷宗错误并列展示在同一错误条上
+    else caseError.value = result.error || '案件加载失败'
+  })
 }
 
 async function loadFiles() {
   if (!caseId.value) return
   const target = caseId.value
   const revision = ++loadRevision
-  filesLoading.value = true
+  await withBusy(filesLoading, async () => {
   const [result, removed, dirs] = await Promise.all([
     casyContext.files.list(target), casyContext.files.removed(target), casyContext.files.listCaseDirs(target),
   ])
@@ -414,7 +495,7 @@ async function loadFiles() {
     loadOcrStates()
     loadDocumentJobs()
   }
-  filesLoading.value = false
+  })
 }
 
 async function uploadFile() {
@@ -422,67 +503,81 @@ async function uploadFile() {
   const target = caseId.value
   const dir = selectedDir.value === '__all__' ? null : selectedDir.value
   const category = activeCategory.value === 'all' ? 'other' : activeCategory.value
-  const { open } = await import('@tauri-apps/plugin-dialog')
-  const selected = await open({ multiple: true })
+
+  let selected
+  try {
+    // 动态 import 在非 Tauri 运行时（浏览器/mock）会直接 reject。
+    // 原来没有任何 catch：点"上传文件"什么都不发生，也不报错，
+    // 用户只会以为按钮是坏的。
+    const { open } = await import('@tauri-apps/plugin-dialog')
+    selected = await open({ multiple: true })
+  } catch (e) {
+    ElMessage.error(e instanceof Error && e.message ? e.message : '无法打开文件选择器')
+    return
+  }
   if (!selected) return
 
-  uploading.value = true
-  const paths = Array.isArray(selected) ? selected : [selected]
-  const result = await casyContext.files.importToCase(target, dir, paths, category)
-  uploading.value = false
-  if (!result.ok) ElMessage.error(result.error || '文件添加失败')
-  else ElMessage.success(`已登记 ${result.data?.length ?? 0} 个文件`)
-  await loadFiles()
+  await withBusy(uploading, async () => {
+    const paths = Array.isArray(selected) ? selected : [selected]
+    const result = await casyContext.files.importToCase(target, dir, paths, category)
+    if (!result.ok) ElMessage.error(result.error || '文件添加失败')
+    else ElMessage.success(`已登记 ${result.data?.length ?? 0} 个文件`)
+    await loadFiles()
+  })
 }
 
 async function deleteFile(file) {
   if (mutating.value) return
-  try {
-    await ElMessageBox.confirm(
-      `移除「${file.fileName}」的登记？磁盘文件保留，可从已移除列表恢复。`,
-      '移除文件',
-      { type: 'warning', confirmButtonText: '移除登记', cancelButtonText: '取消' }
-    )
-  } catch { /* 用户取消：属预期 */ return }
-  mutating.value = true
-  const result = await casyContext.files.remove(file.id)
-  mutating.value = false
-  if (result.ok) {
-    selectedFile.value = null
-    ElMessage.success('已移除登记')
-    await loadFiles()
-  } else ElMessage.error(result.error || '移除失败')
+  // 注释写着"用户取消：属预期"，但裸 catch 也吃掉确认框没能打开的情况。
+  if (!await confirmAction(
+    `移除「${file.fileName}」的登记？磁盘文件保留，可从已移除列表恢复。`,
+    '移除文件',
+    { type: 'warning', confirmButtonText: '移除登记', cancelButtonText: '取消',
+      failureHint: '移除确认未能打开，请重试' }
+  )) return
+  await withBusy(mutating, async () => {
+    const result = await casyContext.files.remove(file.id)
+    if (result.ok) {
+      selectedFile.value = null
+      ElMessage.success('已移除登记')
+      await loadFiles()
+    } else ElMessage.error(result.error || '移除失败')
+  })
 }
 
 async function restoreFile(file) {
   if (mutating.value) return
-  mutating.value = true
-  const result = await casyContext.files.restore(file.id)
-  mutating.value = false
-  if (!result.ok) return ElMessage.error(result.error || '恢复失败')
-  showRemoved.value = false
-  activeCategory.value = 'all'
-  selectedDir.value = '__all__'
-  selectedFile.value = file
-  await loadFiles()
-  ElMessage.success('文件登记已恢复')
+  await withBusy(mutating, async () => {
+    const result = await casyContext.files.restore(file.id)
+    if (!result.ok) return ElMessage.error(result.error || '恢复失败')
+    showRemoved.value = false
+    activeCategory.value = 'all'
+    selectedDir.value = '__all__'
+    selectedFile.value = file
+    await loadFiles()
+    ElMessage.success('文件登记已恢复')
+  })
 }
 
 async function renameFile(file) {
   if (mutating.value) return
   const target = caseId.value
-  let value
-  try { ({ value } = await ElMessageBox.prompt('文件名', '重命名文件', { inputValue: file.fileName, confirmButtonText: '重命名', cancelButtonText: '取消', inputValidator: value => !!value?.trim() || '请输入文件名' })) }
-  catch { return }
+  // promptAction 已做 trim，且把"输入框没打开"和"用户取消"分开。
+  const renamed = await promptAction('文件名', '重命名文件', {
+    inputValue: file.fileName, confirmButtonText: '重命名', cancelButtonText: '取消',
+    inputValidator: v => !!v?.trim() || '请输入文件名',
+    failureHint: '重命名输入框未能打开，请重试',
+  })
+  if (renamed === null) return
   if (disposed || target !== caseId.value) return
-  mutating.value = true
-  const result = await casyContext.files.applyRenames(target, [{ id: file.id, newName: value }])
-  mutating.value = false
-  if (!result.ok) return ElMessage.error(result.error || '重命名失败')
-  const warning = result.data?.find(item => item.warning)?.warning
-  if (warning) ElMessage.warning(warning)
-  else ElMessage.success('文件已重命名')
-  await loadFiles()
+  await withBusy(mutating, async () => {
+    const result = await casyContext.files.applyRenames(target, [{ id: file.id, newName: renamed }])
+    if (!result.ok) return ElMessage.error(result.error || '重命名失败')
+    const warning = result.data?.find(item => item.warning)?.warning
+    if (warning) ElMessage.warning(warning)
+    else ElMessage.success('文件已重命名')
+    await loadFiles()
+  })
 }
 
 function openMove(ids) {
@@ -493,33 +588,35 @@ function openMove(ids) {
 
 async function moveFiles() {
   if (mutating.value) return
-  mutating.value = true
-  const result = await casyContext.files.move(caseId.value, moveIds.value, moveDir.value || null)
-  mutating.value = false
-  if (!result.ok) return ElMessage.error(result.error || '移动失败')
-  const warning = result.data?.find(item => item.warning)?.warning
-  if (warning) ElMessage.warning(warning)
-  else ElMessage.success(`已移动 ${result.data?.length || 0} 个文件`)
-  selectedDir.value = moveDir.value
-  selectedIds.value = []
-  moveOpen.value = false
-  await loadFiles()
+  await withBusy(mutating, async () => {
+    const result = await casyContext.files.move(caseId.value, moveIds.value, moveDir.value || null)
+    if (!result.ok) return ElMessage.error(result.error || '移动失败')
+    const warning = result.data?.find(item => item.warning)?.warning
+    if (warning) ElMessage.warning(warning)
+    else ElMessage.success(`已移动 ${result.data?.length || 0} 个文件`)
+    selectedDir.value = moveDir.value
+    selectedIds.value = []
+    moveOpen.value = false
+    await loadFiles()
+  })
 }
 
 async function createDirectory() {
   if (mutating.value) return
   const target = caseId.value
   const parent = selectedDir.value === '__all__' ? '' : selectedDir.value
-  let value
-  try { ({ value } = await ElMessageBox.prompt('文件夹名称', '新建文件夹', { confirmButtonText: '新建', cancelButtonText: '取消' })) }
-  catch { return }
+  const created = await promptAction('文件夹名称', '新建文件夹', {
+    confirmButtonText: '新建', cancelButtonText: '取消',
+    failureHint: '新建文件夹输入框未能打开，请重试',
+  })
+  if (created === null) return
   if (disposed || target !== caseId.value) return
-  mutating.value = true
-  const result = await casyContext.files.createSubdir(target, parent || null, value)
-  mutating.value = false
-  if (!result.ok) return ElMessage.error(result.error || '新建文件夹失败')
-  await loadFiles()
-  if (!disposed && target === caseId.value) selectedDir.value = [parent, value.trim()].filter(Boolean).join('/')
+  await withBusy(mutating, async () => {
+    const result = await casyContext.files.createSubdir(target, parent || null, created)
+    if (!result.ok) return ElMessage.error(result.error || '新建文件夹失败')
+    await loadFiles()
+    if (!disposed && target === caseId.value) selectedDir.value = [parent, created.trim()].filter(Boolean).join('/')
+  })
 }
 
 /** O7：文件轻量元数据（备注/文档日期/关键词） */
@@ -531,8 +628,20 @@ const currentDirPurpose = computed(() => {
 
 const metaForm = ref({ documentDate: '', summary: '', keywords: '' })
 const metaSaving = ref(false)
-watch(selectedFile, (file) => {
+// 用户在"备注/关键词/文档日期"里输入到一半时，3 秒轮询中的 loadFiles() 会用
+// 后端旧值把表单覆盖掉：loadFiles 结束时 selectedFile 被换成一个**新对象**
+// （哪怕 id 没变），下面那个 watch(selectedFile) 随即用 file.knowledgeSummary
+// 等字段重置 metaForm——于是备注框里打字超过 3 秒就被吞回去，而 OCR 任务
+// 运行期间轮询恰好最活跃。保存失败时更糟：错误提示还在，用户已经打完的字
+// 却被后端旧值冲掉。
+//
+// 用 metaDirty 挡住"同一个文件"的刷新；换文件、保存成功后照常重新装载。
+const metaDirty = ref(false)
+
+watch(selectedFile, (file, prev) => {
   if (!file) return
+  if (metaDirty.value && file.id === prev?.id) return
+  metaDirty.value = false
   metaForm.value = {
     documentDate: file.documentDate || '',
     summary: file.knowledgeSummary || '',
@@ -543,25 +652,28 @@ watch(selectedFile, (file) => {
 
 async function saveMeta() {
   const file = selectedFile.value
-  if (!file || metaSaving.value) return
-  metaSaving.value = true
-  const result = await casyContext.files.setMeta(file.id, {
-    documentDate: metaForm.value.documentDate || null,
-    summary: metaForm.value.summary || null,
-    keywords: metaForm.value.keywords || null,
+  if (!file) return
+  await withBusy(metaSaving, async () => {
+    const result = await casyContext.files.setMeta(file.id, {
+      documentDate: metaForm.value.documentDate || null,
+      summary: metaForm.value.summary || null,
+      keywords: metaForm.value.keywords || null,
+    })
+    if (!result.ok) { ElMessage.error(result.error || '保存元数据失败'); return }
+    // 保存成功后才让随后的 loadFiles() 用服务端值重置表单；失败时保持
+    // metaDirty，用户打完的字不会被轮询冲掉，可以改完再存。
+    metaDirty.value = false
+    await loadFiles()
   })
-  metaSaving.value = false
-  if (!result.ok) { ElMessage.error(result.error || '保存元数据失败'); return }
-  await loadFiles()
 }
 
 async function changeCategory(file, value) {
   if (mutating.value) return
-  mutating.value = true
-  const result = await casyContext.files.setCategory(file.id, value)
-  mutating.value = false
-  if (!result.ok) return ElMessage.error(result.error || '修改分类失败')
-  await loadFiles()
+  await withBusy(mutating, async () => {
+    const result = await casyContext.files.setCategory(file.id, value)
+    if (!result.ok) return ElMessage.error(result.error || '修改分类失败')
+    await loadFiles()
+  })
 }
 
 function toggleSelection(id, checked) {
@@ -842,6 +954,21 @@ onUnmounted(() => { disposed = true; ++loadRevision; if (documentPollTimer) wind
           </div>
         </div>
 
+        <!-- 加载中不能显示空态。原来 `v-if="filteredFiles.length" / v-else` 二分：
+             首屏或点刷新时 filesLoading 为真而 filteredFiles 还是空的，
+             于是先渲染"这个目录还是空的"——用户读到"本案卷没有文件"，
+             下一步数据才到。更糟的是读取失败时，顶部的错误条和这句
+             "还是空的"同屏出现，自相矛盾。 -->
+        <div v-else-if="filesLoading || loading" class="file-empty">
+          <div class="empty-icon"><el-icon><Document /></el-icon></div>
+          <p class="file-empty-hint" role="status">正在读取卷宗…</p>
+        </div>
+
+        <div v-else-if="loadError || caseError" class="file-empty">
+          <div class="empty-icon"><el-icon><Document /></el-icon></div>
+          <p class="file-empty-hint">卷宗读取失败，暂时看不到文件列表</p>
+        </div>
+
         <div v-else class="file-empty">
           <div class="empty-icon"><el-icon><Document /></el-icon></div>
           <EmptyState :type="fileSearch ? 'search' : 'custom'" compact
@@ -865,8 +992,8 @@ onUnmounted(() => { disposed = true; ++loadRevision; if (documentPollTimer) wind
               <div><dt>类型</dt><dd>{{ fileExtension(selectedFile) }}</dd></div>
               <div><dt>登记时间</dt><dd>{{ formatDate(selectedFile.createdAt) }}</dd></div>
               <div><dt>文档日期</dt><dd><el-date-picker v-model="metaForm.documentDate" size="small" type="date" value-format="YYYY-MM-DD" clearable placeholder="未设置" aria-label="文档日期" :disabled="metaSaving" @change="saveMeta" /></dd></div>
-              <div><dt>备注</dt><dd><el-input v-model="metaForm.summary" size="small" type="textarea" :autosize="{ minRows: 1, maxRows: 4 }" placeholder="这份材料的关键内容或待办" aria-label="文件备注" :disabled="metaSaving" @blur="saveMeta" /></dd></div>
-              <div><dt>关键词</dt><dd><el-input v-model="metaForm.keywords" size="small" placeholder="逗号分隔，供检索" aria-label="文件关键词" :disabled="metaSaving" @blur="saveMeta" /></dd></div>
+              <div><dt>备注</dt><dd><el-input v-model="metaForm.summary" size="small" type="textarea" :autosize="{ minRows: 1, maxRows: 4 }" placeholder="这份材料的关键内容或待办" aria-label="文件备注" :disabled="metaSaving" @input="metaDirty = true" @blur="saveMeta" /></dd></div>
+              <div><dt>关键词</dt><dd><el-input v-model="metaForm.keywords" size="small" placeholder="逗号分隔，供检索" aria-label="文件关键词" :disabled="metaSaving" @input="metaDirty = true" @blur="saveMeta" /></dd></div>
             </dl>
           </div>
 
@@ -886,7 +1013,7 @@ onUnmounted(() => { disposed = true; ++loadRevision; if (documentPollTimer) wind
               <span v-if="ocrStates[selectedFile.id]?.hasText" class="ocr-has-text">已提取文本</span>
             </div>
             <p v-if="!isTextDocument(selectedFile) && documentEngine && !documentEngine.available" class="ocr-engine-warning">
-              引擎未就绪：{{ documentEngine.missing?.join('、') || documentEngine.error }}
+              引擎未就绪：{{ documentEngine.missing?.join('、') || documentEngine.error }}<el-button text size="small" class="ocr-engine-retry" :loading="engineBusy" @click="refreshEngine">重新检测</el-button>
             </p>
             <p v-if="documentEngine?.provider" class="ocr-provider-line">
               识别方式：
@@ -954,7 +1081,7 @@ onUnmounted(() => { disposed = true; ++loadRevision; if (documentPollTimer) wind
             <el-button
               v-if="documentJobs[selectedFile.id]?.markdownPath"
               :icon="Document"
-              @click="casyContext.files.openDefault(documentJobs[selectedFile.id].markdownPath)"
+              @click="openMarkdownBackup(selectedFile)"
             >打开 Markdown 备份</el-button>
             <el-button
               v-if="['failed', 'cancelled', 'completed'].includes(documentJobs[selectedFile.id]?.status)"
@@ -1147,6 +1274,7 @@ onUnmounted(() => { disposed = true; ++loadRevision; if (documentPollTimer) wind
 .ocr-has-text { color: var(--c-text-secondary); font-size: 10.5px; }
 .ocr-engine-warning, .ocr-engine-error { margin: 8px 0 0; font-size: 11px; line-height: 1.45; }
 .ocr-engine-warning { color: var(--c-warning); }
+.ocr-engine-retry { margin-left: 6px; font-size: 11px; vertical-align: baseline; }
 .ocr-provider-line { margin: 4px 0 0; font-size: 12px; color: var(--c-text-secondary); }
 .ocr-provider-line strong { color: var(--c-text-regular); font-weight: 600; }
 .ocr-provider-fallback { color: var(--c-warning); }

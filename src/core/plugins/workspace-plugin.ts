@@ -1,5 +1,6 @@
 import type { CasyContext, CasyPlugin } from '../plugin/types'
 import { defineTool } from '../plugin/defineTool'
+import { previewText, requireTexts, softRead } from '../ai/decisionContracts'
 
 /** Read access to missing modules and the same connected context shown in the UI. */
 export class WorkspacePlugin implements CasyPlugin {
@@ -126,6 +127,55 @@ export class WorkspacePlugin implements CasyPlugin {
             topic: { type: 'string', description: '主题，如 偏好/案件习惯/当事人' },
           },
           required: ['text'],
+        },
+        decision: {
+          access: 'write',
+          riskLevel: 'medium',
+          standardize: async (params, decisionCtx) => {
+            const missing = requireTexts(params, [['text', '事实内容']])
+            if (missing) return missing
+            const text = String(params.text).trim()
+            // 上下界与 execute 的守卫一致（4~400 字）。那道守卫在确认之后才跑，
+            // 用户会看到一张按了确认却被拒的卡片；搬到提案阶段，模型可以直接改。
+            if (text.length < 4) return { params, conflict: '内容过短（至少 4 字）' }
+            if (text.length > 400) return { params, conflict: `内容过长（${text.length} 字，上限 400）` }
+            const topic = params.topic ? String(params.topic).trim().slice(0, 40) : 'general'
+            // 长期记忆是去重入列（execute 里 filter(text !== text) 的语义），
+            // 所以"已经记过"不是冲突，只是一条提示。
+            const existing = await softRead<{ facts?: Array<{ text?: string }>; total?: number }>(
+              decisionCtx,
+              'list_confirmed_facts',
+              {},
+            )
+            const duplicate =
+              Array.isArray(existing?.facts) &&
+              existing.facts.some((fact) => String(fact?.text || '').trim() === text)
+            return {
+              params: { text, topic },
+              notes: [
+                ...(duplicate ? ['这条事实已经记录过，本次会把它挪到最新一条'] : []),
+                ...(typeof existing?.total === 'number' ? [`当前已记录 ${existing.total} 条长期事实`] : []),
+              ],
+              fieldDiffs: [
+                { field: '事实内容', before: null, after: previewText(text, 60) },
+                { field: '主题', before: null, after: topic },
+              ],
+            }
+          },
+          validateRule: () => [
+            '只记录用户明示认可的内容，不把推测当事实写进长期记忆',
+            '最多保留最近 200 条，超出后最早的会被挤出',
+          ],
+          describeProposal: (params) => ({
+            goal: `记录一条长期事实（${String(params.topic || 'general')}）`,
+            ruleBasis: [
+              '写入 settings.confirmed_facts，与 AI 面板里用户确认过的内容同一条路径',
+              '同文本先去重，最多保留最近 200 条',
+            ],
+            impactSummary: '这条事实进入跨会话记忆，之后回答相关问题时可被检索到',
+            // 没有"删掉单条事实"的入口，写进去就只能整列覆盖
+            reversible: false,
+          }),
         },
         execute: async p => {
           const text = String(p.text || '').trim()

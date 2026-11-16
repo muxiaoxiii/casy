@@ -35,7 +35,16 @@ const toolStats = computed(() => {
 })
 
 function refreshTools() {
-  tools.value = casyContext.getTools().filter(tool => typeof tool.policy?.write === 'boolean')
+  const next = casyContext.getTools().filter(tool => typeof tool.policy?.write === 'boolean')
+  // 修前是无条件赋值：tools 换个新数组引用 → toolStats 重算 → validTabs 重算
+  // （它每次求值都返回**新的数组字面量**）→ 下面那个多源 watch 按元素 Object.is
+  // 比较，新数组恒被判为"变了" → 回调第一行把 route.query.tab 重新盖回 activeTab。
+  // activeTab 从不回写 URL，所以这个覆盖看不出来源：从 /ai?tab=decisions 进来，
+  // 用户点"AI 对话"，600ms 后（以及每次在设置页改工具策略）被无条件弹回决策记录。
+  // 工具集没变就别换引用——plugins:ready 那次是真的会变，深链照样生效。
+  const prev = tools.value
+  if (prev.length === next.length && prev.every((t, i) => t.name === next[i].name)) return
+  tools.value = next
 }
 
 let stopTools = () => {}
@@ -51,15 +60,27 @@ onMounted(() => {
 onBeforeUnmount(() => { stopPolicy(); stopTools(); clearTimeout(refreshTimer) })
 
 // 支持从外部跳转定位 tab（如决策复核横幅 → /ai?tab=decisions）
-// 工具系统未接入（getTools 恒空）时不开放 tools tab
-const validTabs = computed(() => toolStats.value.total > 0
-  ? ['recommend', 'chat', 'audit', 'decisions', 'tools']
-  : ['recommend', 'chat', 'audit', 'decisions'])
+// 插件系统是异步初始化的，toolStats.total 会在挂载后从 0 变成 N
+// 两个常量提到外面：computed 每次求值都返回新数组字面量的话，只要 tools 换一次引用
+// （refreshTools 哪怕内容没变也会换），watch 就必然重跑一遍并把 activeTab 盖回 URL。
+const TABS_BASE = ['recommend', 'chat', 'audit', 'decisions']
+const TABS_WITH_TOOLS = [...TABS_BASE, 'tools']
+const validTabs = computed(() => (toolStats.value.total > 0 ? TABS_WITH_TOOLS : TABS_BASE))
 const activeTab = ref(validTabs.value.includes(route.query.tab) ? route.query.tab : 'chat')
 
-watch(() => route.query.tab, (tab) => {
-  if (validTabs.value.includes(tab)) activeTab.value = tab
-})
+// 两个来源都要盯：原来只 watch route.query.tab，于是 /ai?tab=tools 这种深链
+// 在插件就绪前落在"对话"上，plugins:ready 之后 tools tab 出现了，视图却不切过去。
+// 同时兜住反向情况：tools tab 在用户眼前消失时，activeTab 不能留在已不存在的 pane 上
+// （el-tabs 不会自动改 clamp，所有 pane 都会 v-show=false，内容区整块变白）。
+watch(
+  [() => route.query.tab, validTabs],
+  () => {
+    const tab = route.query.tab
+    if (validTabs.value.includes(tab)) activeTab.value = tab
+    else if (!validTabs.value.includes(activeTab.value)) activeTab.value = 'chat'
+  },
+  { immediate: true }
+)
 const aiConfig = ref(null)
 const aiUsage = ref(null)
 const loading = ref(false)
@@ -78,27 +99,38 @@ const statusSummary = computed(() => {
     remaining,
     mode,
     modeLabel: mode === 'noop' ? '规则匹配' : mode === 'ollama' ? 'Ollama' : 'OpenAI',
-    modeColor: mode === 'noop' ? '#909399' : '#67C23A',
+    // 修前 modeColor 是 #909399 / #67C23A，配 el-tag 的 effect="dark"（白字压底）
+    // 分别是 3.07:1 / 2.22:1——12px 标签文字偏淡。改用 el-tag 的 type，让 Element Plus
+    // 自己在亮/暗两套配色里挑，不必在这里手算对比度。
+    modeType: mode === 'noop' ? 'info' : 'success',
   }
 })
 
 async function loadAIData() {
   loading.value = true
   configError.value = ''
-  const [configResult, usageResult] = await Promise.all([
-    casyContext.settings.aiConfig(),
-    casyContext.settings.aiUsage(),
-  ])
+  try {
+    const [configResult, usageResult] = await Promise.all([
+      casyContext.settings.aiConfig(),
+      casyContext.settings.aiUsage(),
+    ])
 
-  if (configResult.ok) {
-    aiConfig.value = configResult.data
+    if (configResult.ok) {
+      aiConfig.value = configResult.data
+    }
+    if (usageResult.ok) {
+      aiUsage.value = usageResult.data
+    }
+    const failure = [configResult, usageResult].find(result => !result.ok)
+    if (failure) configError.value = failure.error || 'AI 状态加载失败'
+  } catch (e) {
+    // 修前这里没有 try/catch：插件系统还没初始化完时 casyContext.settings 是 undefined
+    // （Proxy 对缺失服务返回 undefined，不抛），这句抛 TypeError → onMounted 不接
+    // → loading 永真，而错误条要等 configError 才渲染，用户没有任何出口。
+    configError.value = e instanceof Error ? e.message : 'AI 状态加载失败'
+  } finally {
+    loading.value = false
   }
-  if (usageResult.ok) {
-    aiUsage.value = usageResult.data
-  }
-  const failure = [configResult, usageResult].find(result => !result.ok)
-  if (failure) configError.value = failure.error || 'AI 状态加载失败'
-  loading.value = false
 }
 
 // ============================================================
@@ -109,6 +141,7 @@ const followupSuggestions = ref([])
 const recommendSource = ref('rule')
 const recommendDegraded = ref(false)
 const recommendLoading = ref(false)
+const recommendFallbackError = ref('')
 
 /** 规则兜底：后端不可用时按 due_date 本地排序 */
 function buildFallbackRecommendations() {
@@ -136,24 +169,38 @@ function buildFallbackRecommendations() {
 
 async function loadRecommendations() {
   recommendLoading.value = true
-  const result = await casyContext.ai.todayRecommendations()
-  recommendLoading.value = false
-  if (result.ok && result.data) {
-    recommendations.value = result.data.recommendations || []
-    followupSuggestions.value = result.data.followupSuggestions || []
-    recommendSource.value = result.data.source || 'rule'
-    recommendDegraded.value = false
-  } else {
-    // 降级：本地规则排序
+  try {
+    const result = await casyContext.ai.todayRecommendations()
+    if (result.ok && result.data) {
+      recommendations.value = result.data.recommendations || []
+      followupSuggestions.value = result.data.followupSuggestions || []
+      recommendSource.value = result.data.source || 'rule'
+      recommendDegraded.value = false
+    } else {
+      // 降级：本地规则排序
+      recommendations.value = buildFallbackRecommendations()
+      followupSuggestions.value = []
+      recommendDegraded.value = true
+      // 兜底排序读的是 tasksStore.pendingTasks。任务列表本身加载失败时 store 不清空
+      // tasks、只把原因记进 listError，于是兜底跑在一个空列表上——用户会同时看到
+      // "已按截止日期规则本地排序"和"暂无推荐"两句互相矛盾的话，且找不到真正的原因。
+      recommendFallbackError.value = tasksStore.listError || ''
+    }
+  } catch (e) {
+    // 服务未就绪时这里是 TypeError。兜底降级比转圈更诚实：本地规则排序照样能看，
+    // 同时把真正的原因显示出来，而不是让"推荐"页永远停在加载中。
     recommendations.value = buildFallbackRecommendations()
     followupSuggestions.value = []
     recommendDegraded.value = true
+    recommendFallbackError.value = e instanceof Error ? e.message : '今日推荐读取失败'
+  } finally {
+    recommendLoading.value = false
   }
 }
 
 /** 采纳推荐：记录决策 + 移入今日 */
 async function adoptRecommendation(rec) {
-  await casyContext.ai.recordDecision({
+  const decisionResult = await casyContext.ai.recordDecision({
     entityType: 'task',
     entityId: rec.taskId,
     decisionType: 'recommend_today',
@@ -161,6 +208,13 @@ async function adoptRecommendation(rec) {
     basis: rec.reason || null,
     status: 'confirmed',
   })
+  // 留痕与移入今日必须同成败：原来这里不看 record_decision 的返回值，
+  // 写入失败（SQLite 被备份/同步锁住、CHECK 约束不满足）时 moveToToday 照样成功，
+  // 用户看到绿色"已移入今日"，而 §11.6 的决策留痕永久缺失，且决策记录页看不出任何异常。
+  if (!decisionResult.ok) {
+    ElMessage.error(decisionResult.error || '决策记录失败，已取消移入今日')
+    return
+  }
   const moveResult = await tasksStore.moveToToday(rec.taskId)
   if (moveResult.ok) {
     ElMessage.success(`已将「${rec.taskName}」移入今日`)
@@ -182,7 +236,14 @@ async function rejectRecommendation(rec) {
   })
   if (result.ok) {
     recommendations.value = recommendations.value.filter(r => r.taskId !== rec.taskId)
-    ElMessage.info('已记录拒绝，后续推荐将参考')
+    // 不说"后续推荐将参考"：recommender.rs 只按 due_date/flagged/priority/start_bucket
+    // 打分，从不读 decisions 表，拒绝对明天的推荐没有任何影响。
+    // 承诺一个系统没有的行为比不说话更糟——用户以为它在学，其实没有。
+    ElMessage.info('已记录拒绝')
+  } else {
+    // 失败必须给反馈：否则用户不知道点没点上，会再点一次，
+    // 第二次成功时决策记录里就多出一条重复的 reject。
+    ElMessage.error(result.error || '决策记录失败')
   }
 }
 
@@ -194,25 +255,37 @@ const learningDegraded = ref(false)
 const calibrating = ref(false)
 
 async function loadLearningAnalysis() {
-  const result = await casyContext.ai.learningAnalysis()
-  if (result.ok && result.data) {
-    learningAnalysis.value = result.data
-    learningDegraded.value = false
-  } else {
+  try {
+    const result = await casyContext.ai.learningAnalysis()
+    if (result.ok && result.data) {
+      learningAnalysis.value = result.data
+      learningDegraded.value = false
+    } else {
+      learningAnalysis.value = null
+      learningDegraded.value = true
+    }
+  } catch (e) {
+    // 服务未就绪时这里是 TypeError；降级标志让这一区显示"暂不可用"而不是空白
     learningAnalysis.value = null
     learningDegraded.value = true
+    console.warn('[Casy] 学习洞察读取失败:', e instanceof Error ? e.message : e)
   }
 }
 
 async function applyCalibration() {
   calibrating.value = true
-  const result = await casyContext.ai.applyCalibration()
-  calibrating.value = false
-  if (result.ok && result.data) {
-    ElMessage.success(`已校准 ${result.data.calibratedCount} 条任务的预估耗时`)
-    await loadLearningAnalysis()
-  } else {
-    ElMessage.error(result.error || '校准失败')
+  try {
+    const result = await casyContext.ai.applyCalibration()
+    if (result.ok && result.data) {
+      ElMessage.success(`已校准 ${result.data.calibratedCount} 条任务的预估耗时`)
+      await loadLearningAnalysis()
+    } else {
+      ElMessage.error(result.error || '校准失败')
+    }
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : '校准失败')
+  } finally {
+    calibrating.value = false
   }
 }
 
@@ -227,15 +300,27 @@ function accuracyLabel(accuracy) {
 // ============================================================
 const pendingMemories = ref([])
 const memoriesDegraded = ref(false)
+const memoriesLoading = ref(false)
 
 async function loadPendingMemories() {
-  const result = await casyContext.ai.pendingMemories()
-  if (result.ok) {
-    pendingMemories.value = result.data || []
-    memoriesDegraded.value = false
-  } else {
+  // 没有自己的 loading 位：两个数组初值都是 []，空态分支在挂载时立刻渲染，
+  // 用户会先看到一句"没有待确认的候选记忆"再变成有内容——一次假的空结果。
+  memoriesLoading.value = true
+  try {
+    const result = await casyContext.ai.pendingMemories()
+    if (result.ok) {
+      pendingMemories.value = result.data || []
+      memoriesDegraded.value = false
+    } else {
+      pendingMemories.value = []
+      memoriesDegraded.value = true
+    }
+  } catch (e) {
     pendingMemories.value = []
     memoriesDegraded.value = true
+    console.warn('[Casy] 候选记忆读取失败:', e instanceof Error ? e.message : e)
+  } finally {
+    memoriesLoading.value = false
   }
 }
 
@@ -269,30 +354,60 @@ function memoryLayerLabel(layer) {
 // ============================================================
 const pendingInsights = ref([])
 const insightsDegraded = ref(false)
+const insightsLoading = ref(false)
 const generatingInsights = ref(false)
 
 async function loadPendingInsights() {
-  const result = await casyContext.ai.pendingInsights()
-  if (result.ok) {
-    pendingInsights.value = result.data || []
-    insightsDegraded.value = false
-  } else {
+  insightsLoading.value = true
+  try {
+    const result = await casyContext.ai.pendingInsights()
+    if (result.ok) {
+      pendingInsights.value = result.data || []
+      insightsDegraded.value = false
+    } else {
+      pendingInsights.value = []
+      insightsDegraded.value = true
+    }
+  } catch (e) {
     pendingInsights.value = []
     insightsDegraded.value = true
+    console.warn('[Casy] 关联洞察读取失败:', e instanceof Error ? e.message : e)
+  } finally {
+    insightsLoading.value = false
   }
 }
 
 async function runInsightsAnalysis() {
   generatingInsights.value = true
-  const result = await casyContext.ai.generateInsights()
-  generatingInsights.value = false
-  if (result.ok && result.data) {
-    const inserted = result.data.inserted ?? 0
-    ElMessage.success(inserted > 0 ? `新增 ${inserted} 条关联洞察` : '分析完成，暂无新增洞察')
-    insightsDegraded.value = false
-    await loadPendingInsights()
-  } else {
+  try {
+    const result = await casyContext.ai.generateInsights()
+    if (result.ok && result.data) {
+      const inserted = result.data.inserted ?? 0
+      // AI 未配置 / 调用失败时 inserted 同样是 0（后端回报 degraded）。
+      // 原来两种情形都弹"分析完成，暂无新增洞察"，用户没配 AI 却被告知分析完成，
+      // 会以为库里真的没有隐性关联。
+      if (result.data.degraded) {
+        ElMessage.warning('AI 后端未配置或调用失败，本轮未做关联分析')
+      } else {
+        ElMessage.success(inserted > 0 ? `新增 ${inserted} 条关联洞察` : '分析完成，暂无新增洞察')
+      }
+      insightsDegraded.value = false
+      await loadPendingInsights()
+    } else {
+      // 失败必须说出原因（AI 未配置？库被锁？）。原来只置 degraded，
+      // 而 degraded 也是列表加载失败用的同一个旗，于是一次"分析失败"会渲染成
+      // "关联洞察服务暂不可用"，旁边那个重试按钮还只重跑列表、不重跑分析。
+      ElMessage.error(result.error || '关联洞察分析失败')
+      insightsDegraded.value = true
+    }
+  } catch (e) {
+    // 同文件的 applyCalibration 和五个 loader 都用了 finally，这里是唯一漏的。
+    // generateInsights 当前只转 tauriCallSafe 不抛；一旦抛出（服务注册失败等），
+    // "立即分析"按钮 :loading="generatingInsights" 会永久转圈并禁用。
+    ElMessage.error(e instanceof Error && e.message ? e.message : '关联洞察分析失败')
     insightsDegraded.value = true
+  } finally {
+    generatingInsights.value = false
   }
 }
 
@@ -368,17 +483,33 @@ const summaries = ref([])
 const summariesDegraded = ref(false)
 const summariesLoading = ref(false)
 const expandedSummaryId = ref(null)
+let summariesRequest = 0
 
 async function loadSummaries() {
+  // 请求序号：summaryTab 的切换没有防抖也没有 :disabled，
+  // 快速点"每周总结/每日早报"会让两个请求在飞。旧响应后到就会把周报数据
+  // 留在标着"每日早报"的面板里，屏幕上没有任何异常提示。
+  const request = ++summariesRequest
   summariesLoading.value = true
-  const result = await casyContext.ai.listSummaries(summaryTab.value, 20)
-  summariesLoading.value = false
-  if (result.ok) {
-    summaries.value = result.data || []
-    summariesDegraded.value = false
-  } else {
+  try {
+    const result = await casyContext.ai.listSummaries(summaryTab.value, 20)
+    // 过期响应直接丢：loading 归更新的请求管，这里不许动它
+    if (request !== summariesRequest) return
+    if (result.ok) {
+      summaries.value = result.data || []
+      summariesDegraded.value = false
+    } else {
+      summaries.value = []
+      summariesDegraded.value = true
+    }
+  } catch (e) {
+    // 服务未就绪时这里是 TypeError。过期响应照样不管 loading。
+    if (request !== summariesRequest) return
     summaries.value = []
     summariesDegraded.value = true
+    console.warn('[Casy] 总结列表读取失败:', e instanceof Error ? e.message : e)
+  } finally {
+    if (request === summariesRequest) summariesLoading.value = false
   }
 }
 
@@ -424,7 +555,10 @@ const renderedSummaries = computed(() =>
 
 onMounted(async () => {
   loadAIData()
-  await tasksStore.loadTasks()
+  // 六个 loader 互不依赖，任何一个抛异常都不该让后面几个整批不跑：
+  // 服务未就绪时 `casyContext.<svc>` 是 undefined（Proxy 对缺失服务返回 undefined，
+  // 不抛），方法调用会 TypeError，而这里原来是串在同一条 async 链上。
+  try { await tasksStore.loadTasks() } catch (e) { console.warn('[Casy] 任务列表加载异常:', e instanceof Error ? e.message : e) }
   loadRecommendations()
   loadLearningAnalysis()
   loadPendingMemories()
@@ -448,7 +582,7 @@ onMounted(async () => {
     <div class="status-bar">
       <div class="status-item ui-row">
         <span class="status-label">AI 模式</span>
-        <el-tag :color="statusSummary.modeColor" effect="dark" size="small">
+        <el-tag :type="statusSummary.modeType" size="small">
           {{ statusSummary.modeLabel }}
         </el-tag>
       </div>
@@ -489,7 +623,8 @@ onMounted(async () => {
           <!-- 降级提示条：推荐服务不可用 → 本地规则排序兜底 -->
           <div v-if="recommendDegraded" class="degrade-banner" role="alert">
             <el-icon><Warning /></el-icon>
-            <span>推荐服务不可用，已按截止日期规则本地排序</span>
+            <span v-if="recommendFallbackError">任务列表加载失败（{{ recommendFallbackError }}），暂无可用推荐</span>
+            <span v-else>推荐服务不可用，已按截止日期规则本地排序</span>
             <el-button text @click="loadRecommendations">重试</el-button>
           </div>
 
@@ -611,7 +746,7 @@ onMounted(async () => {
               记忆确认区
               <span class="recommend-sub" style="margin-left: 8px">蒸馏候选需人工确认后才入库</span>
             </div>
-            <div class="recommend-card-body">
+            <div class="recommend-card-body" v-loading="memoriesLoading">
               <div v-if="memoriesDegraded" class="degrade-banner" role="alert">
                 <el-icon><Warning /></el-icon>
                 <span>记忆服务暂不可用</span>
@@ -629,7 +764,7 @@ onMounted(async () => {
                   <el-button size="small" type="primary" plain @click="confirmMemory(m)">采纳入库</el-button>
                   <el-button size="small" text @click="dismissMemory(m)">忽略</el-button>
                 </div>
-                <div v-if="pendingMemories.length === 0" class="recommend-empty ui-text ui-text--secondary">
+                <div v-if="!memoriesLoading && pendingMemories.length === 0" class="recommend-empty ui-text ui-text--secondary">
                   没有待确认的候选记忆
                 </div>
               </template>
@@ -652,7 +787,7 @@ onMounted(async () => {
                 立即分析
               </el-button>
             </div>
-            <div class="recommend-card-body">
+            <div class="recommend-card-body" v-loading="insightsLoading">
               <div v-if="insightsDegraded" class="degrade-banner" role="alert">
                 <el-icon><Warning /></el-icon>
                 <span>关联洞察服务暂不可用</span>
@@ -685,7 +820,7 @@ onMounted(async () => {
                   <el-button size="small" plain @click="confirmInsight(ins, false)">确认</el-button>
                   <el-button size="small" text @click="dismissInsight(ins)">忽略</el-button>
                 </div>
-                <div v-if="pendingInsights.length === 0" class="recommend-empty ui-text ui-text--secondary">
+                <div v-if="!insightsLoading && pendingInsights.length === 0" class="recommend-empty ui-text ui-text--secondary">
                   没有待确认的关联洞察，可点击「立即分析」手动生成
                 </div>
               </template>
@@ -702,13 +837,26 @@ onMounted(async () => {
               </el-radio-group>
             </div>
             <div class="recommend-card-body" v-loading="summariesLoading">
-              <div v-if="summariesDegraded" class="degrade-banner">
-                <el-icon><Warning /></el-icon>
-                报表服务暂不可用
-              </div>
+              <template v-if="summariesDegraded">
+                <div class="degrade-banner" role="alert">
+                  <el-icon><Warning /></el-icon>
+                  <span>报表历史读取失败</span>
+                  <el-button text @click="loadSummaries">重试</el-button>
+                </div>
+              </template>
               <template v-else>
                 <div v-for="s in renderedSummaries" :key="s.id" class="summary-item">
-                  <div class="summary-head" @click="toggleSummary(s.id)">
+                  <!-- 修前是裸 div + @click：报表历史的展开/收起是这里唯一的交互，
+                       键盘用户完全摸不到（全局 :focus-visible 描边救不了不可聚焦元素）。 -->
+                  <div
+                    class="summary-head"
+                    role="button"
+                    tabindex="0"
+                    :aria-expanded="expandedSummaryId === s.id"
+                    @click="toggleSummary(s.id)"
+                    @keydown.enter.prevent="toggleSummary(s.id)"
+                    @keydown.space.prevent="toggleSummary(s.id)"
+                  >
                     <span class="summary-period">{{ s.periodStart || '-' }} ~ {{ s.periodEnd || '-' }}</span>
                     <el-tag
                       size="small"
@@ -725,12 +873,7 @@ onMounted(async () => {
                     v-html="s.renderedContent"
                   ></div>
                 </div>
-                <div v-if="summariesDegraded" class="degrade-banner" role="alert">
-                  <el-icon><Warning /></el-icon>
-                  <span>报表历史读取失败</span>
-                  <el-button text @click="loadSummaries">重试</el-button>
-                </div>
-                <div v-if="summaries.length === 0 && !summariesLoading && !summariesDegraded" class="recommend-empty ui-text ui-text--secondary">
+                <div v-if="summaries.length === 0 && !summariesLoading" class="recommend-empty ui-text ui-text--secondary">
                   <EmptyState type="custom" compact hide-action
                     :title="`暂无${summaryTab === 'daily' ? '每日早报' : '每周总结'}记录，生成后会出现在这里`" />
                 </div>
@@ -832,7 +975,7 @@ onMounted(async () => {
 }
 
 .header-desc {
-  color: var(--gray-500);
+  color: var(--c-text-secondary);
   font-size: 13px;
   margin-left: 12px;
 }
@@ -842,22 +985,29 @@ onMounted(async () => {
   align-items: center;
   gap: 16px;
   padding: 12px 16px;
-  background: #f9fafb;
+  /* 修前 #f9fafb：同卡片内 .status-value 没有 color，继承 var(--c-text)（暗色主题
+     里是 #F5F7FA 一类近白），白字压近白底 = 1.05:1 —— solarized-dark / dark /
+     docket-dark 下「今日调用 / 剩余配额 / 已注册工具」三个数字完全不可见。 */
+  background: var(--c-bg-subtle);
+  border: 1px solid var(--c-border-light);
   border-radius: 8px;
   margin-bottom: 16px;
 }
 
 .status-label {
-  color: var(--gray-500);
+  color: var(--c-text-secondary);
   font-size: 13px;
 }
 
 .status-value {
   font-weight: 500;
+  /* 修前没有 color：暗色主题下继承近白，压在 #f9fafb 上看不见 */
+  color: var(--c-text);
 }
 
 .text-warning {
-  color: #e6a23c;
+  /* 修前 #e6a23c（Element Plus 默认色，不随主题翻面） */
+  color: var(--c-warning);
 }
 
 .main-tabs {
@@ -893,7 +1043,8 @@ onMounted(async () => {
 
 .tool-item {
   padding: 12px;
-  border: 1px solid #e5e7eb;
+  /* 修前 #e5e7eb */
+  border: 1px solid var(--c-border);
   border-radius: 6px;
 }
 
@@ -903,20 +1054,22 @@ onMounted(async () => {
 
 .tool-name {
   font-weight: 500;
-  color: #3b82f6;
+  /* 修前 #3b82f6 */
+  color: var(--c-primary);
 }
 
 .tool-category {
   font-size: 12px;
-  color: var(--gray-500);
-  background: #f3f4f6;
+  color: var(--c-text-secondary);
+  /* 修前 #f3f4f6：暗色主题里一枚白 chip */
+  background: var(--c-bg-subtle);
   padding: 2px 6px;
   border-radius: 4px;
 }
 
 .tool-description {
   font-size: 13px;
-  color: var(--gray-500);
+  color: var(--c-text-secondary);
 }
 
 /* 推荐引擎样式（设计哲学 §11.6） */
@@ -947,9 +1100,18 @@ onMounted(async () => {
   margin-bottom: 16px;
 }
 
+/* 窄窗口下不重排的话，两栏各剩一半宽度，任务名和推荐理由全被截断 */
+@media (max-width: 900px) {
+  .recommend-cards { grid-template-columns: 1fr; }
+}
+
 .recommend-card {
-  background: #FFFFFF;
-  border: 1px solid #E0E3E9;
+  /* 修前 #FFFFFF：卡片内所有正文都是 var(--c-text)（暗色主题里是 #F5F7FA 一类近白），
+     白字压白底 = 1.05:1 ——「今日推荐」tab 的任务名、推荐理由、学习洞察三栏、
+     候选记忆正文、关联洞察标题、报表历史周期，在三个暗色主题下**完全不可见**，
+     用户看到几张纯白方块，以为没有数据。 */
+  background: var(--c-bg-card);
+  border: 1px solid var(--c-border);
   border-radius: 8px;
   overflow: hidden;
 }
@@ -979,21 +1141,35 @@ onMounted(async () => {
   gap: 10px;
   padding: 10px 12px;
   border-radius: 6px;
-  border: 1px solid #E0E3E9;
+  border: 1px solid var(--c-border);
   margin-bottom: 8px;
-  transition: all var(--motion-fast) var(--ease-out);
+  /* 修前 transition: all：all 会把 padding/border-radius 一起插值 */
+  transition: background var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out);
 }
 
 .recommend-item:hover {
-  border-color: #C3CFE3;
-  background: #EDF1F8;
+  border-color: var(--c-border-strong);
+  /* 修前 #EDF1F8：行内文字是 var(--c-text)（暗色下近白），鼠标划过任意一条推荐，
+     该行文字当场消失（1.06:1），移开又出现。 */
+  background: var(--c-bg-hover);
+}
+
+.recommend-item:active {
+  background: var(--c-bg-selected);
+}
+
+.recommend-item:focus-visible {
+  outline: 2px solid var(--c-primary);
+  outline-offset: 1px;
 }
 
 .recommend-order {
   width: 24px;
   height: 24px;
   border-radius: 6px;
-  background: #EDF1F8;
+  /* 修前 #EDF1F8 配 var(--c-primary)：暗色主题里一枚白底序号，3.12:1 */
+  background: var(--c-primary-light);
   color: var(--c-primary);
   font-size: 12px;
   font-weight: 700;
@@ -1029,11 +1205,12 @@ onMounted(async () => {
   align-items: center;
   gap: 8px;
   padding: 10px 14px;
-  background: #F7F1E3;
-  border: 1px solid #E4D3A8;
+  /* 修前 #F7F1E3 / #E4D3A8 / #7A5B24：暗色主题里是一块亮奶油板 */
+  background: var(--c-warning-light);
+  border: 1px solid var(--c-warning);
   border-radius: 6px;
   font-size: 12px;
-  color: #7A5B24;
+  color: var(--c-warning);
 }
 
 /* 降级提示条（琥珀底） */
@@ -1043,11 +1220,12 @@ onMounted(async () => {
   gap: 8px;
   padding: 8px 12px;
   margin-bottom: 12px;
-  background: #F7F1E3;
-  border: 1px solid #E4D3A8;
+  /* 修前 #F7F1E3 / #E4D3A8 / #7A5B24：暗色主题里是一块亮奶油板 */
+  background: var(--c-warning-light);
+  border: 1px solid var(--c-warning);
   border-radius: 6px;
   font-size: 12px;
-  color: #7A5B24;
+  color: var(--c-warning);
 }
 
 /* 学习洞察 / 记忆确认 */
@@ -1070,6 +1248,12 @@ onMounted(async () => {
   grid-template-columns: repeat(3, 1fr);
   gap: 12px;
   padding: 4px 12px 12px;
+}
+
+/* 修前整个文件零 @media：三栏在窄窗口下不重排，每栏被压成一条。
+   对照 AIChatPanel 给自己的 starter grid 补了 900px 断点。 */
+@media (max-width: 900px) {
+  .insight-grid { grid-template-columns: 1fr; }
 }
 
 .insight-block {
@@ -1106,7 +1290,7 @@ onMounted(async () => {
 
 /* 报表历史 */
 .summary-item {
-  border: 1px solid #E0E3E9;
+  border: 1px solid var(--c-border);
   border-radius: 6px;
   margin: 0 4px 8px;
   overflow: hidden;
@@ -1118,11 +1302,24 @@ onMounted(async () => {
   gap: 10px;
   padding: 10px 12px;
   cursor: pointer;
-  transition: background var(--motion-fast);
+  /* 修前只有 background、没有曲线，落到浏览器默认 ease，不在
+     --ease-out / --ease-spring / --ease-in 之列 */
+  transition: background var(--motion-fast) var(--ease-out);
 }
 
 .summary-head:hover {
-  background: #EDF1F8;
+  /* 修前 #EDF1F8：同色文字是 var(--c-text)（暗色下近白），划过报表历史标题行时
+     该行文字当场消失（1.06:1） */
+  background: var(--c-bg-hover);
+}
+
+.summary-head:active {
+  background: var(--c-bg-selected);
+}
+
+.summary-head:focus-visible {
+  outline: 2px solid var(--c-primary);
+  outline-offset: -2px;
 }
 
 .summary-period {

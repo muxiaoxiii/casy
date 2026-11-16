@@ -57,10 +57,103 @@
 }
 .btn-danger.el-button:not(.is-disabled):hover,
 .btn-danger.el-button:not(.is-disabled):focus {
-  color: #fff;
+  /* 修前 color: #fff：--c-danger-contrast 在 8 套主题里**一个都没有定义**
+     （grep = 0 命中），而它的兄弟 --c-primary-contrast 8 套全有。
+     白字压在 --c-danger 上的对比度：slate 5.24 · rice-paper 6.73 ·
+     luminous-terra 6.46 · solarized-dark 3.30 · dark 3.38 ·
+     **docket-dark 2.15**。现在补上令牌后按主题取值。 */
+  color: var(--c-danger-contrast);
   background: var(--c-danger);
   border-color: var(--c-danger);
 }
 
 /* 列表键盘流光标（j/k/Enter/Esc，见 shared/composables/useListNavigation） */
 .nav-cursor { outline: 2px solid var(--c-primary); outline-offset: -1px; border-radius: var(--c-radius-md, 4px); }
+
+/* ── 编辑器补全浮层（全局，不能放进任何 <style scoped>） ──────────────────
+   两类浮层共用的样式：
+     · `.docs-suggestion-*` 由 suggestionPopup.js 用 document.createElement +
+       document.body.appendChild 挂到 **body 上**。scoped 块里的 :deep() 编译成
+       `[data-v-xxx] .docs-suggestion-*`，要求祖先带 scope id，而 body 上没有——
+       所以这些规则写在 WritingView.vue 的 scoped 块里等于没写：浮层既没有
+       position:fixed（内联 top/left 对 static 元素完全无效），也没有背景/边框/
+       阴影/max-height/z-index，于是一堆透明文字落在 body 末尾的常规文档流里，
+       也就是页面最底部、离光标几十屏。法条表 21 条，第 8 条以后直接伸出屏幕。
+     · `.wiki-link-*` 是 ProseMirror Decoration.widget，在编辑器 DOM 内部，
+       scoped 的 :deep() 确实能命中；但 WikiLinkSuggestion.ts 又写了一层内联
+       cssText（background:white / #e4e7ed / #f5f7fa / #999），内联优先，
+       暗色主题下照样是一块白盒子。内联只留布局，颜色一律交给这里。
+   集中到全局之后，三个入口（WritingView / DocumentGenView / DocWorkshopView /
+   KnowledgeNotebookView）都生效，也只有一份真相。 */
+.docs-suggestion-popup {
+  position: fixed;
+  background: var(--c-bg-card);
+  border: 1px solid var(--c-border);
+  border-radius: var(--c-radius-md, 6px);
+  box-shadow: var(--shadow-md, 0 4px 12px rgba(0, 0, 0, 0.15));
+  max-height: 200px;
+  overflow-y: auto;
+  z-index: 9999;
+  padding: 4px 0;
+  font-size: 13px;
+  color: var(--c-text);
+}
+.docs-suggestion-item {
+  padding: 6px 12px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  transition: background var(--motion-fast, 120ms) var(--ease-out, ease-out),
+    color var(--motion-fast, 120ms) var(--ease-out, ease-out);
+}
+.docs-suggestion-item.is-selected,
+.docs-suggestion-item:hover {
+  background: var(--c-primary-light);
+  color: var(--c-primary);
+}
+.docs-suggestion-value {
+  color: var(--c-text-secondary);
+  font-size: 12px;
+  margin-left: auto;
+}
+.docs-suggestion-empty {
+  padding: 6px 12px;
+  color: var(--c-text-secondary);
+}
+
+.wiki-link-suggestions {
+  position: absolute;
+  background: var(--c-bg-card);
+  border: 1px solid var(--c-border);
+  border-radius: 4px;
+  box-shadow: var(--shadow-md, 0 4px 16px rgba(0, 0, 0, 0.15));
+  max-height: 240px;
+  overflow-y: auto;
+  z-index: 1000;
+  min-width: 240px;
+  padding: 4px 0;
+  color: var(--c-text);
+}
+.wiki-link-item {
+  padding: 8px 12px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  transition: background var(--motion-fast, 120ms) var(--ease-out, ease-out);
+}
+.wiki-link-item:hover,
+.wiki-link-item.selected {
+  background: var(--c-bg-hover);
+  color: var(--c-primary);
+}
+.wiki-link-item .title { font-weight: 500; color: var(--c-text); }
+.wiki-link-item .category {
+  font-size: 12px;
+  color: var(--c-text-secondary);
+  margin-left: auto;
+  background: var(--c-bg-subtle);
+  padding: 2px 6px;
+  border-radius: 2px;
+}

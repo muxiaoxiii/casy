@@ -6,6 +6,9 @@ import { EditorView, keymap, placeholder as cmPlaceholder } from '@codemirror/vi
 import { markdown } from '@codemirror/lang-markdown'
 import { autocompletion } from '@codemirror/autocomplete'
 import { indentWithTab } from '@codemirror/commands'
+// 暗色判断统一走 theme.ts 的唯一名单。这里原来写死 ['dark','solarized-dark']，
+// 漏了 docket-dark（卷宗墨色）——那套主题下 CodeMirror 的 dark 标志是 false。
+import { DARK_THEMES } from '../../../shared/theme'
 
 const props = defineProps({
   modelValue: { type: String, default: '' },
@@ -40,7 +43,7 @@ function wikiLinkCompletion(context) {
 
 // 应用主题以 <html data-theme="..."> 为准（见 src/shared/theme.ts）
 function isDarkTheme() {
-  return ['dark', 'solarized-dark'].includes(document.documentElement.dataset.theme || '')
+  return DARK_THEMES.has(document.documentElement.dataset.theme || '')
 }
 
 const casyTheme = EditorView.theme({
@@ -94,11 +97,20 @@ onMounted(() => {
 })
 
 watch(() => props.modelValue, (value) => {
-  if (!view || value === view.state.doc.toString()) return
+  if (!view) return
+  const next = value || ''
+  if (next === view.state.doc.toString()) return
   applyingExternal = true
-  // 切换笔记：整体重建 state，撤销历史随之重置，
-  // 避免 Cmd+Z 把上一篇笔记的内容"撤"进当前笔记。
-  view.setState(buildState(value || ''))
+  // 同一篇笔记内的外部改写（插入文书引用 / 冲突合并 / 版本恢复）：只换文档，
+  // 保留光标位置与撤销栈。
+  // 切换笔记由父组件的 `:key="src-${selectedId}"` 重建组件，走不到这里；
+  // 整体 setState 会把光标弹回首行并清空撤销历史——用户自己打过的字再也撤不回去。
+  const anchor = Math.min(view.state.selection.main.head, next.length)
+  view.dispatch({
+    changes: { from: 0, to: view.state.doc.length, insert: next },
+    selection: { anchor },
+    scrollIntoView: true,
+  })
   applyingExternal = false
 })
 

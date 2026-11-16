@@ -9,14 +9,29 @@ export type AiConfig = { mode: string; apiUrl: string | null; apiKey: string | n
 
 export type AiProfile = { id: string; name: string; mode: string; apiUrl: string; model: string; hasApiKey?: boolean; apiKey?: string | null }
 
-export type AiProfiles = { profiles: AiProfile[]; activeId: string | null; dailyLimit: number; systemPrompt: string; embedding?: EmbeddingSettings | null }
+export type AiProfiles = { profiles: AiProfile[]; activeId: string | null; dailyLimit?: number; systemPrompt: string; embedding?: EmbeddingSettings | null }
 
 /**
  * AI 操作提案数据结构（P0-2：服务端不可绕过授权网关）
  */
 export type AiProposal = { id: string; toolName: string; targetEntityType: string; targetEntityId: string | null; preStateHash: string | null; payloadJson: string; authToken: string; expiresAt: string; status: string; createdAt: string; executedAt: string | null }
 
+/**
+ * 一次标注的结果。`assetId` 是新资产（派生 PNG），`originalAssetId` 是被标注的那张。
+ */
+export type AnnotationOutcome = { assetId: string; originalAssetId: string; width: number; height: number; byteSize: number }
+
 export type AppNotification = { id: string; type: string; title: string; body: string | null; payloadJson: string | null; createdAt: string | null; readAt: string | null }
+
+/**
+ * 一份归档副本。
+ */
+export type ArchiveCopy = { blobSha256: string; rootId: string; location: string; transport: string; size: number | null; copiedAt: string | null; copiedBy: string | null; verifiedSha256: string | null; state: string; logicallyDeletedAt: string | null; reclaimedAt: string | null }
+
+/**
+ * 建一份归档副本的报告。
+ */
+export type ArchiveCopyReport = { rootId: string; requested: number; copied: number; alreadyPresent: number; repaired: number; skippedLogicallyDeleted: number; failed: number; transferredBytes: number; failureReasons: string[]; copies: ArchiveCopy[] }
 
 /**
  * 领域条目
@@ -28,6 +43,11 @@ export type AreaDto = { id: string; name: string; description: string | null; ic
  */
 export type AreaStatsDto = { areaId: string; areaName: string; totalTasks: number; completedTasks: number; pendingTasks: number; totalCases: number }
 
+/**
+ * 一个根的自动同步开关状态。
+ */
+export type AutoSyncState = { rootId: string; paused: boolean; reason: string | null; pausedAt: string | null; pausedBy: string | null; artifacts: ForeignSyncArtifact[] }
+
 export type BackupFile = { filename: string; sizeBytes: number; modifiedAt: string; sha256: string | null; verified: boolean }
 
 export type CalendarEvent = { id: string; date: string; title: string; eventType: string; caseId: string; caseName: string; startTime?: string | null; endTime?: string | null; allDay?: boolean | null }
@@ -35,7 +55,7 @@ export type CalendarEvent = { id: string; date: string; title: string; eventType
 /**
  * 独立日程行（与投影 CalendarEvent 分离；投影时合并进月历数据）（B1 类型化）
  */
-export type CalendarEventRow = { id: string; title: string; eventDate: string; startTime: string | null; endTime: string | null; allDay: boolean; color: string | null; location: string | null; notes: string | null; caseId: string | null; taskId: string | null }
+export type CalendarEventRow = { id: string; title: string; eventDate: string; startTime: string | null; endTime: string | null; allDay: boolean; color: string | null; location: string | null; notes: string | null; caseId: string | null; taskId: string | null; eventType: string | null; reminderDate: string | null }
 
 /**
  * 补同步结果
@@ -45,6 +65,41 @@ export type CalendarSyncReport = { total: number; synced: number; failed: number
 export type CanvasEdge = { id: string; sourceNodeId: string; targetNodeId: string }
 
 export type CanvasFact = { id: string; fileId: string | null; knowledgeId: string | null; sourceCaseId: string | null; sourceTitle: string; page: number | null; excerpt: string; note: string | null; x: number; y: number }
+
+export type CaptureAssetInfo = { id: string; mediaType: string; originalName: string; sha256: string; byteSize: number; width: number | null; height: number | null; origin: string; originalAssetId: string | null; missingSince: string | null; createdAt: string; present: boolean }
+
+/**
+ * 剪贴板导入的结果：可能是文字（没有资产），也可能是图片。
+ */
+export type CaptureClipboardResult = { kind: string; inboxItemId: string; assetId: string | null }
+
+/**
+ * 捕获种类。写进 `inbox_capture_meta.capture_kind`，前端"截图/图片"筛选的依据。
+ */
+export type CaptureKind = "screenshot" | "clipboard_image" | "imported_file"
+
+/**
+ * 资产来源。写进 `capture_assets.origin`，也用于 GC 与备份核对。
+ */
+export type CaptureOrigin = "screenshot" | "clipboard_image" | "imported_file" | "sticky_image" | "annotation"
+
+export type CaptureOutcome = { inboxItemId: string; assetId: string }
+
+/**
+ * `capture_screen` 的结果。`status:'cancelled'` 是用户按了 Esc / 拒绝授权，
+ * **不是失败**——前端不该弹错误框，两个 ID 留空即可。
+ *
+ * 用单个 struct + 可选字段而不是 serde 的 `untagged` enum：specta 1.0.5 对
+ * `untagged` 变体注册不完整（实测导出时整个类型从 bindings.ts 里消失），
+ * 而 discriminated union 在前端的自然形态本来就是"status + 可空字段"。
+ */
+export type CaptureScreenResult = { status: string; inboxItemId?: string | null; assetId?: string | null }
+
+/**
+ * 一次 OCR 的结果。三个字段都是给界面做**知情决策**用的：
+ * `engine` 说用什么识的，`networked` 说有没有把图发出去，`text` 才是结果。
+ */
+export type CaptureTextRecognition = { assetId: string; text: string; engine: string; networked: boolean; endpoint: string | null; modelVersion: string | null; empty: boolean }
 
 /**
  * 案件数据结构
@@ -93,6 +148,16 @@ export type CaseTypeMetrics = { caseId: string; caseType: string; metrics: any }
 export type CaseUnifiedView = { id: string; caseName: string | null; caseNo: string | null; clientName: string | null; causeAction: string | null; track: string | null; status: string | null; court: string | null; caseLevel: string | null; operator: string | null; trialDate: string | null; filingDate: string | null; nextDeadline: string | null; nextHearing: string | null; updatedAt: string | null }
 
 /**
+ * 一次变更摘要附件的产物。
+ */
+export type ChangeSummaryEntry = { destination: string; baselineVersion: string | null; targetVersion: string | null; summary: DiffResult | null; note: string }
+
+/**
+ * 一次导出批次的变更摘要附件。
+ */
+export type ChangeSummaryReport = { mode: string; entries: ChangeSummaryEntry[]; degradedCount: number }
+
+/**
  * 对话消息：role ∈ { system, user, assistant }（tool 结果由前端拼为 user 前缀）
  */
 export type ChatMessage = { role: string; content: string }
@@ -135,6 +200,11 @@ export type CreateAreaOutput = { id: string }
 export type CreateKnowledgeInput = { blockType: string; title: string; category: string; content: string; tags: string | null; sourceType: string | null; sourceId: string | null; linkedCaseId: string | null; lawName: string | null; articleNo: string | null; effectiveDate: string | null; status: string; parentId: string | null }
 
 /**
+ * 一个版本在曲线下的命运。
+ */
+export type CurveDecision = { keep: boolean; tierLabel: string | null; slot: number; reason: string }
+
+/**
  * 仪表盘聚合数据
  */
 export type DashboardStats = { activeCount: number; totalCount: number; closedCount: number; deadlineWarnings: DeadlineResult[]; recentActivities: RecentActivity[]; byTrack: ([string, number])[] }
@@ -156,9 +226,49 @@ export type DeadlineRuleDto = { id: string; track: string; ruleName: string; leg
 export type DeadlineWarning = { deadlineId: string; caseId: string; caseName: string; deadlineName: string; dueDate: string; daysLeft: number; level: string; levelLabel: string; levelColor: string; message: string }
 
 /**
+ * 一次派生执行的结果。
+ */
+export type DerivationResult = { derivationId: string; processEventId: string; projection: string; targetPath: string; written: number; totalBytes: number }
+
+/**
+ * 一个销毁候选。
+ */
+export type DestructionCandidate = { revisionId: string; fileId: string | null; versionLabel: string; blobSha256: string | null; protection: string; ageSeconds: number; decision: CurveDecision; blockedByPin: boolean; blockedByHold: boolean; blockedByProtection: string | null; verdict: string }
+
+/**
+ * 一次"跑策略"的结果。生成的是**计划**，不是删除。
+ */
+export type DestructionPlan = { operationId: string; policyId: string; action: string; decayedCount: number; candidateCount: number; candidates: DestructionCandidate[]; blocked: DestructionCandidate[]; approvedBy: string | null; state: string }
+
+/**
+ * 一次逻辑执行的结果。
+ */
+export type DestructionRunReport = { operationId: string; processed: number; skipped: number; skipReasons: string[]; note: string }
+
+/**
  * 差异行
  */
 export type DiffLineDto = { type: string; line: number; text: string }
+
+/**
+ * 一处行级变更。
+ */
+export type DiffOp = { kind: DiffOpKind; oldLine: number | null; newLine: number | null; text: string }
+
+/**
+ * 一行的变更类型。
+ */
+export type DiffOpKind = "equal" | "insert" | "delete"
+
+/**
+ * 一次对比的结果。
+ */
+export type DiffResult = { mode: string; baselineLabel: string; targetLabel: string; baseline: TextLayer; target: TextLayer; ops: DiffOp[]; totals: DiffTotals; byClass: { [key: string]: ElementClassStats }; degradations: string[]; comparable: boolean; algorithmNote: string; rendered: string }
+
+/**
+ * 一次对比的总计。
+ */
+export type DiffTotals = { equalLines: number; insertedLines: number; deletedLines: number; changeBlocks: number }
 
 /**
  * Docsy 模板信息
@@ -183,6 +293,326 @@ export type DocumentPassage = { fileId: string; jobId: string; fileName: string;
 export type DocumentRegion = { text: string; bbox: number[]; confidence: number | null; wordBoxes?: number[][] | null }
 
 /**
+ * 取锁的输入。
+ */
+export type DossierAcquireLockInput = { fileId: string; holder: string; ttlSeconds: number | null; lockKind: string | null; note: string | null }
+
+/**
+ * 附加生成物与分包。
+ */
+export type DossierAttachments = { coverPage: boolean; tableOfContents: boolean; fileManifest: boolean; checksumManifest: boolean; changeSummary: boolean; maxFilesPerPart: number; maxBytesPerPart: number }
+
+/**
+ * check-in（存为新版本）的输入。
+ */
+export type DossierCheckInInput = { documentId: string | null; fileId: string | null; blobSha256: string | null; versionMajor: number; versionMinor: number; versionLabelRaw: string | null; orderBasis: string | null; scopeHash: string | null; author: string | null; changeNote: string | null; source: string | null; protection: string | null }
+
+/**
+ * 集合间关系的查询/写入参数。
+ */
+export type DossierCollectionLinkInput = { sourceCollectionId: string; targetCollectionId: string; type: string; status: string; reason: string }
+
+/**
+ * 四个集合级视图的一次查询结果。
+ */
+export type DossierCollectionViews = { mirrorCandidates: DossierMirrorCandidate[]; snapshotRelations: DossierSnapshotRelation[]; distributionSets: DossierDistributionSet[]; excerptLineage: DossierExcerptLineage[]; excerptLineageNote: string | null; mirrorThreshold: number; collectionsConsidered: number; collectionsTruncated: number; notes: string[] }
+
+/**
+ * 规格里的披露意图（`dossier_export_specs.disclosure_json`）。
+ *
+ * `recipient_kind` 是**唯一必填项**：没有它就无法确定事件类型，而猜一个类型
+ * 比不记事件更危险。`recipient`（具体名字）可以为空——空着比编一个名字好。
+ */
+export type DossierDisclosure = { recipient: string; recipientKind: string; channel: string; note: string }
+
+/**
+ * 一条披露事件（列表行）。
+ */
+export type DossierDisclosureEvent = { id: string; type: string; exportId: string | null; specId: string | null; specName: string | null; recipient: string | null; recipientKind: string | null; channel: string | null; occurredAt: string | null; actor: string | null; subject: string | null; payload: any | null; itemCount: number; items: DossierDisclosureItem[]; createdAt: string | null }
+
+/**
+ * 披露事件的一项：哪个文件的哪个版本，在导出物里的哪个位置。
+ */
+export type DossierDisclosureItem = { fileId: string | null; fileName: string | null; relativePath: string | null; blobSha256: string | null; destination: string | null; fileSize: number | null }
+
+/**
+ * 披露历史的筛选条件。
+ */
+export type DossierDisclosureQuery = { eventType: string | null; recipientKind: string | null; caseId: string | null; fileId: string | null; blobSha256: string | null; limit: number | null }
+
+/**
+ * 分发集合行（§12.1 表第三行）：一个目录与一次外发批次的交集。
+ */
+export type DossierDistributionSet = { collectionId: string; collectionPath: string | null; protectionPolicy: string; eventId: string; eventType: string; recipient: string | null; recipientKind: string | null; occurredAt: string | null; exportId: string | null; eventItemCount: number; intersectionCount: number; intersectionRatio: number; onlyInCollectionCount: number; onlyInEventCount: number; samples: string[]; deletable: boolean }
+
+/**
+ * 节选谱系行（§12.1 表第四行）。
+ */
+export type DossierExcerptLineage = { derivationId: string; kind: string; sourceRepresentationId: string | null; derivedRepresentationId: string | null; pageMap: any | null; pageMapConfirmed: boolean; status: string; evidence: any | null }
+
+/**
+ * 排除规则。三个布尔各自独立，附加模式串是 escape hatch。
+ */
+export type DossierExclusionRules = { internalAnnotations: boolean; analysisDrafts: boolean; quoteInfo: boolean; extraNameContains: string[]; excludedFileIds: string[] }
+
+/**
+ * 一次导出批次（`dossier_exports` 全列）。
+ */
+export type DossierExport = { id: string; specId: string; specVersion: number; state: string; targetPath: string | null; manifestJson: any; blobSetFingerprint: string | null; coverageJson: any; processEventId: string | null; actor: string | null; createdAt: string | null; completedAt: string | null; error: string | null; createdTargetDir: boolean }
+
+/**
+ * 覆盖证明（`dossier_exports.coverage_json` 的主体）。
+ *
+ * 需要 `Deserialize`：`export_coverage` 只读回这一份，不重算——
+ * 覆盖证明必须与写入那一刻的事实一致，重算会把"当时缺了哪个文件"抹掉。
+ */
+export type DossierExportCoverage = { sourceFingerprint: string; productFingerprint: string; sourceBlobCount: number; productBlobCount: number; coveredCount: number; missing: string[]; extra: string[]; coverageRatio: number; fullCoverage: boolean; failures: string[] }
+
+/**
+ * 一次导出计划（`dossier_exports.manifest_json` 的主体）。
+ *
+ * 需要 `Deserialize`：`run_export` 与恢复协议都从库里读回它，
+ * 不重跑计划——中断前算好的目标路径与指纹必须原样生效。
+ */
+export type DossierExportPlan = { exportId: string; specId: string; targetPath: string; projection: string; language: string; namingPolicyId: string | null; glossaryVersion: number; items: ExportPlanItem[]; excludedCount: number; blobSetFingerprint: string; attachments: DossierAttachments; zipOptions: DossierZipOptions; zipBaseName: string }
+
+/**
+ * 恢复协议对一批未完成导出的处置。
+ */
+export type DossierExportRecovery = { exportId: string; stateBefore: string; action: string; stateAfter: string; detail: string }
+
+/**
+ * 一次驱动（`run_export`）的结果。
+ */
+export type DossierExportRun = { exportId: string; state: string; targetPath: string; written: number; skipped: number; failed: number; coverage: DossierExportCoverage; attachmentsWritten: string[]; disclosureEventId: string | null; disclosureNote: string | null }
+
+/**
+ * 一条导出规格（`dossier_export_specs` 全列）。
+ */
+export type DossierExportSpec = { id: string; name: string; scopeQueryJson: any; projection: string; language: string; namingPolicyId: string | null; formFilterJson: any; exclusionRulesJson: any; attachmentsJson: any; outputFormat: string; targetPathTemplate: string; conflictPolicy: string; disclosureJson: any; outputOptionsJson: any; createdAt: string | null; updatedAt: string | null }
+
+/**
+ * 规格的强类型一侧（前端传这个，落库时拆成四个 JSON 列）。
+ */
+export type DossierExportSpecInput = { name: string; scopeQuery: DossierProjectionQuery; projection: string | null; language: string | null; namingPolicyId: string | null; formFilter: DossierFormFilter; exclusionRules: DossierExclusionRules; attachments: DossierAttachments; outputFormat: string | null; targetPathTemplate: string; conflictPolicy: string | null; disclosure: DossierDisclosure; outputOptions: DossierZipOptions }
+
+/**
+ * 一次批量强制解锁的结果。
+ */
+export type DossierForceUnlockReport = { released: number; skipped: number; lockIds: string[]; actor: string; reason: string; operationId: string }
+
+/**
+ * 形态取舍：扩展名 / 体积 / 分类白名单。
+ */
+export type DossierFormFilter = { includeExtensions: string[]; excludeExtensions: string[]; minBytes: number | null; maxBytes: number | null; categories: string[] }
+
+/**
+ * 一条术语（含核定状态）。
+ */
+export type DossierGlossaryTerm = { id: string; policyId: string; sourceTerm: string; targetTerm: string; domain: string | null; confirmedBy: string | null; confirmedAt: string | null; confirmed: boolean; notes: string | null }
+
+/**
+ * 对账报告（M0.3 完成判据：缺失/多余均为 0 或均有明确解释）。
+ */
+export type DossierImportReport = { rootId: string; manifestPath: string; expected: number; imported: number; skippedExisting: number; rejected: number; blobsCreated: number; spotChecked: number; mismatched: number; mismatches: DossierSpotCheckMismatch[]; extraInDb: string[]; missingInDb: string[]; nextCursor: string | null; manifestSha256: string | null; durationMs: number; nasWrites: number }
+
+/**
+ * 原地保存的输入。**没有版本号字段**——那正是重点。
+ */
+export type DossierInPlaceSaveInput = { fileId: string; blobSha256: string | null; author: string | null; changeNote: string | null }
+
+/**
+ * 待归类列表的一条。
+ */
+export type DossierIntakeItem = { id: string; fileId: string; fileName: string; relativePath: string | null; rootId: string | null; rootUri: string | null; rootKind: string | null; pathState: string; fileSize: number | null; blobSha256: string | null; sourceKind: string; sourceUri: string | null; observedAt: string | null; candidates: any | null; confidence: string | null; resolution: string | null; resolvedBy: string | null; resolvedAt: string | null; sameBlobInstances: number }
+
+/**
+ * M0.6：资料库内置视图的条目集合（只读）。
+ *
+ * 五个 M0 视图：待归类 / 未登记 / 哈希不一致 / 根离线 / 待恢复操作。
+ */
+export type DossierLibraryView = { key: string; label: string; description: string; items: any[]; total: number }
+
+/**
+ * 一条锁记录（`dossier_locks` 全列 + 文件侧三列，供"谁在改什么"直接显示）。
+ */
+export type DossierLock = { id: string; fileId: string; holder: string; acquiredAt: string | null; expiresAt: string; releasedAt: string | null; forcedBy: string | null; forcedReason: string | null; lockKind: string; note: string | null; createdAt: string | null; fileName: string | null; relativePath: string | null; rootUri: string | null }
+
+/**
+ * 某个文件的锁策略（给界面在"取锁"之前显示）。
+ */
+export type DossierLockPolicy = { fileId: string; extension: string | null; defaultKind: string | null; reason: string }
+
+/**
+ * 锁查询条件。
+ */
+export type DossierLockQuery = { fileId: string | null; holder: string | null; rootId: string | null; includeReleased: boolean | null; expiringWithinSeconds: number | null; limit: number | null }
+
+/**
+ * 一个文件的当前锁状态。**这是给第二个人的提示**（自检 3）。
+ */
+export type DossierLockStatus = { fileId: string; locked: boolean; lock: DossierLock | null; heldByOther: boolean; secondsRemaining: number; message: string; expiredSwept: number }
+
+/**
+ * 元数据变更的输入。**没有版本号字段，也不产生新 revision。**
+ */
+export type DossierMetadataPatch = { documentId: string | null; scopeHash: string | null; versionLabelRaw: string | null; metadataStatus: string | null; author: string | null; changeNote: string | null }
+
+/**
+ * 集合镜像候选行（§12.1 表第一行）。
+ */
+export type DossierMirrorCandidate = { sourceCollectionId: string; sourcePath: string | null; targetCollectionId: string; targetPath: string | null; commonBlobCount: number; sourceCoverage: number; targetCoverage: number; pathConsistency: number; nameChangeRate: number; onlyInSourceCount: number; onlyInTargetCount: number; contentChangedAtSamePath: number; onlyInSourceSamples: string[]; onlyInTargetSamples: string[]; protected: boolean; sourceProtectionPolicy: string; targetProtectionPolicy: string; deletable: boolean; status: string }
+
+/**
+ * 一条材料的命名预览。
+ */
+export type DossierNamePreview = { fileId: string; fileName: string; relativePath: string | null; rendered: RenderedName | null; error: string | null }
+
+/**
+ * 一条命名策略 DTO。`is_builtin` 的两套（zh / en）由迁移播种，
+ * 界面可以显示模板但不提供删除入口——删掉就没人知道默认口径是什么了。
+ */
+export type DossierNamingPolicy = { id: string; name: string; language: string; filenameTemplate: string; directoryTemplate: string; glossaryVersion: number; isBuiltin: boolean }
+
+/**
+ * 一次投影查询的结果。
+ */
+export type DossierProjection = { projection: string; language: string; namingPolicyId: string | null; groups: ProjectionGroup[]; unassignedCount: number; totalItems: number; distinctBlobs: number; totalBytes: number }
+
+/**
+ * 投影查询参数。`query_json` 的强类型一侧，前端传这个结构。
+ *
+ * 两个方向都要用：导出引擎把它序列化进 `dossier_export_specs.scope_query_json`，
+ * 读回来时再反序列化。`default` 让 `..Default::default()` 的展开写法可用。
+ */
+export type DossierProjectionQuery = { projection: string | null; language: string | null; namingPolicyId: string | null; rootId: string | null; caseId: string | null; resolvedOnly: boolean | null; limit: number | null }
+
+/**
+ * `dossier_remote_state` 的一行（含状态）。给界面列「远程观测到的路径」用。
+ */
+export type DossierRemoteStateRow = { path: string; state: string; blobSha256: string | null; size: number | null; mtimeMs: number | null; owner: string | null; observedAt: string | null; missingSince: string | null; missCount: number; quarantinedAt: string | null; quarantineReason: string | null; restoredAt: string | null }
+
+/**
+ * 一条 hold（`dossier_retention_holds` 全列）。
+ */
+export type DossierRetentionHold = { id: string; name: string; scopeQueryJson: string | null; reason: string; createdBy: string | null; createdAt: string | null; releasedBy: string | null; releasedAt: string | null }
+
+/**
+ * 一条 pin（`dossier_retention_pins` 全列）。
+ */
+export type DossierRetentionPin = { id: string; targetType: string; targetId: string; reason: string; pinnedBy: string | null; pinnedAt: string | null; releasedBy: string | null; releasedAt: string | null }
+
+/**
+ * 一条保留策略（`dossier_retention_policies` 全列，曲线已解析）。
+ */
+export type DossierRetentionPolicy = { id: string; name: string; scopeQueryJson: string | null; curve: RetentionCurve; action: string; eventField: string | null; enabled: boolean; createdBy: string | null; createdAt: string | null; updatedAt: string | null }
+
+/**
+ * 建/改保留策略的输入。
+ */
+export type DossierRetentionPolicyInput = { name: string; scopeQueryJson: string | null; curveJson: string | null; action: string | null; eventField: string | null; enabled: boolean | null }
+
+/**
+ * 回滚的输入。
+ */
+export type DossierRevertInput = { targetRevisionId: string; author: string | null; changeNote: string | null; protection: string | null }
+
+/**
+ * 一条版本记录（`dossier_revisions` 全列）。
+ */
+export type DossierRevision = { id: string; documentId: string | null; fileId: string | null; blobSha256: string | null; versionMajor: number; versionMinor: number; versionLabelRaw: string | null; versionSort: string | null; orderBasis: string; scopeHash: string | null; supersedesId: string | null; revertedFromId: string | null; author: string | null; changeNote: string | null; source: string; protection: string; metadataVersion: number; metadataStatus: string; createdAt: string | null; updatedAt: string | null }
+
+/**
+ * 版本链完整性报告。`dangling_pointers` / `cyclic_pointers` 都必须为空。
+ */
+export type DossierRevisionChain = { fileId: string; revisionCount: number; revertCount: number; danglingPointers: string[]; cyclicPointers: string[]; headVersion: string | null }
+
+/**
+ * 版本查询条件。
+ */
+export type DossierRevisionQuery = { documentId: string | null; fileId: string | null; blobSha256: string | null; protection: string | null; source: string | null; includeSuperseded: boolean | null; limit: number | null }
+
+/**
+ * 根记录 DTO（`dossier_roots` 全列）。
+ */
+export type DossierRoot = { id: string; workspaceId: string | null; uri: string; kind: string; onlineState: string; fingerprint: string | null; protectionPolicy: string; capabilities: any | null; lastSeenAt: string | null; createdAt: string | null; updatedAt: string | null }
+
+/**
+ * 写许可检查结论。M0 没有任何根级写命令，这个结构是给 M0.6 界面
+ * 「全程无写命令可用」提供依据的：界面据此禁用写入入口，而不是自己猜。
+ */
+export type DossierRootWriteAccess = { rootId: string; allowed: boolean; reason: string | null }
+
+/**
+ * 一条保存的视图（`dossier_saved_views` 全列）。
+ */
+export type DossierSavedView = { id: string; name: string; queryJson: any; sortJson: any | null; projection: string; language: string; namingPolicyId: string | null; exportable: boolean; viewSpecJson: any | null; createdAt: string | null; updatedAt: string | null }
+
+export type DossierScanMode = "quick" | "full"
+
+export type DossierScanOptions = { mode: DossierScanMode; excludedDirs?: string[] | null; subPath?: string | null }
+
+export type DossierScanReport = { rootId: string; mode: string; scannedFiles: number; scannedDirs: number; excludedDirs: number; symlinksSkipped: number; unreadable: number; newlyRegistered: number; stabilized: number; stagingDeferred: number; markedMissing: number; needsRehash: number; contentChanged: number; movesResolved: number; moveCandidates: number; proposalsCreated: number; inodeReliability: string; inodeNote: string | null; collectionsTouched: number; durationMs: number; nasWrites: number; errors: string[] }
+
+/**
+ * 快照关系行（§12.1 表第二行）。
+ */
+export type DossierSnapshotRelation = { snapshotCollectionId: string; snapshotPath: string | null; coveredCollectionId: string; coveredPath: string | null; capturedAt: string | null; coverage: number; addedInCovered: number; contentChangedAtSamePath: number; addedSamples: string[]; protected: boolean; deletable: boolean; status: string }
+
+/**
+ * 抽检不一致的明细（报告用）。
+ */
+export type DossierSpotCheckMismatch = { relativePath: string; expectedSha256: string | null; actualSha256: string | null; expectedSize: number | null; actualSize: number | null; reason: string }
+
+/**
+ * 一个同步项（`dossier_sync_items` 全列）。
+ */
+export type DossierSyncItem = { jobId: string; seq: number; kind: string; side: string; path: string; blobSha256: string | null; size: number | null; localFileId: string | null; otherPath: string | null; otherBlobSha256: string | null; attribution: string; actor: string | null; phase: string; error: string | null; evidenceJson: string | null }
+
+/**
+ * 一个同步批次（`dossier_sync_jobs` + 关联 operation 的状态）。
+ */
+export type DossierSyncJob = { id: string; rootId: string; operationId: string; direction: string; actor: string | null; reason: string | null; state: string; createdAt: string | null; finishedAt: string | null }
+
+/**
+ * 一次同步计划（差分结果 + 批次信息）。
+ */
+export type DossierSyncPlan = { jobId: string; operationId: string; rootId: string; direction: string; state: string; actor: string | null; itemCount: number; pushCount: number; pullCandidateCount: number; sameBlobTwoPathsCount: number; samePathTwoBlobsCount: number; inSyncCount: number; localDeletedRemotePresentCount: number; items: DossierSyncItem[] }
+
+/**
+ * 一次同步运行的报告。
+ */
+export type DossierSyncRunReport = { jobId: string; operationId: string; rootId: string; state: string; transferredBytes: number; transferredFiles: number; recordedOnly: number; twoLocationsKept: number; diverged: number; failed: number; failureReasons: string[]; localDeletionsNotPropagated: number; note: string }
+
+/**
+ * 一次 triage 的结果统计。
+ */
+export type DossierTriageReport = { scanned: number; resolved: number; leftUnclassified: number; duplicates: number; multipleCandidates: number; noEvidence: number; proposalsCreated: number; aiCalls: number }
+
+/**
+ * ZIP 产出选项（`dossier_export_specs.output_options_json`，M1.6）。
+ *
+ * 不塞进 `attachments_json`：那一列管"附带来什么文件"，压缩级别不是附件。
+ * 分包上限仍走 `attachments.max_files_per_part` / `max_bytes_per_part`
+ * （v53 起就叫 per_part，语义就是分包，不另开一套）。
+ */
+export type DossierZipOptions = { compressionLevel: number | null; includeManifest: boolean }
+
+/**
+ * 第三类 AI 初筛的请求。
+ */
+export type DoubtfulScreenRequest = { buildId: string; fileId: string; actor: string }
+
+/**
+ * 第三类 AI 初筛的结果。
+ *
+ * `needs_human_confirmation` **恒为 true**——追加规格 §4.3 路径 2 的硬约束：
+ * 初筛结果不得跳过人工确认直接落盘。把它做成字段而不是在界面上写死 `true`，
+ * 是为了让测试能断言这条约束，而不是只断言一个按钮存在。
+ */
+export type DoubtfulScreenResult = { buildId: string; fileId: string; originalName: string; suggestion: string; docType: string; rationale: string; excerpt: string; excerptChars: number; observationId: string | null; needsHumanConfirmation: boolean; degraded: string | null }
+
+/**
  * 草稿实体（docs 域）
  *
  * 契约（审查 P1-1）：Tauri v2 **只对入参**做 camelCase→snake_case 自动转换，
@@ -197,7 +627,18 @@ export type DraftVersion = { version: number; title: string; content: string | n
 
 export type EditorTask = { id: string; title: string; completed: boolean; missing: boolean }
 
+/**
+ * 一类元素的变更统计。FrameMaker 的 summary 要的是"每类元素各改了多少"，
+ * 不是一堆行号——行号是给人逐行看的，类别是给签字的人看的。
+ */
+export type ElementClassStats = { inserted: number; deleted: number }
+
 export type EmbeddingSettings = { profileId: string; model: string; chunkChars: number }
+
+/**
+ * 一个实体上挂着的资产。`missing_since` 非空时前端要显示"文件缺失"而不是裂图。
+ */
+export type EntityAssetLinkDto = { assetId: string; role: string; mediaType: string; originalName: string; width: number | null; height: number | null; byteSize: number; missingSince: string | null; originalAssetId: string | null }
 
 /**
  * 单条变更记录
@@ -210,6 +651,14 @@ export type EntityAuditEventDto = { id: string; aggregateType: string; aggregate
 export type ExcelInspectResult = { sheetName: string; totalRows: number; detectedHeaderRow: number; columns: ColumnMappingRecommendation[]; previewRows: { [key: string]: any }[] }
 
 /**
+ * 计划中的一项。`destination` 是相对目标目录的路径，不含目标根。
+ *
+ * 需要 `Deserialize`：`manifest_json` 是导出计划的唯一凭据，恢复协议读回它，
+ * 不重算——中断前定好的目标路径与指纹必须原样生效。
+ */
+export type ExportPlanItem = { fileId: string; sourcePath: string; destination: string; expectedSha256: string | null; fileSize: number | null; excludedBecause: string | null; groupPath: string; renderedFilename: string; lostFragments: LostFragment[] }
+
+/**
  * 导出结果响应
  *
  * 契约（审查 P1-1）：同上。缺 rename_all 时前端 `result.data.outputPath`
@@ -217,6 +666,19 @@ export type ExcelInspectResult = { sheetName: string; totalRows: number; detecte
  * （`DocumentGenView.vue:499` / `:506`）。
  */
 export type ExportResponse = { outputPath: string; fileSize: number; exportedAt: string }
+
+/**
+ * 一次另存的结果。`replayed=true` 表示这是同一 operationId 的重复调用，
+ * 后端没有创建第二个目标——UI 应当显示"已保存过"而不是又弹一个成功。
+ */
+export type ExportResult = { receiptId: string; targetKind: string; targetId: string; targetAssetId: string | null; targetLabel: string; replayed: boolean }
+
+/**
+ * 另存目标。扁平结构而不是嵌套 enum：前端一个表单供四种目标共用，
+ * Rust 侧用「哪些字段是 None」判断这个目标需要什么，比反序列化嵌套 enum
+ * 之后的逐变体 match 更好校验，也不会因为前端多传一个字段就整份失败。
+ */
+export type ExportTarget = { kind: string; title: string | null; category: string | null; tags: string | null; caseId: string | null; fileCategory: string | null; taskName: string | null; dueDate: string | null; dueTime: string | null; eventDate: string | null; startTime: string | null; endTime: string | null; allDay: boolean | null; location: string | null; notes: string | null; relatedCaseId: string | null }
 
 export type FactHistoryDto = { id: string; sequence: number; eventType: string; payload: string; createdAt: string }
 
@@ -265,6 +727,11 @@ export type FolderTemplateInput = { id: string | null; name: string | null; case
  */
 export type FolderTemplateOutput = { id: string; name: string; caseType: string; isBuiltin: number; directories: any; fileNaming: any | null; createdAt: string | null }
 
+/**
+ * 发现的其他同步软件产物。
+ */
+export type ForeignSyncArtifact = { path: string; marker: string; meaning: string }
+
 export type GlobalSearchResult = { itemType: string; id: string; title: string; category: string; snippet: string | null; caseId: string | null }
 
 /**
@@ -276,6 +743,16 @@ export type GraphEdgeDto = { source: string; target: string; type: string }
  * 图谱节点
  */
 export type GraphNodeDto = { id: string; name: string; type: string; category: string | null }
+
+/**
+ * 一次动作触发的护栏判定结果。
+ */
+export type GuardrailDecision = { tier: GuardrailTier; heavyCase: string | null; reason: string; changeNoteRequired: boolean }
+
+/**
+ * 一动作落在哪一档。
+ */
+export type GuardrailTier = "light" | "heavy"
 
 export type HearingDto = { lifecycleStatus: string; changeReason: string; id: string; caseId: string; hearingRecord: string; hearingName: string | null; hearingDate: string; venue: string | null; attendees: string | null; judges: string | null; court: string | null; caseLevel: string | null; contactInfo: string | null; actualStatus: string | null; createdAt: string | null }
 
@@ -304,13 +781,18 @@ export type ImportReport = { cases: number; logs: number; hearings: number; task
 export type ImportResult = { total: number; created: number; updated: number; skipped: number; errors: string[] }
 
 /**
+ * 一条另存回执。`list_inbox_exports` 让界面说清"这条收件项已经送到过哪里"。
+ */
+export type InboxExportReceipt = { receiptId: string; inboxItemId: string; targetKind: string; targetId: string | null; targetAssetId: string | null; targetLabel: string | null; targetPath: string | null; state: string; error: string | null; createdAt: string; updatedAt: string }
+
+/**
  * 收件箱列表项（B1 类型化：返回侧 Value → 强类型）
  *
  * 空值口径：title/contentText/aiCategory/aiConfidence/sourcePath/userCategory/createdAt
  * 在 SQL 层 COALESCE 归一为 '' / 0（前端手写契约按非空建模；null 与 ''
  * 在展示层真值判断等价），其余可空字段保持 Option。
  */
-export type InboxItemDto = { id: string; sourceType: string; sourcePath: string; sourceUrl: string | null; sourceTime: string | null; title: string; contentText: string; aiCategory: string; aiConfidence: number; aiExtracted: any | null; aiSuggestedCaseId: string | null; status: string; userCategory: string; linkedCaseId: string | null; filedTo: string | null; filedAs: string | null; knowledgeMark: number; createdAt: string; processedAt: string | null }
+export type InboxItemDto = { id: string; sourceType: string; sourcePath: string; sourceUrl: string | null; sourceTime: string | null; title: string; contentText: string; aiCategory: string; aiConfidence: number; aiExtracted: any | null; aiSuggestedCaseId: string | null; status: string; userCategory: string; linkedCaseId: string | null; filedTo: string | null; filedAs: string | null; knowledgeMark: number; createdAt: string; processedAt: string | null; captureKind: string | null; assetId: string | null }
 
 /**
  * 批处理进度
@@ -375,6 +857,22 @@ export type KnowledgeWithBlocksDto = { item: KnowledgeItemDto; blocks: Knowledge
 export type LinkDto = { id: string; sourceType: string; sourceId: string; targetType: string; targetId: string; anchor: string | null; label: string | null; createdAt: string | null; targetTitle: string | null }
 
 /**
+ * 同专利关联案件簇：`patent_app_no` 相同但请求方（`client_name`）不同的两个以上案件。
+ *
+ * 这是"关联案件（同专利不同请求方）"的可观测定义：只认库里已有的两列，
+ * 不引入推测性的案件关系表（`dossier_case_links` 尚不在任何已建表清单内）。
+ */
+export type LinkedPatentGroup = { patentAppNo: string; patentName: string | null; cases: ProjectionCase[] }
+
+/**
+ * 信息保留检查发现的"将丢失片段"。
+ *
+ * 需要 `Deserialize`：导出计划（`dossier_exports.manifest_json`）里带这份清单，
+ * 恢复协议读回计划时不重算——中断前发现的丢失片段必须原样生效。
+ */
+export type LostFragment = { kind: string; fragment: string; offset: number; reason: string }
+
+/**
  * 映射条目（B1 类型化：入参直用强类型，缺省口径与原 parse_mappings 一致）
  */
 export type MappingEntry = { feishuFieldName: string; feishuFieldType: number; localColumn: string; syncDirection: string; isFormula: boolean; isLink: boolean }
@@ -391,6 +889,24 @@ export type McpPendingWrite = { id: string; tool: string; arguments: string; sta
 export type MonthTrendPoint = { month: string; created: number; completed: number }
 
 export type NameCount = { label: string; value: number }
+
+/**
+ * 渲染输入的字段值。**每个字段要么有证据、要么 None。**
+ *
+ * 这里刻意不用 `String` 而用 `Option<String>`：空串与"没有证据"是两件事，
+ * 后者必须省略 token 而不是渲染出一个空片段。
+ */
+export type NamingFields = { caseNo: string | null; caseShort: string | null; docType: string | null; stage: string | null; subject: string | null; docDate: string | null; version: string | null; patentNo: string | null; evidenceNo: string | null; originalName: string | null; ext: string | null; seq: number | null }
+
+/**
+ * 预检发现的问题。**没有一类是"已自动修复"的**——全部要人看一眼。
+ */
+export type NamingIssue = { kind: string; severity: string; detail: string; subject: string }
+
+/**
+ * 遍历选项。
+ */
+export type ObserveOptions = { subPath: string | null; excludedDirs: string[] | null; forceRehash: boolean }
 
 export type PageIndexImportResultDto = { knowledgeId: string; childCount: number; reused: boolean }
 
@@ -428,6 +944,21 @@ export type ProcessingCenter = { jobs: ProcessingJob[]; services: ProcessingJob[
 export type ProcessingJob = { id: string; kind: string; title: string; status: string; stage: string; caseId: string | null; caseName: string | null; fileId: string | null; knowledgeId: string | null; outputPath: string | null; error: string | null; current: number; total: number; progress: number; elapsedSeconds: number; remainingSeconds: number | null; pageTiming: DocumentPageTiming | null; createdAt: string; updatedAt: string; canCancel: boolean }
 
 /**
+ * 一个案件在投影里的摘要。
+ */
+export type ProjectionCase = { id: string; caseNo: string | null; caseName: string | null; clientName: string | null; ourRole: string | null; patentAppNo: string | null; patentName: string | null; itemCount: number }
+
+/**
+ * 投影里的一个分组。`children` 支持嵌套（by_case → 阶段）。
+ */
+export type ProjectionGroup = { key: string; label: string; groupKind: string; items: ProjectionItem[]; children: ProjectionGroup[]; cases: ProjectionCase[]; linkedPatentGroups: LinkedPatentGroup[]; totalBytes: number }
+
+/**
+ * 一条投影里的材料（文件实例级）。
+ */
+export type ProjectionItem = { fileId: string; fileName: string; relativePath: string | null; rootId: string | null; rootUri: string | null; rootKind: string | null; blobSha256: string | null; fileSize: number | null; stageBasis: string; stage: string | null; docType: string | null; documentDate: string | null; evidenceLabel: string | null; partyRole: string | null; caseId: string | null; caseNo: string | null; caseName: string | null; clientName: string | null; ourRole: string | null; patentAppNo: string | null; patentName: string | null; intakeConfidence: string | null }
+
+/**
  * 字段级 Diff 行（before = 目标实体当前值，after = 提案将写入的值）
  */
 export type ProposalFieldDiff = { field: string; before: any | null; after: any | null; changed: boolean }
@@ -437,6 +968,11 @@ export type ProposalFieldDiff = { field: string; before: any | null; after: any 
  */
 export type ProposalPreviewDto = { proposal: AiProposal; targetEntityName: string | null; currentState: any | null; fieldDiffs: ProposalFieldDiff[] }
 
+/**
+ * 一条隔离区记录。
+ */
+export type QuarantinedRemote = { rootId: string; path: string; blobSha256: string | null; size: number | null; missingSince: string | null; missCount: number; quarantinedAt: string | null; quarantineReason: string | null; recoverable: boolean }
+
 export type QueueReport = { queued: number; upToDate: number; alreadyQueued: number }
 
 /**
@@ -445,6 +981,8 @@ export type QueueReport = { queued: number; upToDate: number; alreadyQueued: num
 export type QuickJudgeResult = { category: string; confidence: number; strength: string; recommendations: QuickRecommendation[]; aiAvailable: boolean; aiAnalyzed: boolean }
 
 export type QuickRecommendation = { action: string; targetCaseId: string | null; targetCaseName: string | null; targetFolder: string | null; intent: any | null; reason: string }
+
+export type ReadCaptureAssetResult = { data: string; mediaType: string }
 
 /**
  * 最近活动条目
@@ -468,6 +1006,16 @@ export type ReminderLogEntry = { id: string; ruleId: string; caseId: string | nu
 export type ReminderRule = { id: string; name: string; triggerType: string; triggerValue: number | null; channels: string; messageTemplate: string | null; caseTypes: string | null; enabled: boolean; createdAt: string | null }
 
 /**
+ * 远程侧的一条路径观测。
+ */
+export type RemoteObservation = { path: string; blobSha256: string | null; size: number; mtimeMs: number | null; owner: string | null }
+
+/**
+ * 刷新 `dossier_remote_state` 的报告。
+ */
+export type RemoteRefreshReport = { rootId: string; observed: number; newlySeen: number; rehashed: number; reusedHash: number; missing: number; quarantined: number; restored: number; outOfScopeUntouched: number; unreadable: string[]; rootOffline: boolean }
+
+/**
  * 渲染结果响应
  *
  * 契约（审查 P1-1）：Tauri v2 **只对入参**做 camelCase→snake_case 自动转换，
@@ -477,6 +1025,25 @@ export type ReminderRule = { id: string; name: string; triggerType: string; trig
  * 告警永不显示（生成正式文书时唯一的占位符防线）。
  */
 export type RenderResponse = { html: string; text: string; usedFields: { [key: string]: string }; missingFields: string[] }
+
+/**
+ * 一次渲染的完整结果：提案 + 它自带的所有警告。
+ */
+export type RenderedName = { filename: string; directory: string; tokensUsed: string[]; tokensOmitted: string[]; glossaryFallbacks: string[]; lostFragments: LostFragment[]; issues: NamingIssue[]; numberConflicts: NamingIssue[] }
+
+/**
+ * 分层衰减曲线。
+ *
+ * 档位**从细到粗**排列，先匹配到的先用：一个版本只要被任何一档留下就活着。
+ * 所有档都盖不住的版本（比最粗那档还老）进入衰减候选，除非被 pin / hold /
+ * 定稿保护挡住。
+ */
+export type RetentionCurve = { tiers: RetentionTier[]; maxAgeSeconds: number | null }
+
+/**
+ * 一档：`within_seconds` 之内，每 `every_seconds` 留一个（留最新的那个）。
+ */
+export type RetentionTier = { withinSeconds: number; everySeconds: number; label: string }
 
 /**
  * R-06：重试结果。reused=true 表示同一文件同一哈希已有完成结果，直接复用而未重跑。
@@ -509,13 +1076,125 @@ export type SearchTaskDto = { id: string; taskName: string; dueDate: string | nu
  */
 export type SheetInfo = { name: string; rowCount: number; columnCount: number }
 
+/**
+ * 暂存架里的一项。只回元数据，不回字节——暂存架可能躺着几十张图。
+ */
+export type ShelfItem = { assetId: string; mediaType: string; originalName: string; width: number | null; height: number | null; byteSize: number; ordinal: number; missingSince: string | null; originalAssetId: string | null }
+
+/**
+ * 一条骨架构建批次（库里的那一行）。
+ */
+export type SkeletonBuild = { id: string; operationId: string; skeletonRoot: string; sourceRoot: string; skeletonVersion: number; state: string; actor: string; sourceFileCount: number; itemCount: number; blobCount: number; totalBytes: number; error: string | null; createdAt: string; updatedAt: string }
+
+/**
+ * 执行结果。
+ */
+export type SkeletonBuildReport = { buildId: string; state: string; written: number; skipped: number; failed: number; totalBytes: number; partTargets: ([string, string])[]; error: string | null }
+
+/**
+ * 一条被排除的源文件，以及排除它的理由。
+ */
+export type SkeletonExcludedItem = { path: string; reason: string }
+
+/**
+ * `.dossier-skeleton.json`：机读权威绑定。
+ */
+export type SkeletonManifest = { skeletonVersion: number; buildId: string; sourceRoot: string; skeletonRoot: string; actor: string; createdAt: string; parts: string[]; entries: SkeletonManifestEntry[]; summary: SkeletonSummary }
+
+/**
+ * 一条绑定。字段名与追加规格 §5 的点名逐一对应。
+ */
+export type SkeletonManifestEntry = { fileId: string; blobSha256: string; originalName: string; originalPath: string; timeType: string; timePeriod: string | null; caseCategory: string; processStage: string | null; attributionLevel: string; attributionConfidence: string; evidence: string[]; destination: string; locations: string[]; containerPath: string | null; innerPath: string | null; nameEncoding: string }
+
+/**
+ * 阶段一的执行计划。**只读阶段算出来的全部事实**，没有它不落一笔。
+ */
+export type SkeletonPlan = { skeletonRoot: string; sourceRoot: string; actor: string; skeletonVersion: number; items: SkeletonPlanItem[]; directories: string[]; sourceFileCount: number; physicalCopyCount: number; totalBytes: number; warnings: SkeletonWarning[]; planHash: string }
+
+/**
+ * 计划里的一条。**一条对应一个 blob**（不是一次出现）。
+ */
+export type SkeletonPlanItem = { fileId: string; sourcePath: string; originalPath: string; originalName: string; category: string; timeType: string; timePeriod: string | null; processStage: string | null; attributionLevel: string; attributionConfidence: string; evidence: string[]; blobSha256: string; size: number; destination: string; locations: string[]; containerPath: string | null; innerPath: string | null; nameEncoding: string; physical: boolean; excludedBecause: string | null }
+
+/**
+ * 计划预览（给界面）。字段与 `SkeletonPlan` 一一对应，但 `items` 只带
+ * 界面要看的列——整份 manifest 太大，不该整份塞进 IPC。
+ */
+export type SkeletonPlanPreview = { skeletonRoot: string; sourceRoot: string; skeletonVersion: number; planHash: string; sourceFileCount: number; physicalCopyCount: number; totalBytes: number; directories: string[]; partTargets: ([string, string])[]; warnings: SkeletonWarning[]; groups: SkeletonPreviewGroup[]; excluded: SkeletonExcludedItem[] }
+
+/**
+ * 预览里的一个精简分组。
+ */
+export type SkeletonPreviewGroup = { ordinal: number; rule: string; label: string; count: number; samplePaths: string[]; category: string | null; attributionLevel: string; attributionConfidence: string; evidence: string[]; fileIds: string[] }
+
+/**
+ * 一个虚拟投影。**只算不写**：界面内即时切换，不生成第二套物理目录树。
+ */
+export type SkeletonProjection = { projection: string; groups: SkeletonProjectionGroup[]; ungrouped: number }
+
+/**
+ * 一个虚拟投影组。
+ *
+ * 注意与 `views::ProjectionGroup` **不是同一个东西**：那边是记录层的投影分组，
+ * 带 `children` / `cases` / `linked_patent_groups`，回答"卷宗里有哪些案件"；
+ * 这边只回答"骨架条目按这个投影怎么分堆"，所以另起一个名字。
+ * 同名会让 specta 直接报 DuplicateTypeName。
+ */
+export type SkeletonProjectionGroup = { key: string; label: string; fileIds: string[]; count: number }
+
+export type SkeletonSummary = { sourceFileCount: number; entryCount: number; blobCount: number; totalBytes: number; byCategory: { [key: string]: number }; byTimeType: { [key: string]: number }; byLevel: { [key: string]: number }; missingCount: number; doubtfulCount: number; warningCount: number }
+
+/**
+ * 一处需要在计划预览里让人看一眼的冲突/警告。
+ */
+export type SkeletonWarning = { kind: string; paths: string[]; detail: string }
+
 export type SmartRuleApplyResult = { fileId: string; matchedRules: string[]; actionsApplied: string[] }
 
 export type SmartRuleDto = { id: string; name: string; enabled: boolean; matchField: string; matchPattern: string; actionType: string; actionPayload: string; createdAt: string | null; updatedAt: string | null }
 
+/**
+ * 两版之间的 diff。回答「这次整理改了什么」。
+ */
+export type SnapshotDiff = { fromSnapshotId: string | null; toSnapshotId: string; added: SnapshotEntry[]; removed: SnapshotEntry[]; modified: SnapshotEntry[]; moved: SnapshotEntry[]; unchangedCount: number; blobSetIdentical: boolean; note: string }
+
+/**
+ * 一版结构快照的一条路径。
+ */
+export type SnapshotEntry = { path: string; blobSha256: string | null; size: number | null; mtimeMs: number | null; change: string; fromPath: string | null }
+
 export type SnapshotReport = { assets: number; files: number; cases: number; logs: number; hearings: number; tasks: number; officials: number; relations: number; sourceRecords: number; sourceLinks: number; skipped: number; warnings: string[] }
 
 export type SourceLocation = { pageNumber: number; regionIndex: number | null; bbox: number[] | null; width: number | null; height: number | null }
+
+export type StickyDeliveryReceipt = { operationId: string; noteId: string; targetKind: string; targetId: string | null; targetLabel: string; state: string; error: string | null; replayed: boolean; createdAt: string; updatedAt: string }
+
+/**
+ * 便签投递目标（§6.4）。`noteSnapshot` 只有 inbox 目标用得上：送入收件箱要的是
+ * "那一刻的字条内容"，之后便签再改也不该静默改写已经处理过的收件项。
+ */
+export type StickyDeliveryTarget = { kind: string; title: string | null; taskName: string | null; eventDate: string | null; startTime: string | null; endTime: string | null; allDay: boolean | null; caseId: string | null; category: string | null; notes: string | null }
+
+export type StickyNoteDetail = { id: string; title: string; bodyMarkdown: string; color: string; revision: number; createdAt: string; updatedAt: string; assetIds: string[] }
+
+/**
+ * 便签列表项。`preview` 是正文的纯文本前缀——列表页只要一眼能认出是哪张条，
+ * 把整篇 Markdown 传给列表会让"打开便签管理页"变成一次几百 KB 的 IPC。
+ */
+export type StickyNoteSummary = { id: string; title: string; preview: string; color: string; revision: number; createdAt: string; updatedAt: string; assetCount: number; isOpen: boolean }
+
+/**
+ * 更新结果。`status` 用字符串而不是 enum：`saved` / `conflict` 两种情况前端要
+ * 走完全不同的分支，而冲突时还必须把 `currentNote` 带回去给用户看。
+ */
+export type StickyUpdateResult = { status: string; note: StickyNoteDetail | null; currentNote: StickyNoteDetail | null; message: string | null }
+
+export type StickyWindowState = { noteId: string; deviceId: string; x: number | null; y: number | null; width: number | null; height: number | null; displayId: string | null; isOpen: boolean; alwaysOnTop: boolean }
+
+/**
+ * 一版结构快照（头 + 统计）。
+ */
+export type StructureSnapshot = { id: string; rootId: string; kind: string; parentId: string | null; actor: string | null; note: string | null; blobSetFingerprint: string | null; entryCount: number; totalSize: number; createdAt: string | null; added: number; removed: number; modified: number; unchanged: number; moved: number }
 
 /**
  * 分表导入配置 (支持关联任务、庭审、办案日志分表)
@@ -526,6 +1205,11 @@ export type SubtableImportConfig = { targetEntity: string; headerRow: number; co
  * 分表导入报告
  */
 export type SubtableImportReport = { targetEntity: string; totalRowsProcessed: number; createdCount: number; linkedCasesCount: number; unlinkedCount: number; failedCount: number; errors: string[] }
+
+/**
+ * 崩溃恢复的报告。
+ */
+export type SyncRecoveryReport = { rootId: string; interruptedJobs: DossierSyncJob[]; reverified: number; requeued: number; orphanTemps: string[]; orphanTempsRemoved: number; resumable: boolean; note: string }
 
 export type SyncResult = { direction: string; success: boolean; message: string; conflict: boolean; localEtag: string | null; remoteEtag: string | null }
 
@@ -553,6 +1237,19 @@ export type TemplateField = { name: string; field_type: string; default_value: s
  * 模板列表响应
  */
 export type TemplateListResponse = { templates: DocsyTemplate[]; total: number }
+
+/**
+ * 一侧的文本层抽取结果。
+ */
+export type TextLayer = { source: TextSource; text: string; degradation: string | null; lineCount: number; charCount: number }
+
+/**
+ * 一段文本层是从哪种容器里抽出来的。
+ *
+ * 这个枚举存在的唯一目的是让"降级"有地方说：同一个 `DiffResult`，
+ * 扫描件来的和 docx 来的，可信度完全不同。
+ */
+export type TextSource = "plain" | "pdf" | "docx" | "structured"
 
 export type TimelineEvent = { id: string; sourceTable: string; sourceId: string; eventDate: string; eventType: string; title: string; detail: string | null; icon: string; color: string }
 

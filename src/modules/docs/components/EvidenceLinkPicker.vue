@@ -11,11 +11,20 @@
     <div class="picker-section">
       <div class="picker-label ui-text--caption ui-text--strong">目标类型</div>
       <div class="type-cards ui-grid">
+        <!-- 修前是裸 <div> 挂 @click：插入证据链接三步流程的第二步
+             （选目标类型）整块 keyboard 不可达。同模块 DocWorkshopView 的
+             draft-item 就规范地写了 role/tabindex/@keydown。 -->
         <div
           v-for="t in targetTypes"
           :key="t.value"
           :class="['type-card', { active: targetType === t.value }]"
+          role="button"
+          :tabindex="0"
+          :aria-pressed="targetType === t.value ? 'true' : 'false'"
+          :aria-label="`目标类型：${t.label}`"
           @click="switchType(t.value)"
+          @keydown.enter.prevent="switchType(t.value)"
+          @keydown.space.prevent="switchType(t.value)"
         >
           <el-icon :size="16"><component :is="t.icon" /></el-icon>
           <span>{{ t.label }}</span>
@@ -73,12 +82,25 @@
 
       <!-- 候选列表 -->
       <div class="entity-list" v-loading="searching || filesLoading">
-        <template v-if="displayEntities.length">
+        <!-- 读取失败必须与"没有候选"分开说。原来失败时列表停在旧内容
+             （或空），区块里显示"未检索到匹配结果"——用户以为库里真没有。 -->
+        <div v-if="listError" class="entity-empty entity-empty--error">
+          <div>{{ listError }}</div>
+          <el-button size="small" text type="primary" @click="retryLoad">重试</el-button>
+        </div>
+        <template v-else-if="displayEntities.length">
+          <!-- 修前同样是裸 <div> 挂 @click：候选列表键盘不可达。 -->
           <div
             v-for="e in displayEntities"
             :key="e.id"
             :class="['entity-item', { active: selected?.id === e.id }]"
+            role="button"
+            :tabindex="0"
+            :aria-pressed="selected?.id === e.id ? 'true' : 'false'"
+            :aria-label="`选择 ${e.name}`"
             @click="selectEntity(e)"
+            @keydown.enter.prevent="selectEntity(e)"
+            @keydown.space.prevent="selectEntity(e)"
           >
             <span class="entity-name ui-text ui-truncate">{{ e.name }}</span>
             <span v-if="e.meta" class="entity-meta">{{ e.meta }}</span>
@@ -213,6 +235,15 @@ const filesLoading = ref(false)
 // ── 检索结果（知识 / 任务） ──
 const searchResults = ref<EntityOption[]>([])
 
+// 候选列表的读取失败原因。空串表示没有失败。
+// 原来没有这个字段：IPC 失败时 caseFiles / searchResults 停在旧值（或空），
+// 区块里显示"未检索到匹配结果"，用户以为库里真的没有这些内容。
+const listError = ref('')
+
+// 请求序号：连续回车/连续切换案件时，慢响应不许覆盖新响应。
+let filesSeq = 0
+let searchEntitiesSeq = 0
+
 const caseOptions = computed(() => props.allCases || [])
 
 const currentTypeLabel = computed(
@@ -243,6 +274,7 @@ const displayEntities = computed<EntityOption[]>(() => {
 })
 
 const emptyHint = computed(() => {
+  if (listError.value) return ''
   if (targetType.value === 'file') {
     return fileCaseId.value ? '该案件下暂无登记文件' : '请先选择所属案件'
   }
@@ -257,21 +289,35 @@ function switchType(t: EvidenceTargetType) {
   selected.value = null
   query.value = ''
   searchResults.value = []
+  listError.value = ''
   if (t === 'file' && fileCaseId.value) loadCaseFiles()
 }
 
 async function loadCaseFiles() {
   if (!fileCaseId.value) {
     caseFiles.value = []
+    listError.value = ''
     return
   }
+  const seq = ++filesSeq
   filesLoading.value = true
-  const data = await tauriCall('list_case_files', {
-    caseId: fileCaseId.value,
-    category: null,
-  })
-  caseFiles.value = data || []
-  filesLoading.value = false
+  try {
+    const data = await tauriCall('list_case_files', {
+      caseId: fileCaseId.value,
+      category: null,
+    })
+    if (seq !== filesSeq) return
+    caseFiles.value = data || []
+    // data 为 null 说明 IPC 失败（tauriCall 已弹过一次错误）。
+    // 原来这时 caseFiles 停在旧值：切到另一个案件失败后，
+    // 区块里仍列着上一个案件的文件，点"插入链接"会把链接指到别的案子上。
+    listError.value = data ? '' : '案件文件读取失败'
+  } catch (e) {
+    if (seq !== filesSeq) return
+    listError.value = e instanceof Error && e.message ? e.message : '案件文件读取失败'
+  } finally {
+    if (seq === filesSeq) filesLoading.value = false
+  }
 }
 
 async function searchEntities() {
@@ -280,34 +326,48 @@ async function searchEntities() {
     ElMessage.warning('请输入检索关键词')
     return
   }
+  // 案件走本地过滤（displayEntities 的 case 分支读 caseOptions），
+  // 从来没有后端检索分支——原来这里写的 search_cases 结果写进
+  // searchResults，而 case 类型下 displayEntities 根本不读它，
+  // 于是在案件搜索框按回车是一次看不见的 IPC 往返。
+  if (targetType.value === 'case') return
+
+  const seq = ++searchEntitiesSeq
   searching.value = true
+  listError.value = ''
   try {
     if (targetType.value === 'knowledge') {
       const data = await tauriCall('search_knowledge', { query: q })
+      if (seq !== searchEntitiesSeq) return
       searchResults.value = (data || []).map(k => ({
         id: k.id,
         name: k.title,
         meta: k.lawName || k.tags || undefined,
       }))
+      listError.value = data ? '' : '知识检索失败'
     } else if (targetType.value === 'task') {
       const data = await tauriCall('search_tasks', { query: q })
+      if (seq !== searchEntitiesSeq) return
       searchResults.value = (data || []).map(t => ({
         id: t.id,
         name: t.taskName,
         meta: t.dueDate ? `截止 ${t.dueDate}` : undefined,
       }))
-    } else if (targetType.value === 'case') {
-      // allCases 为空时回退到后端 FTS 检索
-      const data = await tauriCall('search_cases', { query: q })
-      searchResults.value = (data || []).map(c => ({
-        id: c.id,
-        name: c.caseName || c.caseNo || '未命名案件',
-        meta: c.caseNo || undefined,
-      }))
+      listError.value = data ? '' : '任务检索失败'
     }
+  } catch (e) {
+    if (seq !== searchEntitiesSeq) return
+    searchResults.value = []
+    listError.value = e instanceof Error && e.message ? e.message : '检索失败'
   } finally {
-    searching.value = false
+    if (seq === searchEntitiesSeq) searching.value = false
   }
+}
+
+/** 候选列表读取失败时的重试入口 */
+function retryLoad() {
+  if (targetType.value === 'file') loadCaseFiles()
+  else searchEntities()
 }
 
 function selectEntity(e: EntityOption) {
@@ -353,16 +413,26 @@ async function confirmInsert() {
 }
 
 // 打开时：初始化默认案件 / 重置状态
-watch(visible, v => {
-  if (!v) return
-  selected.value = null
-  label.value = ''
-  pageNo.value = undefined
-  query.value = ''
-  searchResults.value = []
-  fileCaseId.value = props.caseId || fileCaseId.value
-  if (targetType.value === 'file' && fileCaseId.value) loadCaseFiles()
-})
+//
+// `immediate: true` 是必须的：原来这个 watch 不是 immediate，于是组件在
+// **已经可见** 的状态下被挂载（父级用 v-if 包着它、或者初始就把
+// modelValue 设成 true）时，初始化整段都不会跑——案件没选上、
+// 文件列表空着，用户看到的是一个"请先选择所属案件"的空对话框。
+watch(
+  visible,
+  v => {
+    if (!v) return
+    selected.value = null
+    label.value = ''
+    pageNo.value = undefined
+    query.value = ''
+    searchResults.value = []
+    listError.value = ''
+    fileCaseId.value = props.caseId || fileCaseId.value
+    if (targetType.value === 'file' && fileCaseId.value) loadCaseFiles()
+  },
+  { immediate: true },
+)
 </script>
 
 <style scoped>
@@ -391,7 +461,12 @@ watch(visible, v => {
   color: var(--c-text-regular);
   font-size: 12.5px;
   cursor: pointer;
-  transition: all var(--motion-fast) var(--ease-out);
+  /* 修前 transition: all：all 会把 padding/border-radius/width 一起插值，
+     行卡在 hover 时边缘会"呼吸"（同排多张卡时整行抖）。改成显式属性列表。 */
+  transition: background var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    transform var(--motion-fast) var(--ease-out);
 }
 
 .type-card:hover {
@@ -459,6 +534,11 @@ watch(visible, v => {
   text-align: center;
   font-size: 12px;
   color: var(--c-text-placeholder);
+}
+
+.entity-empty--error {
+  color: var(--el-color-danger);
+  padding: 16px 0;
 }
 
 .picker-row {

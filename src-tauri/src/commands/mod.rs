@@ -9,6 +9,7 @@ pub mod editor_recovery;
 pub mod caldav;
 pub mod calendar;
 pub mod calendar_events;
+pub mod capture;
 pub mod deadline_materialize;
 pub mod schedule_overview;
 pub mod task_plans;
@@ -19,6 +20,7 @@ pub mod deadline_rules;
 pub mod decisions;
 pub mod demo;
 pub mod docs;
+pub mod dossier;
 pub mod document_intelligence;
 pub mod document_facts;
 pub mod intake_proposals;
@@ -34,6 +36,9 @@ pub mod import_excel;
 pub mod import_feishu;
 pub mod inbox;
 mod inbox_actions;
+pub mod inbox_exports;
+pub mod sticky;
+pub mod capture_ops;
 pub mod knowledge;
 pub mod linking;
 pub mod notifications;
@@ -55,9 +60,32 @@ pub mod whiteboard_document;
 
 // AI 和邮件命令直接在对应模块中定义
 
+/// 把用户输入包成 LIKE  pattern，并转义三个通配符。
+///
+/// `format!("%{}%", kw)` 的问题：`%` 和 `_` 在 LIKE 里是通配符，
+/// 于是搜 `50%` 会命中"5012 号案"，搜 `王_明` 会把 `王X明` 也捞出来。
+/// 用户以为在精确查找，界面给他看一大堆——而下游往往还有一句
+/// "已挂载的不会重复显示"，让结果看起来像是真的只有这么多。
+/// 反斜杠自己也要转，否则它会把后面那个转义符吃掉。
+///
+/// 家法来自 `knowledge.rs` 的搜索（`ESCAPE '\'`），`persons.rs` 有一份私有副本，
+/// 现在统一到这里。**用了这个函数的 SQL 必须同时写 `ESCAPE '\'`**，
+/// 少一半等于没转。
+pub fn like_pattern(keyword: &str) -> String {
+    let mut out = String::with_capacity(keyword.len() + 2);
+    out.push('%');
+    for ch in keyword.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('%');
+    out
+}
+
 /// 将阻塞任务放入线程池执行
-pub async fn run_blocking<T, F>(task: F) -> Result<T, String>
-where
+pub async fn run_blocking<T, F>(task: F) -> Result<T, String>where
     T: Send + 'static,
     F: FnOnce() -> anyhow::Result<T> + Send + 'static,
 {
@@ -298,7 +326,7 @@ pub fn build_handler() -> impl Fn(tauri::ipc::Invoke) -> bool {
         backup::create_backup,
         backup::list_backups,
         backup::restore_backup,
-        backup::verify_backup_integrity_cmd,
+        backup::verify_backup_integrity,
         portable_backup::export_full_backup,
         portable_backup::import_full_backup,
         editor_recovery::save_editor_recovery,
@@ -375,6 +403,7 @@ pub fn build_handler() -> impl Fn(tauri::ipc::Invoke) -> bool {
         crate::ai::embeddings::test_embedding_connection,
         inbox::add_inbox_item,
         inbox::count_inbox_items,
+        inbox::count_inbox_facets,
         inbox::list_inbox_items,
         inbox::process_inbox_item,
         inbox::file_inbox_item,
@@ -455,6 +484,126 @@ pub fn build_handler() -> impl Fn(tauri::ipc::Invoke) -> bool {
         crate::workspace_sync::get_workspace_sync_status,
         crate::workspace_sync::list_workspace_sources,
         crate::workspace_sync::get_workspace_document,
+        // 案卷管理插件（dossier）命令 —— M0：只读资料库 + 根登记，无文件写入口
+        dossier::register_dossier_root,
+        dossier::list_dossier_roots,
+        dossier::set_dossier_root_online_state,
+        dossier::check_dossier_root_writable,
+        dossier::import_dossier_manifest,
+        dossier::scan_dossier_root,
+        dossier::list_dossier_intake,
+        dossier::triage_dossier_intake,
+        dossier::resolve_dossier_intake,
+        dossier::defer_dossier_intake,
+        dossier::get_dossier_library,
+        dossier::get_dossier_file_detail,
+        dossier::list_dossier_collections,
+        dossier::list_dossier_collection_links,
+        dossier::list_dossier_scan_modes,
+        dossier::list_dossier_naming_policies,
+        dossier::list_dossier_glossary,
+        dossier::upsert_dossier_glossary_term,
+        dossier::confirm_dossier_glossary_term,
+        dossier::unconfirm_dossier_glossary_term,
+        dossier::preview_dossier_names,
+        // M1.3 视图规格与投影
+        dossier::project_dossier,
+        dossier::list_dossier_saved_views,
+        dossier::save_dossier_saved_view,
+        dossier::delete_dossier_saved_view,
+        dossier::project_dossier_saved_view,
+        // M1.4 导出引擎
+        dossier::list_dossier_export_dimensions,
+        dossier::list_dossier_export_specs,
+        dossier::save_dossier_export_spec,
+        dossier::delete_dossier_export_spec,
+        dossier::plan_dossier_export,
+        dossier::run_dossier_export,
+        dossier::list_dossier_exports,
+        dossier::get_dossier_export_coverage,
+        dossier::recover_dossier_exports,
+        dossier::rollback_dossier_export,
+        dossier::list_dossier_disclosure_events,
+        dossier::get_dossier_disclosure_event,
+        dossier::list_dossier_disclosures_for_file,
+        dossier::list_dossier_disclosure_dimensions,
+        dossier::get_dossier_collection_views,
+        dossier::set_dossier_collection_link_status,
+        // M2.2 / M2.3 版本四分离与定稿保护
+        dossier::list_dossier_revisions,
+        dossier::get_dossier_revision,
+        dossier::get_dossier_head_revision,
+        dossier::list_dossier_reverts,
+        dossier::get_dossier_revision_chain,
+        dossier::check_in_dossier_revision,
+        dossier::save_dossier_revision_in_place,
+        dossier::patch_dossier_revision_metadata,
+        dossier::revert_dossier_revision,
+        dossier::set_dossier_revision_protection,
+        dossier::delete_dossier_revision,
+        dossier::check_dossier_file_renamable,
+        dossier::list_dossier_locks,
+        dossier::get_dossier_lock_status,
+        dossier::get_dossier_lock_policy,
+        dossier::acquire_dossier_lock,
+        dossier::release_dossier_lock,
+        dossier::force_release_dossier_lock,
+        dossier::force_release_dossier_locks_by_holder,
+        dossier::force_release_dossier_locks_by_root,
+        dossier::list_dossier_expiring_locks,
+        dossier::list_dossier_retention_policies,
+        dossier::save_dossier_retention_policy,
+        dossier::list_dossier_retention_pins,
+        dossier::pin_dossier_object,
+        dossier::release_dossier_pin,
+        dossier::list_dossier_retention_holds,
+        dossier::create_dossier_retention_hold,
+        dossier::release_dossier_retention_hold,
+        dossier::preview_dossier_destruction,
+        dossier::generate_dossier_destruction_operation,
+        dossier::load_dossier_destruction_plan,
+        dossier::approve_dossier_destruction_operation,
+        dossier::run_dossier_destruction_operation,
+        dossier::purge_dossier_archived_blob,
+        dossier::list_dossier_retention_dimensions,
+        dossier::pair_dossier_remote_root,
+        dossier::refresh_dossier_remote_state,
+        dossier::list_dossier_remote_state,
+        dossier::plan_dossier_sync,
+        dossier::run_dossier_sync,
+        dossier::list_dossier_sync_jobs,
+        dossier::list_dossier_quarantine,
+        dossier::restore_dossier_quarantined,
+        dossier::reclaim_dossier_quarantined,
+        dossier::recover_dossier_sync,
+        dossier::get_dossier_auto_sync,
+        dossier::pause_dossier_auto_sync,
+        dossier::resume_dossier_auto_sync,
+        dossier::list_dossier_sync_dimensions,
+        dossier::capture_dossier_structure_snapshot,
+        dossier::list_dossier_structure_snapshots,
+        dossier::load_dossier_snapshot_entries,
+        dossier::diff_dossier_structure_snapshots,
+        dossier::list_dossier_archive_copies,
+        dossier::create_dossier_archive_copies,
+        dossier::logically_delete_dossier_archive_copy,
+        dossier::reclaim_dossier_archive_copy,
+        dossier::list_dossier_snapshot_dimensions,
+        dossier::scan_dossier_dropped_tree,
+        dossier::plan_dossier_skeleton,
+        dossier::create_dossier_skeleton_build,
+        dossier::run_dossier_skeleton_build,
+        dossier::list_dossier_skeleton_builds,
+        dossier::load_dossier_skeleton_build,
+        dossier::read_dossier_skeleton_manifest,
+        dossier::project_dossier_skeleton,
+        dossier::materialize_dossier_derivation,
+        dossier::screen_dossier_doubtful,
+        dossier::dossier_adoption_guardrail,
+        dossier::list_dossier_guardrail_matrix,
+        dossier::list_dossier_skeleton_dimensions,
+        dossier::diff_dossier_files,
+        dossier::list_dossier_revision_dimensions,
         document_assets::read_document_asset,
         knowledge::read_knowledge_asset,
         document_assets::get_document_storage_state,
@@ -506,6 +655,32 @@ pub fn build_handler() -> impl Fn(tauri::ipc::Invoke) -> bool {
         inbox::capture_screenshot,
         inbox::capture_clipboard,
         inbox::start_clipboard_monitor,
+        inbox_exports::export_inbox_item,
+        inbox_exports::list_inbox_exports,
+        inbox_exports::list_entity_asset_links,
+        sticky::list_sticky_notes,
+        sticky::create_sticky_note,
+        sticky::get_sticky_note,
+        sticky::update_sticky_note,
+        sticky::set_sticky_window_state,
+        sticky::list_open_sticky_windows,
+        sticky::archive_sticky_note,
+        sticky::open_sticky_window,
+        sticky::close_sticky_window,
+        sticky::deliver_sticky_note,
+        sticky::list_sticky_deliveries,
+        capture_ops::save_capture_annotation,
+        capture_ops::open_pin_window,
+        capture_ops::add_to_capture_shelf,
+        capture_ops::remove_from_capture_shelf,
+        capture_ops::list_capture_shelf,
+        capture_ops::open_capture_shelf_window,
+        capture_ops::recognize_capture_text,
+        capture::capture_screen,
+        capture::capture_clipboard_item,
+        capture::import_capture_file,
+        capture::get_capture_asset_info,
+        capture::read_capture_asset,
         inbox::save_voice_note,
         inbox::transcribe_voice_note,
         inbox::reject_inbox_recommendation,
@@ -913,13 +1088,17 @@ pub async fn list_summaries(
 // 隐性关联学习命令（设计哲学 §3.2 通道 B）
 // ═══════════════════════════════════════════════════════════
 
-/// 手动触发隐性关联洞察生成（AI 未配置时静默返回 0）
+/// 手动触发隐性关联洞察生成。
+///
+/// 额外回报 degraded：AI 未配置或调用失败时 inserted 也是 0，
+/// 只回 {"inserted":0} 的话前端会弹"分析完成，暂无新增洞察"——
+/// 用户没配 AI 却被告知分析完成，会以为库里真的没有隐性关联。
 #[tauri::command]
 pub async fn generate_insights_cmd() -> Result<serde_json::Value, String> {
     run_blocking(move || {
         let conn = crate::db::open_db()?;
-        let inserted = crate::ai::insights::generate_relation_insights(&conn)?;
-        Ok(serde_json::json!({ "inserted": inserted }))
+        let (inserted, degraded) = crate::ai::insights::generate_relation_insights(&conn)?;
+        Ok(serde_json::json!({ "inserted": inserted, "degraded": degraded }))
     })
     .await
 }
@@ -1051,4 +1230,43 @@ pub async fn search_logs(keyword: String, limit: Option<usize>) -> Result<Vec<St
     }
 
     Ok(results)
+}
+
+#[cfg(test)]
+mod like_pattern_tests {
+    use super::like_pattern;
+
+    /// `%` 和 `_` 在 LIKE 里是通配符：不转义的话搜 `50%` 会命中全表
+    /// （`LIKE '%%'`），搜 `王_明` 会把 `王X明` 也捞出来。
+    /// 用户以为在精确查找，界面给他看一大堆。
+    #[test]
+    fn escapes_the_three_wildcards() {
+        assert_eq!(like_pattern("王明"), "%王明%");
+        assert_eq!(like_pattern("50%"), "%50\\%%");
+        assert_eq!(like_pattern("王_明"), "%王\\_明%");
+        assert_eq!(like_pattern("a\\b"), "%a\\\\b%");
+        // 三个一起出现，顺序不乱
+        assert_eq!(like_pattern("%_\\"), "%\\%\\_\\\\%");
+    }
+
+    /// 反斜杠自己也要转：否则它会把后面那个转义符吃掉，
+    /// `ESCAPE '\'` 反而把 `%` 又变回通配符。
+    #[test]
+    fn backslash_is_escaped_before_it_can_eat_the_next_escape() {
+        // 输入是两个字符：\ 和 %
+        let pattern = like_pattern("\\%");
+        assert_eq!(pattern, "%\\\\\\%%");
+        // 剥掉两端的 % 之后应当是 4 个字符：\ \ \ %
+        // 即「反斜杠 → \\」加上「% → \%」。少一个字符就说明有一个没被转义，
+        // 那样的 pattern 配 ESCAPE '\' 会把 % 又变回通配符。
+        let body: Vec<char> = pattern.chars().skip(1).take(pattern.chars().count() - 2).collect();
+        assert_eq!(body, vec!['\\', '\\', '\\', '%']);
+    }
+
+    /// 空串退化成 `%%`：调用方靠 `?1 = ''` 之类的短路分支挡它，
+    /// 这里只保证不会 panic、也不会产出畸形 pattern。
+    #[test]
+    fn empty_keyword_still_produces_a_valid_pattern() {
+        assert_eq!(like_pattern(""), "%%");
+    }
 }

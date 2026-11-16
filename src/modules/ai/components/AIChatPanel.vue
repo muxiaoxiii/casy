@@ -27,7 +27,7 @@ const inputMessage = ref('')
 const loading = ref(false)
 const progress = ref('')
 let controller = null
-function stopRun() { controller?.abort(); progress.value = '正在停止，等待当前响应结束…' }
+function stopRun() { controller?.abort(); progress.value = '已请求停止，当前这次请求无法中断，需等其返回或超时' }
 const showToolCalls = ref(false)
 
 // 可用提供商与模型（来自插件系统，初始化完成后自动刷新）
@@ -49,7 +49,7 @@ const inputRef = ref(null)
 /** 输入框上方的引用 chips：{ kind, id, title } */
 const refChips = ref([])
 /** @ 触发选择器状态 */
-const mention = ref({ visible: false, query: '', results: [], index: 0, start: 0, end: 0 })
+const mention = ref({ visible: false, query: '', results: [], index: 0, start: 0, end: 0, error: '' })
 let mentionTimer = null
 let mentionSearchSeq = 0
 
@@ -80,6 +80,58 @@ const lastProposalIndex = computed(() => {
   return messages.value.reduce((acc, m, i) => (m.role === 'proposal' ? i : acc), -1)
 })
 
+/**
+ * 本地面板里仍待决策的提案 id。
+ *
+ * 不查库：卡片自己会 load()，终态时 emit('resolved') 回来，这里只维护一个
+ * 已决集合。过期但用户没再看的提案仍会出现在批量条里——点下去时
+ * approve 会以"提案已过期"失败，结果是如实的，不会静默通过。
+ */
+const resolvedProposalIds = ref(new Set())
+
+const pendingBatchIds = computed(() =>
+  messages.value
+    .filter((m) => m.role === 'proposal' && !resolvedProposalIds.value.has(m.proposalId))
+    .map((m) => m.proposalId),
+)
+
+const batchActing = ref(false)
+
+/** 批量确认/拒绝后让所有卡片重新读取自己的状态 */
+const proposalRefreshTick = ref(0)
+
+async function runBatch(action) {
+  if (batchActing.value || pendingBatchIds.value.length === 0) return
+  batchActing.value = true
+  const ids = [...pendingBatchIds.value]
+  try {
+    const outcomes =
+      action === 'approve' ? await aiToolCaller.approveProposals(ids) : await aiToolCaller.rejectProposals(ids)
+    for (const outcome of outcomes) resolvedProposalIds.value.add(outcome.proposalId)
+    proposalRefreshTick.value++
+    const done = outcomes.filter((o) => o.ok).length
+    const failed = outcomes.filter((o) => !o.ok)
+    // 逐条如实回执：批量动作最怕的就是"点了确认选择，AI 以为 5 条都成了"。
+    // 失败的那几条连原因一起写进对话，模型下一轮才知道该补救哪一条。
+    const lines = outcomes.map((o) => {
+      const row = messages.value.find((m) => m.role === 'proposal' && m.proposalId === o.proposalId)
+      const tool = row?.toolName || '提案'
+      return o.ok ? `· ${tool}：${action === 'approve' ? '已执行' : '已拒绝'}` : `· ${tool}：失败（${o.error}）`
+    })
+    messages.value.push({
+      role: 'assistant',
+      content:
+        `已批量${action === 'approve' ? '确认' : '拒绝'} ${done}/${ids.length} 项变更提案。\n` +
+        lines.join('\n') +
+        (failed.length > 0 ? '\n\n失败的项目没有落地，可以修正后重新提出。' : ''),
+      timestamp: new Date(),
+    })
+    scrollToBottom()
+  } finally {
+    batchActing.value = false
+  }
+}
+
 // ============================================================
 // 生命周期
 // ============================================================
@@ -98,10 +150,15 @@ onMounted(() => {
       messages.value[0].content = buildIntro()
     }
   })
-  modelsTimer = setTimeout(() => {
-    loadModels()
-    offPlugins()
-  }, 800)
+  // 兜底：插件可能已在挂载前就绪（plugins:ready 事件已错过），延迟再刷一次。
+  // 修前这里还顺手 offPlugins() 把监听器摘了——registerProviders() 在
+  // initializer.ts:86，位于 11 个 `await casyContext.use(plugin)` 之后，
+  // 所以 plugins:ready 一定晚于提供商就绪；整条初始化链（含 settings.get()、
+  // get_ai_profiles 两次 IPC）一旦超过 800ms（冷启动/大库慢盘），监听器已被摘掉，
+  // loadModels() 不会再次执行 → 提供商与模型两个下拉整个会话保持空 placeholder，
+  // 看着像"没配 AI"，而 AI 本身仍随后端 active profile 正常工作、用户却切不了模型。
+  // 监听器在 onBeforeUnmount 里本来就会摘，这里只兜底刷新、不摘。
+  modelsTimer = setTimeout(loadModels, 800)
 })
 
 onBeforeUnmount(() => {
@@ -178,9 +235,14 @@ async function sendMessage() {
       }))
 
     // 调用 AI（带工具调用 + @ 引用沙箱）
+    // 不要再塞一条 system 人设：chatWithTools 第一件事就是
+    // `messages.filter(m => m.role !== 'system')`，然后注入自己的 buildSystemPrompt(tools)。
+    // 那条字符串到不了模型，只是让人以为它生效了。
     const result = await aiToolCaller.chatWithTools(
-      [{ role: 'system', content: '你是 Casy AI 助手，帮助律师管理案件、任务和知识库。' }, ...history],
-      { autoConfirm: false, contextRefs, signal: controller.signal, onProgress: message => { if (!controller?.signal.aborted) progress.value = message } }
+      history,
+      // 修前这里还传了一个 autoConfirm: false——chatWithTools 的函数体里一次都没读过
+      // 这个字段（tool-caller.ts 的 opts 已同步删除）。写操作的授权只有提案网关一条路。
+      { contextRefs, signal: controller.signal, onProgress: message => { if (!controller?.signal.aborted) progress.value = message } }
     )
 
     // 添加 AI 响应
@@ -230,15 +292,31 @@ async function sendMessage() {
 }
 
 /** 提案卡片审批完成后的跟进提示 */
-function onProposalResolved(status) {
+function onProposalResolved(payload) {
+  const id = payload?.proposalId
+  if (id) resolvedProposalIds.value.add(id)
+  // 执行失败也要说清楚：只说"变更已执行"会让模型照着错误前提继续推理。
+  if (payload && payload.ok === false) {
+    messages.value.push({
+      role: 'assistant',
+      content: `这项变更没有落地：${payload.error || '未知原因'}。可以修正后重新提出。`,
+      timestamp: new Date(),
+    })
+    scrollToBottom()
+    return
+  }
   const text = {
     executed: '变更已执行。',
     rejected: '变更已拒绝。',
     expired: '提案已过期。',
     approved: '提案已授权。',
-  }[status]
+  }[payload?.status]
   if (!text) return
-  messages.value.push({ role: 'system', content: text, timestamp: new Date() })
+  // 必须是 assistant 而不是 system：sendMessage 的历史过滤只放行 user/assistant
+  // （messages.filter(m => m.role === 'user' || m.role === 'assistant')）。
+  // 用 system 的话，模型下一轮看到的只有用户的请求，没有任何"那次写入已经落地"的记录——
+  // 用户接着说"改成下周四好了"，模型不知道周五那次已经执行，会重新提一个相互冲突的提案。
+  messages.value.push({ role: 'assistant', content: text, timestamp: new Date() })
   scrollToBottom()
 }
 
@@ -289,6 +367,18 @@ async function runMentionSearch(query) {
     tauriCallSafe('search_cases', { query: q }),
   ])
   if (reqId !== mentionSearchSeq) return
+  // 弹窗已经被关掉（用户按了 Esc）就不要再回填：否则 syncMentionState 下一次
+  // 把 visible 置 true 时，屏幕上先摆着上一次查询的旧结果，200ms 内还能被 Enter 选中。
+  if (!mention.value.visible) return
+  // 三路全失败时不能渲染成"无匹配结果"：那等于告诉用户"查过了，没有"，
+  // 而实际上一次都没查成（库被备份锁住、FTS 索引损坏、迁移中途）。
+  if (!gs.ok && !ts.ok && !cs.ok) {
+    mention.value.results = []
+    mention.value.index = 0
+    mention.value.error = gs.error || ts.error || cs.error || '搜索失败'
+    return
+  }
+  mention.value.error = ''
   const results = []
   const seen = new Set()
   const push = (kind, id, title, sub) => {
@@ -300,7 +390,15 @@ async function runMentionSearch(query) {
   }
   if (gs.ok && Array.isArray(gs.data)) {
     for (const r of gs.data.slice(0, 6)) {
-      push(r.itemType === 'file' ? 'file' : 'knowledge', r.id, r.title, r.category)
+      // global_search 的 item_type 有五种：case / hearing / deadline / knowledge / file。
+      // 原来是 `r.itemType === 'file' ? 'file' : 'knowledge'`，把案件也标成 knowledge，
+      // 而 context_refs 的 "knowledge" 臂按 knowledge_items.id 查——案件 id 永远查不中，
+      // resolve_one 返回 Ok(None)，build_controlled_context 只 log::debug! 一行。
+      // 结果是：chip 上写着"知识 · 张三诉李四"（标签也错），模型侧一点上下文都没注入，
+      // "引用来源"里也看不到这一项，全程只有标签错这一个信号。
+      // hearing / deadline 后端根本不解析，直接不出现比给一个坏引用好。
+      if (!['file', 'knowledge', 'task', 'case'].includes(r.itemType)) continue
+      push(r.itemType, r.id, r.title, r.category)
     }
   }
   if (ts.ok && Array.isArray(ts.data)) {
@@ -318,6 +416,12 @@ async function runMentionSearch(query) {
 }
 
 function handleKeydown(e) {
+  // 输入法组合期：Enter 是上词键，Esc 是关候选窗键。这里挂的是普通 textarea 的
+  // @keydown，没有 ProseMirror 那道 inOrNearComposition 兜底，必须自己判。
+  // 修前没有这一条：syncMentionState 对「@ 后无非空白字符」就置 visible=true，
+  // 中文拼音期间一直为真 → 按 Enter 确认候选词时 e.preventDefault() +
+  // pickMention(results[0])，不只没上词，反而插一条错误引用 chip 并删掉刚打的字。
+  if (e.isComposing) return
   if (!mention.value.visible) return
   const total = mention.value.results.length
   if (e.key === 'ArrowDown' && total > 0) {
@@ -326,7 +430,9 @@ function handleKeydown(e) {
   } else if (e.key === 'ArrowUp' && total > 0) {
     e.preventDefault()
     mention.value.index = (mention.value.index - 1 + total) % total
-  } else if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey) {
+  } else if (e.key === 'Enter' && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+    // Shift+Enter 要留给换行：输入框是 :rows="2" 的多行域，
+    // 弹窗开着的时候把 Shift+Enter 也吃掉，用户没法在写长请求时换行。
     e.preventDefault()
     if (total > 0) {
       pickMention(mention.value.results[mention.value.index])
@@ -345,6 +451,13 @@ function pickMention(item) {
   const { start, end } = mention.value
   // 移除输入框中的 @query 文本，引用以 chip 形式承载
   inputMessage.value = inputMessage.value.slice(0, start) + inputMessage.value.slice(end)
+  // context_refs::MAX_REFS = 10，build_controlled_context 直接 take(10)。
+  // 不限量的话第 11 项起既不解析也不进 usedRefs，而提示条还在报"已引用 14 项上下文"。
+  if (refChips.value.length >= 10) {
+    ElMessage.warning('单次最多引用 10 项上下文，请先取消部分引用')
+    closeMention()
+    return
+  }
   if (!refChips.value.some(c => c.kind === item.kind && c.id === item.id)) {
     refChips.value.push({ kind: item.kind, id: item.id, title: item.title })
   }
@@ -362,6 +475,7 @@ function closeMention() {
   mention.value.visible = false
   mention.value.results = []
   mention.value.index = 0
+  mention.value.error = ''
 }
 
 function removeChip(index) {
@@ -387,8 +501,14 @@ function formatTime(date) {
 
 function clearChat() {
   if (loading.value) return
+  // 卡片从 messages 里消失，但 tool-caller 的 pendingProposals 是进程内单例 Map，
+  // 不清就会一直攥着这些写操作的完整 params。清空聊天不该让人丢掉待批提案的登记。
+  for (const m of messages.value) {
+    if (m.role === 'proposal') aiToolCaller.discardProposal(m.proposalId)
+  }
   messages.value = []
   refChips.value = []
+  resolvedProposalIds.value = new Set()
   closeMention()
   addSystemMessage()
 }
@@ -472,6 +592,11 @@ function clearChat() {
                 <el-icon v-if="tc.result?.ok !== false" color="#67C23A"><CircleCheck /></el-icon>
                 <el-icon v-else color="#F56C6C"><CircleClose /></el-icon>
                 <span>{{ tc.result?.ok !== false ? '成功' : '失败' }}</span>
+                <!-- 失败原因必须露出来：只有一个红叉和"失败"两个字，用户不知道该重试还是该改请求 -->
+                <span v-if="tc.result?.error" class="tool-call-error">{{ tc.result.error }}</span>
+                <!-- 写工具返回的是 { ok: true, data: { pendingProposalId } }：
+                     不说明的话会显示成绿色"成功"，而这次写操作根本没有执行 -->
+                <span v-else-if="tc.result?.data?.pendingProposalId" class="tool-call-hint">已生成提案，等待下方卡片审批</span>
               </div>
             </div>
           </div>
@@ -530,8 +655,20 @@ function clearChat() {
           <ProposalDiffCard
             :proposal-id="msg.proposalId"
             :keyboard-active="index === lastProposalIndex"
+            :refresh-tick="proposalRefreshTick"
             @resolved="onProposalResolved"
           />
+        </div>
+      </div>
+
+      <!-- K-5 批量决策条：一次梳理产生多张卡片时逐条点太慢 -->
+      <div v-if="pendingBatchIds.length >= 2" class="proposal-batch-bar">
+        <span class="pbb-label">还有 {{ pendingBatchIds.length }} 项变更待你决策</span>
+        <div class="pbb-actions">
+          <el-button size="small" :loading="batchActing" @click="runBatch('reject')">全部拒绝</el-button>
+          <el-button size="small" type="primary" :loading="batchActing" @click="runBatch('approve')">
+            全部确认（{{ pendingBatchIds.length }}）
+          </el-button>
         </div>
       </div>
 
@@ -574,7 +711,12 @@ function clearChat() {
           @keydown.enter.ctrl="sendMessage"
           @keydown.enter.meta="sendMessage"
         />
-        <el-button v-if="loading" @click="stopRun" :disabled="controller?.signal.aborted">停止</el-button>
+        <!-- 说明白一点：AbortSignal 只被 chatWithTools 在每轮开头和每轮 await 之后检查，
+             传不到 tauriBridge → invoke，所以当前这次 IPC 取消不掉，最坏要等 ai_chat 的
+             180s 超时。按钮文案不能让人以为点了就停了。 -->
+        <el-button v-if="loading" @click="stopRun" :disabled="controller?.signal.aborted">
+          {{ controller?.signal.aborted ? '正在停止…' : '停止' }}
+        </el-button>
         <el-button
           v-else
           type="primary"
@@ -603,7 +745,8 @@ function clearChat() {
           </div>
         </div>
         <div v-else class="mention-empty">
-          {{ mention.query ? '无匹配结果' : '输入以搜索 文件 / 知识 / 任务 / 案件' }}
+          <template v-if="mention.error">搜索失败：{{ mention.error }}</template>
+          <template v-else>{{ mention.query ? '无匹配结果' : '输入以搜索 文件 / 知识 / 任务 / 案件' }}</template>
         </div>
       </div>
     </div>
@@ -666,6 +809,9 @@ function clearChat() {
   border-radius: 8px 8px 0 8px;
   padding: 8px 12px;
   max-width: 80%;
+  /* 修前有 white-space:pre-wrap 但无 overflow-wrap：超长无空格串（一坨 base64、
+     长 URL）会把气泡撑破并引出横向滚动条，而不是在气泡内断行 */
+  overflow-wrap: anywhere;
 }
 
 .assistant-message {
@@ -681,12 +827,49 @@ function clearChat() {
   padding: 8px 12px;
   max-width: 80%;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 .proposal-message {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
+}
+
+/* ── K-5 批量决策条 ─────────────────────────────────────────────── */
+
+.proposal-batch-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 8px 0 4px;
+  padding: 8px 12px;
+  background: var(--c-bg-card);
+  border: 1px solid var(--c-warning);
+  border-radius: var(--c-radius-lg);
+  font-size: 13px;
+}
+
+.pbb-label {
+  color: var(--c-text-heading);
+  font-weight: 600;
+}
+
+.pbb-actions {
+  display: flex;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+/* 克制动效：用户明确要求减少动态时不做位移动画 */
+@media (prefers-reduced-motion: reduce) {
+  .proposal-batch-bar {
+    transition: none;
+  }
 }
 
 .msg-refs {
@@ -757,6 +940,15 @@ function clearChat() {
   gap: 4px;
   margin-top: 4px;
   font-size: 12px;
+}
+
+.tool-call-error {
+  color: #F56C6C;
+  word-break: break-all;
+}
+
+.tool-call-hint {
+  color: #E6A23C;
 }
 
 .message-loading {

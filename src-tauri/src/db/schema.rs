@@ -2,7 +2,7 @@ use rusqlite::{params, Connection};
 
 /// 当前 Schema 版本号
 #[allow(dead_code)]
-pub const CURRENT_SCHEMA_VERSION: i64 = 51;
+pub const CURRENT_SCHEMA_VERSION: i64 = 68;
 
 /// 完整数据库 Schema（含所有 CHECK 约束、索引、触发器、FTS 表）
 pub const SCHEMA_SQL: &str = r#"
@@ -728,6 +728,23 @@ pub const MIGRATIONS: &[(&str, &str)] = &[
     ("49", MIGRATION_V49_SQL),
     ("50", MIGRATION_V50_SQL),
     ("51", MIGRATION_V51_SQL),
+    ("52", MIGRATION_V52_SQL),
+    ("53", MIGRATION_V53_SQL),
+    ("54", MIGRATION_V54_SQL),
+    ("55", MIGRATION_V55_SQL),
+    ("56", MIGRATION_V56_SQL),
+    ("57", MIGRATION_V57_SQL),
+    ("58", MIGRATION_V58_SQL),
+    ("59", MIGRATION_V59_SQL),
+    ("60", MIGRATION_V60_SQL),
+    ("61", MIGRATION_V61_SQL),
+    ("62", MIGRATION_V62_SQL),
+    ("63", MIGRATION_V63_SQL),
+    ("64", MIGRATION_V64_SQL),
+    ("65", MIGRATION_V65_SQL),
+    ("66", MIGRATION_V66_SQL),
+    ("67", MIGRATION_V67_SQL),
+    ("68", MIGRATION_V68_SQL),
 ];
 
 
@@ -3052,7 +3069,8 @@ END;
 ///   在同一事务里原子提交。某版本中途失败 → 该版本整体回滚，user_version
 ///   停在上一已提交版本，重跑时从失败版本续起（幂等且可恢复）。
 /// - 条件执行段（幂等：PRAGMA 探测后按需 ALTER/重建）在单个事务内整体执行，
-///   中途失败同样整体回滚，重跑自愈。
+///   中途失败同样整体回滚，重跑自愈。v52 的 `case_files` 重建也放在这一段：
+///   它要按名拷贝由条件段补齐的 OCR 三列，且以 `case_id` 是否仍为 NOT NULL 为守卫。
 ///
 /// 以库内 `PRAGMA user_version` 为权威（from_version 仅作下限提示），
 /// 重复调用幂等，ALTER 类迁移不会被二次执行。
@@ -3065,6 +3083,11 @@ pub fn run_migrations(conn: &Connection, from_version: i64) -> Result<(), anyhow
         set_fk(conn, false)?;
         apply_versions(conn, MIGRATIONS, from_version)?;
         apply_conditional_segments(conn)?;
+        // v53 起的内置命名策略种子。放在这里而不是 init_db 的 version==0 分支：
+        // 一是 db/mod.rs 不在 dossier 命名空间隔离的允许改动清单里；二是升级路径
+        // （v52 → v53）同样需要这两套策略，只在新库分支播种会让老库升完级没有策略可用。
+        // INSERT OR IGNORE 保证幂等，也不会覆盖用户改过的模板。
+        seed_dossier_naming_policies(conn)?;
         Ok(())
     })();
 
@@ -3592,6 +3615,38 @@ END;
     Ok(())
 }
 
+/// 条件补列：`case_files` 的 ocr_status / index_status / ocr_text。
+///
+/// 这三列历史上只在 `apply_conditional_segments`（迁移后段）补齐，而 v52 的
+/// `case_files` 表重建需要按名拷贝它们（`ocr_text` 存的是已抽取正文，丢了就是数据丢失）。
+/// 版本化迁移跑在条件段之前，所以重建前必须先补列；抽取成独立函数后在
+/// `run_migrations` 入口与条件补列段各调用一次，两边都是 PRAGMA 探测后按需 ALTER，
+/// 重复调用安全。裸 ALTER 进 MIGRATIONS 会在失败重试时 duplicate column 永久卡死，
+/// 因此保持条件式（v11/v13/v15 惯例）。
+fn ensure_case_files_ocr_columns(conn: &Connection) -> Result<(), anyhow::Error> {
+    let cols: Vec<String> = conn
+        .prepare("PRAGMA table_info(case_files)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !cols.iter().any(|c| c == "ocr_status") {
+        conn.execute_batch(
+            "ALTER TABLE case_files ADD COLUMN ocr_status TEXT DEFAULT 'pending' CHECK(ocr_status IN ('pending','processing','completed','failed'));",
+        )?;
+        log::info!("Added ocr_status column to case_files (Phase 3)");
+    }
+    if !cols.iter().any(|c| c == "index_status") {
+        conn.execute_batch(
+            "ALTER TABLE case_files ADD COLUMN index_status TEXT DEFAULT 'pending' CHECK(index_status IN ('pending','processing','completed','failed'));",
+        )?;
+        log::info!("Added index_status column to case_files (Phase 3)");
+    }
+    if !cols.iter().any(|c| c == "ocr_text") {
+        conn.execute_batch("ALTER TABLE case_files ADD COLUMN ocr_text TEXT;")?;
+        log::info!("Added ocr_text column to case_files (v20)");
+    }
+    Ok(())
+}
+
 /// 条件执行段（幂等：PRAGMA 探测后按需 ALTER/重建），在单个事务内整体执行。
 /// 任一步骤失败则整体回滚（`?` 提前返回会 Drop `tx` 触发回滚），重跑幂等自愈。
 fn apply_conditional_segments(conn: &Connection) -> Result<(), anyhow::Error> {
@@ -3668,6 +3723,65 @@ fn apply_conditional_segments(conn: &Connection) -> Result<(), anyhow::Error> {
             "ALTER TABLE reminder_log ADD COLUMN level TEXT CHECK(level IN ('R1','R2','R3','R4'));",
         )?;
         log::info!("Added level column to reminder_log (R1-R4 classification)");
+    }
+
+    // 条件补列：dossier_exports.error / created_target_dir（v55，M1.4 恢复协议）
+    // 失败原因与"目标目录是否本批所建"决定恢复时该续跑还是该回滚，缺了就只能猜。
+    // 先确认表在：条件段在 v52 之前的库上也会跑，那时 dossier_exports 还不存在。
+    let export_tables: Vec<String> = tx
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'dossier_exports'")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let export_columns: Vec<String> = if export_tables.is_empty() {
+        Vec::new()
+    } else {
+        tx.prepare("PRAGMA table_info(dossier_exports)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if !export_tables.is_empty() && !export_columns.iter().any(|col| col == "error") {
+        tx.execute_batch("ALTER TABLE dossier_exports ADD COLUMN error TEXT;")?;
+        log::info!("Added error column to dossier_exports (M1.4 export recovery)");
+    }
+    if !export_tables.is_empty() && !export_columns.iter().any(|col| col == "created_target_dir") {
+        tx.execute_batch(
+            "ALTER TABLE dossier_exports ADD COLUMN created_target_dir INTEGER NOT NULL DEFAULT 0
+             CHECK(created_target_dir IN (0,1));",
+        )?;
+        log::info!("Added created_target_dir column to dossier_exports (M1.4 export rollback)");
+    }
+
+    // 条件补列：dossier_export_specs.disclosure_json / output_options_json（v56，M1.5/M1.6）
+    //
+    // - `disclosure_json`：导出即披露事件（M1.5）。规格必须自己说清"这次导出是发给谁的"，
+    //   `recipient_kind` 决定 `dossier_process_events.type` 取 export_client / export_court /
+    //   export_opposing / export_internal 四个中的哪一个。不猜：没有声明就不建事件，
+    //   而不是默认塞一个"客户"进去——那会把一次内部备份记成对外披露。
+    // - `output_options_json`：ZIP 产出选项（M1.6）——压缩级别、是否在包内放 manifest。
+    //   不塞进 `attachments_json`：那一列管"附带来什么文件"，压缩级别不是附件。
+    //
+    // 分包上限（每包文件数/字节数）仍走 `attachments_json.max_files_per_part` /
+    // `max_bytes_per_part`：这两列从 v53 起就叫"per_part"，语义就是分包，不另开一套。
+    //
+    // 先确认表在：条件段在 v52 之前的库上也会跑，那时 dossier_export_specs 还不存在。
+    let spec_tables: Vec<String> = tx
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'dossier_export_specs'")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let spec_columns: Vec<String> = if spec_tables.is_empty() {
+        Vec::new()
+    } else {
+        tx.prepare("PRAGMA table_info(dossier_export_specs)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    if !spec_tables.is_empty() && !spec_columns.iter().any(|col| col == "disclosure_json") {
+        tx.execute_batch("ALTER TABLE dossier_export_specs ADD COLUMN disclosure_json TEXT;")?;
+        log::info!("Added disclosure_json column to dossier_export_specs (M1.5 export as disclosure)");
+    }
+    if !spec_tables.is_empty() && !spec_columns.iter().any(|col| col == "output_options_json") {
+        tx.execute_batch("ALTER TABLE dossier_export_specs ADD COLUMN output_options_json TEXT;")?;
+        log::info!("Added output_options_json column to dossier_export_specs (M1.6 zip output)");
     }
 
     // 条件补列：ai_runs / ai_context_items 等表的索引（旧 DB 可能缺少）
@@ -3756,23 +3870,9 @@ fn apply_conditional_segments(conn: &Connection) -> Result<(), anyhow::Error> {
         CREATE INDEX IF NOT EXISTS idx_ai_proposals_status ON ai_proposals(status);"
     )?;
 
-    // Phase 3: 扩展 case_files 增加 ocr_status, index_status
-    let case_files_cols: Vec<String> = tx
-        .prepare("PRAGMA table_info(case_files)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<_>>()?;
-    if !case_files_cols.iter().any(|c| c == "ocr_status") {
-        tx.execute_batch(
-            "ALTER TABLE case_files ADD COLUMN ocr_status TEXT DEFAULT 'pending' CHECK(ocr_status IN ('pending','processing','completed','failed'));"
-        )?;
-        log::info!("Added ocr_status column to case_files (Phase 3)");
-    }
-    if !case_files_cols.iter().any(|c| c == "index_status") {
-        tx.execute_batch(
-            "ALTER TABLE case_files ADD COLUMN index_status TEXT DEFAULT 'pending' CHECK(index_status IN ('pending','processing','completed','failed'));"
-        )?;
-        log::info!("Added index_status column to case_files (Phase 3)");
-    }
+    // Phase 3: 扩展 case_files 增加 ocr_status, index_status（与 v20 的 ocr_text
+    // 一起由 ensure_case_files_ocr_columns 在迁移入口提前补齐，v52 重建要按名拷贝）
+    ensure_case_files_ocr_columns(conn)?;
 
     // Phase 3: page_index_nodes 检索树
     tx.execute_batch(
@@ -3792,6 +3892,22 @@ fn apply_conditional_segments(conn: &Connection) -> Result<(), anyhow::Error> {
         CREATE INDEX IF NOT EXISTS idx_page_index_parent ON page_index_nodes(parent_id);",
     )?;
 
+    // ── v62 条件补列段：calendar_events.event_type / reminder_date ─────────────
+    //    幂等理由同 v20。这两列让 `CalendarEventInput` 里一直声明、前端也一直在填的
+    //    eventType / reminderDate 真正落地（此前 create 静默丢弃、update 硬拒）。
+    let ce_cols: Vec<String> = tx
+        .prepare("PRAGMA table_info(calendar_events)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !ce_cols.iter().any(|c| c == "event_type") {
+        tx.execute_batch("ALTER TABLE calendar_events ADD COLUMN event_type TEXT;")?;
+        log::info!("Added event_type column to calendar_events (v62)");
+    }
+    if !ce_cols.iter().any(|c| c == "reminder_date") {
+        tx.execute_batch("ALTER TABLE calendar_events ADD COLUMN reminder_date TEXT;")?;
+        log::info!("Added reminder_date column to calendar_events (v62)");
+    }
+
     // ── v20 条件补列段（幂等：PRAGMA 探测后按需 ALTER；裸 ALTER 进 MIGRATIONS 会在
     //    迁移中途失败重试时 duplicate column 永久卡死，遵循 v11/v13/v15 惯例）──
     let tasks_cols: Vec<String> = tx
@@ -3802,12 +3918,21 @@ fn apply_conditional_segments(conn: &Connection) -> Result<(), anyhow::Error> {
         tx.execute_batch("ALTER TABLE tasks ADD COLUMN defer_until TEXT;")?;
         log::info!("Added defer_until column to tasks (v20)");
     }
-    if !case_files_cols.iter().any(|c| c == "ocr_text") {
-        tx.execute_batch("ALTER TABLE case_files ADD COLUMN ocr_text TEXT;")?;
-        log::info!("Added ocr_text column to case_files (v20)");
+    // ── v63 条件补列段（tasks.blocked_reason，理由见 MIGRATION_V63_SQL 上的长注释）──
+    //    PRAGMA 探测后按需 ALTER，与 v11/v13/v15/v19/v20/v52/v62 同一惯例：
+    //    `UpdateTaskPatch.blocked_reason` 从第一天起就在写这一列，而表里从来没有它
+    //    → 任何带 blockedReason 的更新整条失败，报原始的 "no such column: blocked_reason"。
+    if !tasks_cols.iter().any(|c| c == "blocked_reason") {
+        tx.execute_batch("ALTER TABLE tasks ADD COLUMN blocked_reason TEXT;")?;
+        log::info!("Added blocked_reason column to tasks (v63)");
     }
+    // case_files.ocr_text 已在入口由 ensure_case_files_ocr_columns 补齐（v52 重建依赖）
 
     // v21：衍生文档指针与可诊断状态。逐列探测保证中断后重试仍幂等。
+    let case_files_cols: Vec<String> = tx
+        .prepare("PRAGMA table_info(case_files)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<_>>()?;
     for (column, definition) in [
         ("source_sha256", "TEXT"),
         ("searchable_pdf_path", "TEXT"),
@@ -3926,6 +4051,35 @@ END;
         if !intake_columns.iter().any(|name| name == column) {
             tx.execute_batch(&format!("ALTER TABLE cases ADD COLUMN {column} TEXT;"))?;
         }
+    }
+
+    // ── v52 · dossier M0：case_files 落入 dossier 扩展列 + case_id 放宽为可空 ──
+    // 守卫：case_id 仍带 NOT NULL 说明本库还没重建过（重建成功后该位自然清零），
+    // 因此重复执行安全；必须在 ensure_case_files_ocr_columns 之后，因为重建要
+    // 按名拷贝 ocr_status / index_status / ocr_text。
+    let case_files_case_id_not_null: bool = tx
+        .prepare("PRAGMA table_info(case_files)")?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .into_iter()
+        .any(|(name, not_null)| name == "case_id" && not_null != 0);
+    // dossier_roots 由 v52 建；它不在说明版本化迁移还没跑到 v52，此时不能重建
+    // （新表的外键指向 dossier_roots / dossier_blobs）。
+    let dossier_roots_ready: bool = tx
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='dossier_roots'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?
+        > 0;
+    if case_files_case_id_not_null && dossier_roots_ready {
+        tx.execute_batch(CASE_FILES_DOSSIER_EXTENSION_V52_SQL)?;
+        log::info!("Rebuilt case_files for dossier M0 (nullable case_id + dossier columns)");
     }
 
     tx.commit()?;
@@ -4159,6 +4313,52 @@ pub fn seed_deadline_rules(conn: &Connection) -> Result<(), anyhow::Error> {
         )?;
     }
 
+    Ok(())
+}
+
+/// 种子数据：内置 zh / en 两套命名策略（M1.1 / §6.5）。
+///
+/// **只建策略，不建术语，不预填任何翻译。** 术语表留空但结构就绪，由人工逐条核定；
+/// `confirmed_by` / `confirmed_at` 为空的术语在渲染时一律不用、回退原词。预填翻译等于
+/// 把未经核定的译名塞进用户的案卷文件名，而案卷名是对外交付物。
+///
+/// 两套策略的差别不只是语言：
+/// - **token 顺序**：中文卷宗惯例以案号起头（案号是中文案件的第一标识），英文卷以日期起头；
+/// - **日期渲染**：zh 出 `20260410`，en 出 `2026-04-10`（由 `language` 决定，见 `dossier/naming.rs`）；
+/// - **术语**：`{doc_type}` / `{stage}` 的字面值各自查本策略的术语表。
+///
+/// 用 `INSERT OR IGNORE` 而不是 `INSERT OR REPLACE`：用户改过内置策略的模板后，
+/// 重跑迁移/初始化不得把他的改动覆盖回默认值。想恢复默认只能显式删掉再初始化。
+pub fn seed_dossier_naming_policies(conn: &Connection) -> Result<(), anyhow::Error> {
+    // (id, name, language, filename_template, directory_template, notes)
+    let policies: [(&str, &str, &str, &str, &str, &str); 2] = [
+        (
+            "naming-builtin-zh",
+            "内置中文案卷命名",
+            "zh",
+            "{case_no}_{doc_date}_{doc_type}_{subject}_{version}_{original_name}",
+            "{case_short}/{stage}",
+            "中文卷宗惯例：案号起头，日期 YYYYMMDD。{doc_type}/{stage} 查本策略术语表。",
+        ),
+        (
+            "naming-builtin-en",
+            "Built-in English dossier naming",
+            "en",
+            "{doc_date}_{case_no}_{doc_type}_{subject}_{version}_{original_name}",
+            "{case_short}/{stage}",
+            "English convention: date first (YYYY-MM-DD), then case number. \
+             {doc_type}/{stage} resolve against this policy's glossary.",
+        ),
+    ];
+    for (id, name, language, filename, directory, notes) in policies {
+        conn.execute(
+            "INSERT OR IGNORE INTO dossier_naming_policies
+               (id, name, language, filename_template, directory_template,
+                glossary_version, is_builtin, notes)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, 1, ?6)",
+            params![id, name, language, filename, directory, notes],
+        )?;
+    }
     Ok(())
 }
 
@@ -4700,6 +4900,1309 @@ mod fact_history_tests {
         let preserved: String = conn.query_row("SELECT json_extract(payload,'$.before.excerpt') FROM audit_events WHERE event_type='fact_deleted'", [], |r| r.get(0)).unwrap();
         assert_eq!(preserved, "revised");
     }
+
+    // ---------- v52 · dossier M0 ----------
+
+    fn v52_table_exists(conn: &Connection, name: &str) -> bool {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+            [name],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+            > 0
+    }
+
+    /// 取一张表的列名清单（PRAGMA table_info 第一列之后的名字列）。
+    fn table_columns_of(conn: &Connection, table: &str) -> Vec<String> {
+        conn.prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// 只应用 <= ceiling 的版本化迁移（不含条件补列段），用于观察升级前状态。
+    fn apply_versions_up_to(conn: &Connection, ceiling: i64) {
+        let subset: Vec<(&str, &str)> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|(version, _)| version.parse::<i64>().unwrap() <= ceiling)
+            .collect();
+        apply_versions(conn, &subset, 0).unwrap();
+    }
+
+    /// v52：升级前后 user_version、表存在性、CHECK 约束、可空列语义。
+    /// 完成判据（实施计划 §5 M0.1）：新建的迁移测试验证升级前后 PRAGMA user_version
+    /// 与表存在性。
+    #[test]
+    fn test_v52_dossier_m0_tables_and_version() {
+        // 升级前：把库推到 v51，dossier 表尚不存在
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+        apply_versions_up_to(&conn, 51);
+        apply_conditional_segments(&conn).unwrap();
+
+        let before: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before, 51, "升级前 user_version 应为 51");
+        assert!(!v52_table_exists(&conn, "dossier_roots"));
+        assert!(!v52_table_exists(&conn, "dossier_intake"));
+
+        run_migrations(&conn, 51).unwrap();
+
+        let after: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(after, CURRENT_SCHEMA_VERSION, "升级后 user_version 应到当前版本");
+        assert_eq!(
+            after, CURRENT_SCHEMA_VERSION,
+            "把库推到 v52 后跑全量迁移，应一路到当前版本（v55）"
+        );
+
+        for table in [
+            "dossier_blobs",
+            "dossier_roots",
+            "dossier_documents",
+            "dossier_collections",
+            "dossier_collection_items",
+            "dossier_collection_links",
+            "dossier_field_observations",
+            "dossier_evidence_assignments",
+            "dossier_derivations",
+            "dossier_intake",
+            "dossier_proposals",
+            "dossier_operations",
+            "dossier_operation_items",
+        ] {
+            assert!(v52_table_exists(&conn, table), "v52 应建表 {table}");
+        }
+    }
+
+    /// v55：`dossier_exports` 补 `error` / `created_target_dir`。
+    ///
+    /// 这两列不是"顺手加的元数据"：M1.4 的恢复协议要靠 `error` 判断该续跑还是该
+    /// 回滚，靠 `created_target_dir` 判断回滚时能不能删目标目录。缺列时恢复协议
+    /// 只能猜，所以这里连"列真的在"都要断言。
+    #[test]
+    fn test_v55_export_columns_support_recovery() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations(&conn, 0).unwrap();
+
+        let columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(dossier_exports)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(columns.contains(&"error".to_string()), "缺 error 列：{columns:?}");
+        assert!(
+            columns.contains(&"created_target_dir".to_string()),
+            "缺 created_target_dir 列：{columns:?}"
+        );
+
+        // 从 v54 升到 v55 也必须有这两列（升级路径与新建路径都要覆盖）。
+        let upgraded = Connection::open_in_memory().unwrap();
+        upgraded.execute_batch(SCHEMA_SQL).unwrap();
+        upgraded.execute_batch("PRAGMA user_version = 1;").unwrap();
+        apply_versions_up_to(&upgraded, 54);
+        apply_conditional_segments(&upgraded).unwrap();
+        run_migrations(&upgraded, 54).unwrap();
+        let version: i64 = upgraded
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        upgraded
+            .execute(
+                "INSERT INTO dossier_export_specs (id, name, target_path_template)
+                 VALUES ('s-v55', '规格', '/tmp/out')",
+                [],
+            )
+            .unwrap();
+        upgraded
+            .execute(
+                "INSERT INTO dossier_exports (id, spec_id, state, error, created_target_dir)
+                 VALUES ('e-v55', 's-v55', 'failed', '测试原因', 1)",
+                [],
+            )
+            .unwrap();
+        let (error, created): (Option<String>, i64) = upgraded
+            .query_row(
+                "SELECT error, created_target_dir FROM dossier_exports WHERE id = 'e-v55'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(error.as_deref(), Some("测试原因"));
+        assert_eq!(created, 1);
+    }
+
+    /// v56：披露事件两张表 + **manifest 不可清理**（M1.5 完成判据第 3 条）。
+    ///
+    /// 这一条测的是"数据库层约束真的在"，不是"Rust 代码记得排除"——
+    /// 清理路径将来会越加越多，靠人记不如靠约束。
+    #[test]
+    fn test_v56_process_events_and_manifest_is_undeletable() {
+        let conn = Connection::open_in_memory().unwrap();
+        run_migrations(&conn, 0).unwrap();
+
+        for table in ["dossier_process_events", "dossier_process_event_items"] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    params![table],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+                > 0;
+            assert!(exists, "v56 应建表 {table}");
+        }
+        // 两条保护触发器都要在。
+        for trigger in [
+            "trg_dossier_exports_manifest_kept",
+            "trg_dossier_exports_completed_kept",
+        ] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                    params![trigger],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+                > 0;
+            assert!(exists, "v56 应建触发器 {trigger}");
+        }
+        // 规格两列（M1.5 披露意图 / M1.6 ZIP 选项）。
+        let columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(dossier_export_specs)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(columns.contains(&"disclosure_json".to_string()), "缺 disclosure_json：{columns:?}");
+        assert!(
+            columns.contains(&"output_options_json".to_string()),
+            "缺 output_options_json：{columns:?}"
+        );
+
+        // 造一条已完成导出，然后试着清它的 manifest / 删它的行——两条都必须被拒。
+        conn.execute(
+            "INSERT INTO dossier_export_specs (id, name, target_path_template)
+             VALUES ('s-v56', '规格', '/tmp/out')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dossier_exports (id, spec_id, state, manifest_json)
+             VALUES ('e-v56', 's-v56', 'completed', '{\"items\":[]}')",
+            [],
+        )
+        .unwrap();
+        let cleared = conn.execute(
+            "UPDATE dossier_exports SET manifest_json = NULL WHERE id = 'e-v56'",
+            [],
+        );
+        assert!(cleared.is_err(), "清空 manifest 必须被触发器拒绝");
+        let blanked = conn.execute(
+            "UPDATE dossier_exports SET manifest_json = '   ' WHERE id = 'e-v56'",
+            [],
+        );
+        assert!(blanked.is_err(), "把 manifest 换成空白必须被触发器拒绝");
+        let deleted = conn.execute("DELETE FROM dossier_exports WHERE id = 'e-v56'", []);
+        assert!(deleted.is_err(), "删除已完成的导出批次必须被触发器拒绝");
+        // 行与 manifest 都还在。
+        let kept: String = conn
+            .query_row(
+                "SELECT manifest_json FROM dossier_exports WHERE id = 'e-v56'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, "{\"items\":[]}");
+        // 未完成的批次照样可以删（回滚/废弃不该被这条约束卡住）。
+        conn.execute(
+            "INSERT INTO dossier_exports (id, spec_id, state, manifest_json)
+             VALUES ('e-v56-failed', 's-v56', 'failed', '{\"items\":[]}')",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM dossier_exports WHERE id = 'e-v56-failed'", [])
+            .unwrap();
+
+        // 事件表真的能记一条披露，且逐项按 blob 反查可用。
+        conn.execute(
+            "INSERT INTO dossier_process_events
+               (id, type, export_id, recipient, recipient_kind, occurred_at, actor, subject, payload_json)
+             VALUES ('p-1', 'export_client', 'e-v56', '请求方甲', 'client',
+                     '2026-11-14 10:00:00', '界面操作', '中文卷', '{}')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dossier_process_event_items (event_id, file_id, blob_sha256, destination)
+             VALUES ('p-1', NULL, 'abc', '404号/甲意见陈述.pdf')",
+            [],
+        )
+        .unwrap();
+        let found: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dossier_process_event_items WHERE blob_sha256 = 'abc'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(found, 1);
+        // type 的 CHECK 要拦住瞎写的类型。
+        let bad = conn.execute(
+            "INSERT INTO dossier_process_events (id, type) VALUES ('p-bad', 'export_everyone')",
+            [],
+        );
+        assert!(bad.is_err(), "未知披露类型应被 CHECK 拒绝");
+
+        // 升级路径：从 v55 升上来同样要有这些表、列与触发器。
+        let upgraded = Connection::open_in_memory().unwrap();
+        upgraded.execute_batch(SCHEMA_SQL).unwrap();
+        upgraded.execute_batch("PRAGMA user_version = 1;").unwrap();
+        apply_versions_up_to(&upgraded, 55);
+        apply_conditional_segments(&upgraded).unwrap();
+        run_migrations(&upgraded, 55).unwrap();
+        let version: i64 = upgraded
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        upgraded
+            .execute(
+                "INSERT INTO dossier_process_events (id, type, recipient_kind)
+                 VALUES ('p-up', 'export_internal', 'internal')",
+                [],
+            )
+            .unwrap();
+    }
+
+    /// v57：版本四分离与定稿保护的五张表 + 两个独立开关（M2.1 / M2.3）。
+    ///
+    /// 任务 05 写的是「Schema v54」，实际用 v57——v54/v55/v56 已分别被
+    /// M1.3 保存视图、M1.4 导出补列、M1.5 披露事件占掉。已登记到 DOSSIER_ISSUES.md H-1。
+    #[test]
+    fn test_v57_revisions_locks_and_the_two_independent_protection_switches() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+        run_migrations(&conn, 1).unwrap();
+
+        for table in [
+            "dossier_revisions",
+            "dossier_locks",
+            "dossier_retention_policies",
+            "dossier_retention_pins",
+            "dossier_retention_holds",
+        ] {
+            assert!(v53_table_exists(&conn, table), "v57 应建表 {table}");
+        }
+        for trigger in [
+            "trg_dossier_revisions_final_kept",
+            "trg_dossier_revisions_regulatory_immutable",
+            "trg_dossier_locks_release_is_final",
+        ] {
+            let exists: bool = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                    params![trigger],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+                > 0;
+            assert!(exists, "v57 应建触发器 {trigger}");
+        }
+        let columns: Vec<String> = conn
+            .prepare("PRAGMA table_info(dossier_revisions)")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for column in [
+            "author",
+            "change_note",
+            "source",
+            "protection",
+            "metadata_version",
+            // §3.2 的基表列：这次是连基表一起建，不是 ALTER。
+            "document_id",
+            "file_id",
+            "blob_sha256",
+            "version_major",
+            "version_minor",
+            "version_label_raw",
+            "version_sort",
+            "order_basis",
+            "scope_hash",
+            "supersedes_id",
+            "reverted_from_id",
+        ] {
+            assert!(columns.contains(&column.to_string()), "缺 {column}：{columns:?}");
+        }
+
+        // ── 锁必须有过期时间（Perforce 的教训）──
+        conn.execute(
+            "INSERT INTO case_files (id, file_name, file_path, category)
+             VALUES ('f-v57', 'a.pdf', '/nas/a.pdf', 'evidence')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dossier_blobs (sha256, size) VALUES ('b-v57', 12)",
+            [],
+        )
+        .unwrap();
+        let no_expiry = conn.execute(
+            "INSERT INTO dossier_locks (id, file_id, holder, expires_at)
+             VALUES ('l-bad', 'f-v57', '甲', NULL)",
+            [],
+        );
+        assert!(no_expiry.is_err(), "expires_at 是 NOT NULL：无超时的锁必须建不出来");
+        conn.execute(
+            "INSERT INTO dossier_locks (id, file_id, holder, expires_at, released_at)
+             VALUES ('l-1', 'f-v57', '甲', '2026-11-14 12:00:00', '2026-11-14 11:00:00')",
+            [],
+        )
+        .unwrap();
+        let unrelease = conn.execute(
+            "UPDATE dossier_locks SET released_at = NULL WHERE id = 'l-1'",
+            [],
+        );
+        assert!(unrelease.is_err(), "已释放的锁不许改回未释放：释放是事实");
+
+        // ── 两个独立开关 ──
+        conn.execute(
+            "INSERT INTO dossier_revisions
+               (id, file_id, blob_sha256, version_major, version_minor, source, protection, metadata_version)
+             VALUES ('r-final', 'f-v57', 'b-v57', 1, 0, 'manual', 'final', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dossier_revisions
+               (id, file_id, blob_sha256, version_major, version_minor, source, protection, metadata_version)
+             VALUES ('r-reg', 'f-v57', 'b-v57', 2, 0, 'manual', 'regulatory', 1)",
+            [],
+        )
+        .unwrap();
+
+        // 不可删除：final 与 regulatory 都拦。
+        for id in ["r-final", "r-reg"] {
+            let deleted = conn.execute("DELETE FROM dossier_revisions WHERE id = ?1", params![id]);
+            assert!(deleted.is_err(), "{id} 是定稿档，不可删除（不可删除开关）");
+        }
+        // 不可篡改：只有 regulatory 拦。final 允许 UPDATE——它的"内容可继续编辑"
+        // 由 Rust 侧走 check-in 实现，DB 层不替它做这个决定。
+        let final_update = conn.execute(
+            "UPDATE dossier_revisions SET change_note = 'x' WHERE id = 'r-final'",
+            [],
+        );
+        assert!(final_update.is_ok(), "final 档不拦 UPDATE：两个开关是独立的");
+        let reg_update = conn.execute(
+            "UPDATE dossier_revisions SET change_note = 'x' WHERE id = 'r-reg'",
+            [],
+        );
+        assert!(reg_update.is_err(), "regulatory 档元数据也不可改（不可篡改开关）");
+        // 两行都还在。
+        let kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM dossier_revisions", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, 2);
+
+        // 非法枚举一律被 CHECK 拒。
+        for sql in [
+            "INSERT INTO dossier_revisions (id, source) VALUES ('r-bad', 'teleport')",
+            "INSERT INTO dossier_revisions (id, protection) VALUES ('r-bad2', 'locked')",
+            "INSERT INTO dossier_retention_pins (id, target_type, target_id, reason)
+             VALUES ('p-bad', 'universe', 'x', 'y')",
+        ] {
+            assert!(conn.execute(sql, []).is_err(), "非法枚举应被 CHECK 拒绝：{sql}");
+        }
+
+        // 同一对象同时只能有一个生效的 pin（部分唯一索引）。
+        conn.execute(
+            "INSERT INTO dossier_retention_pins (id, target_type, target_id, reason)
+             VALUES ('p-1', 'revision', 'r-final', '诉讼进行中')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO dossier_retention_pins (id, target_type, target_id, reason)
+                 VALUES ('p-2', 'revision', 'r-final', '又一个理由')",
+                [],
+            )
+            .is_err(),
+            "同一对象生效中的 pin 只能有一个"
+        );
+        conn.execute(
+            "INSERT INTO dossier_retention_pins (id, target_type, target_id, reason, released_at)
+             VALUES ('p-3', 'revision', 'r-final', '旧的', '2026-11-14 09:00:00')",
+            [],
+        )
+        .unwrap();
+
+        // ── 升级路径：从 v56 升上来同样齐全 ──
+        let upgraded = Connection::open_in_memory().unwrap();
+        upgraded.execute_batch(SCHEMA_SQL).unwrap();
+        upgraded.execute_batch("PRAGMA user_version = 1;").unwrap();
+        apply_versions_up_to(&upgraded, 56);
+        apply_conditional_segments(&upgraded).unwrap();
+        run_migrations(&upgraded, 56).unwrap();
+        let version: i64 = upgraded
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, CURRENT_SCHEMA_VERSION);
+        upgraded
+            .execute(
+                "INSERT INTO case_files (id, file_name, file_path, category)
+                 VALUES ('f-up', 'a.pdf', '/nas/a.pdf', 'evidence')",
+                [],
+            )
+            .unwrap();
+        upgraded
+            .execute(
+                "INSERT INTO dossier_revisions (id, file_id, version_major, version_minor, protection)
+                 VALUES ('r-up', 'f-up', 1, 0, 'regulatory')",
+                [],
+            )
+            .unwrap();
+        assert!(upgraded
+            .execute("DELETE FROM dossier_revisions WHERE id = 'r-up'", [])
+            .is_err());
+    }
+
+    /// v58：pin 的数据库层防线（M2.5）。
+    ///
+    /// 这条测试要证明的是"pin 不在清理路径里查也一样管用"——把 Rust 侧全绕开，
+    /// 直接 `DELETE`，照样被拒。少这一层，任何一条新写的清理路径漏查 pin，
+    /// 被 pin 的版本就真的没了。
+    #[test]
+    fn test_v58_a_pinned_revision_and_blob_cannot_be_deleted_at_the_db_layer() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+        run_migrations(&conn, 1).unwrap();
+        // 本测试关心的是触发器，不是版本号；但迁移必须真的跑完，
+        // 否则后面 INSERT 会缺表。写 CURRENT_SCHEMA_VERSION 而不是字面量——
+        // 每加一个里程碑就改一次这些数字，等于给「忘了改」留门。
+        assert_eq!(
+            conn.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+
+        conn.execute(
+            "INSERT INTO case_files (id, file_name, file_path, category)
+             VALUES ('f-pin', '甲意见.pdf', '/nas/甲意见.pdf', 'evidence')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dossier_blobs (sha256, size) VALUES ('sha-pinned', 32)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dossier_revisions (id, file_id, blob_sha256, version_major, version_minor)
+             VALUES ('r-pin', 'f-pin', 'sha-pinned', 1, 0)",
+            [],
+        )
+        .unwrap();
+
+        // 没 pin：删得掉（证明触发器不是无差别拦截）。
+        assert!(conn
+            .execute("DELETE FROM dossier_revisions WHERE id = 'r-pin'", [])
+            .is_ok());
+
+        // pin 版本之后：同样的 DELETE 被 ABORT。
+        conn.execute(
+            "INSERT INTO dossier_revisions (id, file_id, blob_sha256, version_major, version_minor)
+             VALUES ('r-pin2', 'f-pin', 'sha-pinned', 2, 0)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dossier_retention_pins (id, target_type, target_id, reason)
+             VALUES ('p-1', 'revision', 'r-pin2', '客户指定保留')",
+            [],
+        )
+        .unwrap();
+        let revision_delete = conn.execute("DELETE FROM dossier_revisions WHERE id = 'r-pin2'", []);
+        assert!(revision_delete.is_err(), "被 pin 的版本在 DB 层就不可删");
+        assert!(conn
+            .execute(
+                "DELETE FROM dossier_revisions WHERE id = 'r-pin2' AND protection = 'none'",
+                []
+            )
+            .is_err());
+
+        // pin 内容之后：内容行也不可物理删。
+        conn.execute(
+            "INSERT INTO dossier_retention_pins (id, target_type, target_id, reason)
+             VALUES ('p-2', 'blob', 'sha-pinned', '证据保全')",
+            [],
+        )
+        .unwrap();
+        assert!(conn.execute("DELETE FROM dossier_blobs WHERE sha256 = 'sha-pinned'", []).is_err());
+
+        // 释放 pin 之后：又能删了——pin 是生效中的事实，不是永久烙印。
+        conn.execute(
+            "UPDATE dossier_retention_pins SET released_at = datetime('now','localtime')
+             WHERE id IN ('p-1', 'p-2')",
+            [],
+        )
+        .unwrap();
+        assert!(conn.execute("DELETE FROM dossier_revisions WHERE id = 'r-pin2'", []).is_ok());
+        assert!(conn.execute("DELETE FROM dossier_blobs WHERE sha256 = 'sha-pinned'", []).is_ok());
+    }
+
+    /// v59：远程同步三表 + 两个把「不虚构修改者」「隔离区恢复要留痕」写进 DB 的触发器。
+    #[test]
+    fn test_v59_remote_sync_tables_and_the_two_attribution_triggers() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+        run_migrations(&conn, 1).unwrap();
+        // 本测试关心的是触发器，不是版本号；但迁移必须真的跑完，
+        // 否则后面 INSERT 会缺表。写 CURRENT_SCHEMA_VERSION 而不是字面量——
+        // 每加一个里程碑就改一次这些数字，等于给「忘了改」留门。
+        assert_eq!(
+            conn.query_row::<i64, _, _>("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap(),
+            CURRENT_SCHEMA_VERSION
+        );
+
+        conn.execute(
+            "INSERT INTO case_files (id, file_name, file_path, category)
+             VALUES ('f-sync', '甲意见.pdf', '/nas/甲意见.pdf', 'evidence')",
+            [],
+        )
+        .unwrap();
+        // M3.1：kind 的 remote 取值开始真正被使用（此前只是 CHECK 里允许）。
+        conn.execute(
+            "INSERT INTO dossier_roots (id, uri, kind) VALUES ('r-remote', '/mnt/mirror', 'remote')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dossier_operations (id, state, actor) VALUES ('op-1', 'planned', '界面操作')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dossier_sync_jobs (id, root_id, operation_id, direction, actor)
+             VALUES ('j-1', 'r-remote', 'op-1', 'both', '界面操作')",
+            [],
+        )
+        .unwrap();
+
+        // 远程观测：一条路径一个当前观测（PK 保证）。
+        conn.execute(
+            "INSERT INTO dossier_remote_state (root_id, path, blob_sha256, size)
+             VALUES ('r-remote', '甲案/a.pdf', 'sha-a', 10)",
+            [],
+        )
+        .unwrap();
+        let clash = conn.execute(
+            "INSERT INTO dossier_remote_state (root_id, path, blob_sha256, size)
+             VALUES ('r-remote', '甲案/a.pdf', 'sha-b', 11)",
+            [],
+        );
+        assert!(clash.is_err(), "同一根同一路径只能有一条当前观测");
+
+        // casy 介入的项必须有 actor。
+        conn.execute(
+            "INSERT INTO dossier_sync_items
+               (job_id, seq, kind, side, path, attribution, actor)
+             VALUES ('j-1', 1, 'push_only_local', 'local', '甲案/a.pdf', 'casy', '界面操作')",
+            [],
+        )
+        .unwrap();
+        assert!(conn
+            .execute(
+                "INSERT INTO dossier_sync_items
+                   (job_id, seq, kind, side, path, attribution, actor)
+                 VALUES ('j-1', 2, 'push_only_local', 'local', '甲案/b.pdf', 'casy', NULL)",
+                [],
+            )
+            .is_err());
+
+        // 远程手改的项**不许**有 actor：这一层直接不允许，否则「不虚构修改者」
+        // 只剩一句口号。
+        conn.execute(
+            "INSERT INTO dossier_sync_items
+               (job_id, seq, kind, side, path, attribution, evidence_json)
+             VALUES ('j-1', 3, 'same_path_two_blobs', 'remote', '甲案/a.pdf', 'remote_unknown',
+                     '{\"remoteMtimeMs\":1}')",
+            [],
+        )
+        .unwrap();
+        assert!(conn
+            .execute(
+                "INSERT INTO dossier_sync_items
+                   (job_id, seq, kind, side, path, attribution, actor)
+                 VALUES ('j-1', 4, 'same_path_two_blobs', 'remote', '甲案/c.pdf',
+                         'remote_unknown', '界面操作')",
+                [],
+            )
+            .is_err());
+
+        // 隔离区记录不能靠一句 UPDATE 悄悄回到 present：必须写 restored_at。
+        conn.execute(
+            "UPDATE dossier_remote_state SET state = 'quarantined'
+             WHERE root_id = 'r-remote' AND path = '甲案/a.pdf'",
+            [],
+        )
+        .unwrap();
+        assert!(conn
+            .execute(
+                "UPDATE dossier_remote_state SET state = 'present'
+                 WHERE root_id = 'r-remote' AND path = '甲案/a.pdf'",
+                [],
+            )
+            .is_err());
+        conn.execute(
+            "UPDATE dossier_remote_state
+             SET state = 'present', restored_at = datetime('now','localtime')
+             WHERE root_id = 'r-remote' AND path = '甲案/a.pdf'",
+            [],
+        )
+        .unwrap();
+    }
+
+    /// v60：结构快照三组表 + 归档副本回收必须留痕的触发器。
+    ///
+    /// 两个能力分表，不合成「备份」：结构快照只存内容身份与变更，不存字节；
+    /// 归档副本存物理位置与复核实测哈希。混在一张表里就没法分别回答
+    /// 「这次整理改了什么」和「这个内容还有没有可恢复的副本」。
+    #[test]
+    fn test_v60_structure_snapshots_and_archive_copies_are_two_capabilities() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+        run_migrations(&conn, 1).unwrap();
+
+        conn.execute(
+            "INSERT INTO dossier_roots (id, uri, kind, protection_policy)
+             VALUES ('r-arch', '/mnt/archive', 'managed', 'append_only')",
+            [],
+        )
+        .unwrap();
+
+        // 第一版结构快照：parent 为 NULL，所有条目都是 added。
+        conn.execute(
+            "INSERT INTO dossier_structure_snapshots
+               (id, root_id, kind, parent_id, actor, note, blob_set_fingerprint,
+                entry_count, total_size)
+             VALUES ('s-1', 'r-arch', 'structure', NULL, '张三', '整理前', 'fp-1', 1, 10)",
+            [],
+        )
+        .unwrap();
+        // 第二版：相对第一版，一条 unchanged、一条 moved（带 from_path）。
+        conn.execute(
+            "INSERT INTO dossier_structure_snapshots
+               (id, root_id, kind, parent_id, actor, note, blob_set_fingerprint,
+                entry_count, total_size)
+             VALUES ('s-2', 'r-arch', 'structure', 's-1', '张三', '整理后', 'fp-1', 2, 20)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dossier_snapshot_entries
+               (snapshot_id, path, blob_sha256, size, change, from_path)
+             VALUES ('s-2', '甲案/a.pdf', 'sha-a', 10, 'unchanged', NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dossier_snapshot_entries
+               (snapshot_id, path, blob_sha256, size, change, from_path)
+             VALUES ('s-2', '甲案/b.pdf', 'sha-a', 10, 'moved', '乙案/b.pdf')",
+            [],
+        )
+        .unwrap();
+        // 指纹相同 = 内容集合一致，差异只在路径。
+        let same: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dossier_structure_snapshots
+                 WHERE blob_set_fingerprint = 'fp-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(same, 2);
+
+        // 归档副本：复核实测哈希与内容身份一致才是可用副本。
+        conn.execute(
+            "INSERT INTO dossier_archive_copies
+               (blob_sha256, root_id, location, transport, size, copied_by, verified_sha256, state)
+             VALUES ('sha-a', 'r-arch', 'archive/甲案/a.pdf', 'local_share', 10, '张三', 'sha-a', 'present')",
+            [],
+        )
+        .unwrap();
+        // 逻辑删除可以。
+        conn.execute(
+            "UPDATE dossier_archive_copies SET state = 'logically_deleted',
+               logically_deleted_at = datetime('now','localtime')
+             WHERE blob_sha256 = 'sha-a' AND root_id = 'r-arch'",
+            [],
+        )
+        .unwrap();
+        // 传完复核算不过的副本记 damaged，不是 present。
+        // 记成 present 的话，界面上会显示成「在」——一个坏副本装成可用备份，
+        // 比没有备份更难发现。
+        conn.execute(
+            "INSERT INTO dossier_archive_copies
+               (blob_sha256, root_id, location, transport, size, verified_sha256, state)
+             VALUES ('sha-bad', 'r-arch', 'archive/坏/b.pdf', 'local_share', 10, 'sha-of-something-else', 'damaged')",
+            [],
+        )
+        .unwrap();
+        // 物理回收必须写 reclaimed_at，否则是绕过了更高权限的那条路。
+        assert!(conn
+            .execute(
+                "UPDATE dossier_archive_copies SET state = 'reclaimed'
+                 WHERE blob_sha256 = 'sha-a' AND root_id = 'r-arch'",
+                [],
+            )
+            .is_err());
+        conn.execute(
+            "UPDATE dossier_archive_copies SET state = 'reclaimed',
+               reclaimed_at = datetime('now','localtime')
+             WHERE blob_sha256 = 'sha-a' AND root_id = 'r-arch'",
+            [],
+        )
+        .unwrap();
+    }
+
+    /// v52：CHECK 约束限定根五种 / 集合八种 kind；resolved_at 可空且 NULL 是正常状态。
+    #[test]
+    fn test_v52_check_constraints_and_nullable_intake() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+        run_migrations(&conn, 1).unwrap();
+
+        // dossier_roots.kind 五种取值
+        for kind in ["registered", "managed", "intake", "protected", "remote"] {
+            conn.execute(
+                "INSERT INTO dossier_roots (id, uri, kind) VALUES (?1, ?2, ?3)",
+                rusqlite::params![format!("r-{kind}"), format!("/nas/{kind}"), kind],
+            )
+            .unwrap();
+        }
+        let bad_kind = conn.execute(
+            "INSERT INTO dossier_roots (id, uri, kind) VALUES ('r-bad', '/x', 'bogus')",
+            [],
+        );
+        assert!(bad_kind.is_err(), "非法 root kind 应被 CHECK 拒绝");
+
+        // dossier_collections.kind：export / rendered_view 已预留（M1 才使用）
+        conn.execute(
+            "INSERT INTO dossier_collections (id, kind, source_path) VALUES ('c1', 'directory', '/nas/a')",
+            [],
+        )
+        .unwrap();
+        let bad_collection = conn.execute(
+            "INSERT INTO dossier_collections (id, kind) VALUES ('c2', 'bogus')",
+            [],
+        );
+        assert!(bad_collection.is_err(), "非法 collection kind 应被 CHECK 拒绝");
+
+        // dossier_intake.resolved_at 可空：NULL 是正常状态（未裁决）
+        conn.execute(
+            "INSERT INTO case_files (id, file_name, file_path, category)
+             VALUES ('f-v52', 'a.pdf', '/nas/a.pdf', 'evidence')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dossier_intake (id, file_id, resolution, resolved_at)
+             VALUES ('i-v52', 'f-v52', NULL, NULL)",
+            [],
+        )
+        .unwrap();
+        let unresolved: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dossier_intake WHERE resolution IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unresolved, 1, "resolution=NULL 的行必须可查（部分索引覆盖）");
+
+        // unclassified 是默认且永远合法
+        conn.execute(
+            "INSERT INTO dossier_intake (id, file_id, resolution, confidence, resolved_by, resolved_at)
+             VALUES ('i-v52b', 'f-v52', 'unclassified', 'no_evidence', 'rule', datetime('now','localtime'))",
+            [],
+        )
+        .unwrap();
+        let bad_resolution = conn.execute(
+            "INSERT INTO dossier_intake (id, file_id, resolution) VALUES ('i-v52c', 'f-v52', 'bogus')",
+            [],
+        );
+        assert!(bad_resolution.is_err(), "非法 resolution 应被 CHECK 拒绝");
+    }
+
+    /// v52：case_files 重建后既有数据/rowid/FTS/触发器全部保留，case_id 放宽为可空，
+    /// dossier 扩展列就位（实施计划 §3.2「case_files 扩展」）。
+    #[test]
+    fn test_v52_case_files_rebuild_preserves_rows_and_relaxes_case_id() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+        apply_versions_up_to(&conn, 51);
+        apply_conditional_segments(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO cases (id, case_name, client_name) VALUES ('c-v52', '测试案件', '测试客户');
+             INSERT INTO case_files (id, case_id, file_name, file_path, file_size, category, knowledge_summary)
+               VALUES ('f-v52', 'c-v52', '证据一.pdf', '/vault/证据一.pdf', 12, 'evidence', '摘要甲');
+             INSERT INTO document_processing_jobs (id, file_id, status, source_sha256) VALUES ('j-v52', 'f-v52', 'queued', 'aa');",
+        )
+        .unwrap();
+        let rowid_before: i64 = conn
+            .query_row("SELECT rowid FROM case_files WHERE id='f-v52'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        // 重建前的完整列集合：重建后必须一列不少（v21/v29/条件补列的列都在这里）
+        let columns_before = table_columns_of(&conn, "case_files");
+        assert!(
+            columns_before.iter().any(|c| c == "source_sha256"),
+            "前置条件：v21 条件补列应已就位"
+        );
+
+        run_migrations(&conn, 51).unwrap();
+
+        let columns_after = table_columns_of(&conn, "case_files");
+        for column in &columns_before {
+            assert!(
+                columns_after.iter().any(|c| c == column),
+                "重建后不得丢列 {column}（既有列：{columns_before:?}，重建后：{columns_after:?}）"
+            );
+        }
+        for column in [
+            "root_id",
+            "relative_path",
+            "blob_sha256",
+            "original_name",
+            "original_path",
+            "management_mode",
+            "path_state",
+        ] {
+            assert!(columns_after.iter().any(|c| c == column), "应新增 {column}");
+        }
+
+        // 既有行、rowid、字段全部保留
+        let (name, size, summary, case_id): (String, i64, String, Option<String>) = conn
+            .query_row(
+                "SELECT file_name, file_size, knowledge_summary, case_id FROM case_files WHERE id='f-v52'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "证据一.pdf");
+        assert_eq!(size, 12);
+        assert_eq!(summary, "摘要甲");
+        assert_eq!(case_id.as_deref(), Some("c-v52"), "既有案件归属不得丢失");
+        let rowid_after: i64 = conn
+            .query_row("SELECT rowid FROM case_files WHERE id='f-v52'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(rowid_before, rowid_after, "rowid 必须保留（files_fts 依赖）");
+
+        // FTS external-content 索引重建后仍可检索
+        let fts_hits: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM files_fts WHERE files_fts MATCH '证据一'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_hits, 1, "重建后 files_fts 应仍可检索既有行");
+        // FTS 插入触发器重建后仍工作
+        conn.execute(
+            "INSERT INTO case_files (id, case_id, file_name, file_path, category, knowledge_summary)
+             VALUES ('f-v52b', 'c-v52', '新检索词.pdf', '/vault/新检索词.pdf', 'evidence', '新检索词')",
+            [],
+        )
+        .unwrap();
+        let fts_new: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM files_fts WHERE files_fts MATCH '新检索词'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fts_new, 1, "重建后 FTS 插入触发器应继续索引");
+
+        // 子表未被级联清空
+        let jobs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM document_processing_jobs WHERE file_id='f-v52'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(jobs, 1, "重建不应级联清空 document_processing_jobs");
+
+        // case_id 放宽为可空：项目级/待归类文件可以没有案件归属
+        conn.execute(
+            "INSERT INTO case_files (id, case_id, file_name, file_path, category)
+             VALUES ('f-v52c', NULL, '待归类.pdf', '/nas/待归类.pdf', 'evidence')",
+            [],
+        )
+        .unwrap();
+        // 原有 NOT NULL 列仍然生效
+        let missing_name = conn.execute(
+            "INSERT INTO case_files (id, file_path, category) VALUES ('f-v52d', '/x.pdf', 'evidence')",
+            [],
+        );
+        assert!(missing_name.is_err(), "file_name NOT NULL 应仍然生效");
+
+        // dossier 扩展列就位
+        conn.execute(
+            "INSERT INTO dossier_roots (id, uri, kind) VALUES ('root-v52', '/nas/pohang', 'protected')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dossier_blobs (sha256, size) VALUES (?1, 12)",
+            rusqlite::params!["ab".repeat(32)],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE case_files SET root_id='root-v52', relative_path='01-专利无效/a.pdf',
+             blob_sha256=?1, original_name='证据一.pdf', original_path='/vault/证据一.pdf',
+             management_mode='registered', path_state='stable' WHERE id='f-v52'",
+            rusqlite::params!["ab".repeat(32)],
+        )
+        .unwrap();
+        let (root_id, rel, path_state): (String, String, String) = conn
+            .query_row(
+                "SELECT root_id, relative_path, path_state FROM case_files WHERE id='f-v52'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(root_id, "root-v52");
+        assert_eq!(rel, "01-专利无效/a.pdf");
+        assert_eq!(path_state, "stable");
+
+        // M0.1 要求的索引全部就位
+        for index in [
+            "idx_dossier_blobs_size",
+            "idx_files_root_path",
+            "idx_files_blob",
+            "idx_dossier_collection_items_collection",
+            "idx_dossier_field_observations_file_field",
+            "idx_dossier_intake_unresolved",
+        ] {
+            let found: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                    [index],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            assert!(found > 0, "M0.1 要求索引 {index}");
+        }
+    }
+
+    /// v52 幂等：从 v1 全量跑三遍仍停在 52，且 dossier 表不重复、数据不丢。
+    #[test]
+    fn test_v52_full_migration_idempotent() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+        run_migrations(&conn, 1).unwrap();
+        run_migrations(&conn, 1).unwrap();
+        run_migrations(&conn, 1).unwrap();
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        // 幂等判据是"停在当前版本且数据不丢"，不写死 52——v53 起每加一个里程碑
+        // 这个数字就要改一次，写成 CURRENT_SCHEMA_VERSION 才是真的幂等断言。
+        // 版本号只在这里出现一次，且必须是 CURRENT_SCHEMA_VERSION。
+        // 曾经下面还有一条 `assert_eq!(version, 62, "...")` 把数字写死在文案里——
+        // 每加一个迁移就要同步改一次，漏改就红，而这个文件上面的注释
+        // （"不写死 52——v53 起每加一个里程碑这个数字就要改一次"）说的正是这件事。
+        // 里程碑清单搬到 message 里当文档，不再承担判据。
+        assert_eq!(
+            version, CURRENT_SCHEMA_VERSION,
+            "幂等重跑必须停在当前版本 v{}（v59 远程同步三表 + v60 结构快照与归档副本 + \
+             v61 标准案卷核心骨架批次与条目 + v62 日程事件类型与提醒日期 + \
+             v63 tasks.blocked_reason 补列）",
+            CURRENT_SCHEMA_VERSION
+        );
+        conn.execute(
+            "INSERT INTO case_files (id, file_name, file_path, category)
+             VALUES ('f-idem', 'a.pdf', '/nas/a.pdf', 'evidence')",
+            [],
+        )
+        .unwrap();
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM case_files", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    // ---------- v53 · dossier M1.1 命名策略与导出规格 ----------
+
+    fn v53_table_exists(conn: &Connection, name: &str) -> bool {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+            [name],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+            > 0
+    }
+
+    /// v52 → v53：user_version、四张表、v52 数据不丢、种子策略就位。
+    /// 完成判据（实施计划 §6 M1.1）：迁移测试断言升级后 user_version == 53 且 v52 数据不丢。
+    #[test]
+    fn test_v53_naming_and_export_tables_keep_v52_data() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+        // 先推到 v52 并塞入 v52 的数据（一个根 + 一个 blob + 一条 intake）。
+        apply_versions_up_to(&conn, 52);
+        apply_conditional_segments(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO dossier_roots (id, uri, kind) VALUES ('r-v53', '/nas/pu', 'protected')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dossier_blobs (sha256, size) VALUES ('abc', 12)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO case_files (id, file_name, file_path, category, root_id, relative_path, blob_sha256)
+             VALUES ('f-v53', 'a.pdf', '/nas/pu/a.pdf', 'evidence', 'r-v53', 'a.pdf', 'abc')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO dossier_intake (id, file_id) VALUES ('i-v53', 'f-v53')",
+            [],
+        )
+        .unwrap();
+        let before: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before, 52, "升级前 user_version 应为 52");
+        assert!(!v53_table_exists(&conn, "dossier_naming_policies"));
+
+        run_migrations(&conn, 52).unwrap();
+
+        let after: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        // 同上：版本号不写死，里程碑清单只在 message 里当文档。
+        assert_eq!(
+            after, CURRENT_SCHEMA_VERSION,
+            "v52 → 全量迁移应一路到当前版本 v{}（v54 视图表 + v55 导出补列 + v56 过程事件 + \
+             v57 版本与保护 + v58 pin 的 DB 防线 + v59 远程同步三表 + \
+             v60 结构快照与归档副本 + v61 标准案卷核心骨架批次与条目 + \
+             v62 日程事件类型与提醒日期 + v63 tasks.blocked_reason 补列）",
+            CURRENT_SCHEMA_VERSION
+        );
+
+        for table in [
+            "dossier_naming_policies",
+            "dossier_term_glossary",
+            "dossier_export_specs",
+            "dossier_exports",
+        ] {
+            assert!(v53_table_exists(&conn, table), "v53 应建表 {table}");
+        }
+
+        // v52 的数据一条不丢（M1.1 完成判据的另一半）。
+        let roots: i64 = conn
+            .query_row("SELECT COUNT(*) FROM dossier_roots", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(roots, 1);
+        let files: i64 = conn
+            .query_row("SELECT COUNT(*) FROM case_files WHERE root_id = 'r-v53'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(files, 1);
+        let intake: i64 = conn
+            .query_row("SELECT COUNT(*) FROM dossier_intake WHERE resolution IS NULL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(intake, 1, "resolution IS NULL 的待归类行必须仍在");
+        let blobs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM dossier_blobs WHERE sha256 = 'abc'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(blobs, 1);
+
+        // 种子策略：内置 zh / en 两套，且每语言唯一。
+        let builtin: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dossier_naming_policies WHERE is_builtin = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(builtin, 2, "内置策略应有 zh / en 两套");
+        for language in ["zh", "en"] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM dossier_naming_policies WHERE language = ?1 AND is_builtin = 1",
+                    [language],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "每语言只能有一套内置策略（部分唯一索引）");
+        }
+        // 术语表建结构但不预填翻译：空表才是对的（§6.5 人工核定）。
+        let glossary: i64 = conn
+            .query_row("SELECT COUNT(*) FROM dossier_term_glossary", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(glossary, 0, "术语表不得预填翻译");
+    }
+
+    /// v53：CHECK 约束与"未核定术语不得使用"的 schema 层保障。
+    #[test]
+    fn test_v53_check_constraints_and_glossary_confirmation() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+        run_migrations(&conn, 1).unwrap();
+
+        // 非法语言 / 投影 / 输出格式 / 冲突策略一律被 CHECK 拒绝。
+        let bad_language = conn.execute(
+            "INSERT INTO dossier_naming_policies (id, name, language, filename_template, directory_template)
+             VALUES ('p-bad', 'x', 'fr', 'a', 'b')",
+            [],
+        );
+        assert!(bad_language.is_err(), "非法 language 应被 CHECK 拒绝");
+
+        let bad_projection = conn.execute(
+            "INSERT INTO dossier_export_specs (id, name, projection, target_path_template)
+             VALUES ('s-bad', 'x', 'by_mood', '/tmp/x')",
+            [],
+        );
+        assert!(bad_projection.is_err(), "非法 projection 应被 CHECK 拒绝");
+
+        let bad_format = conn.execute(
+            "INSERT INTO dossier_export_specs (id, name, output_format, target_path_template)
+             VALUES ('s-bad2', 'x', 'tar.gz', '/tmp/x')",
+            [],
+        );
+        assert!(bad_format.is_err(), "非法 output_format 应被 CHECK 拒绝");
+
+        // 铁律 4：conflict_policy 只有 fail。'overwrite' / 'rename' 在 schema 层就不存在，
+        // 从根上杜绝"以后有人加一个自动覆盖策略"。
+        for policy in ["overwrite", "rename", "suffix"] {
+            let result = conn.execute(
+                "INSERT INTO dossier_export_specs (id, name, conflict_policy, target_path_template)
+                 VALUES (?1, 'x', ?2, '/tmp/x')",
+                rusqlite::params![format!("s-{policy}"), policy],
+            );
+            assert!(result.is_err(), "conflict_policy={policy} 必须被拒绝");
+        }
+        conn.execute(
+            "INSERT INTO dossier_export_specs (id, name, conflict_policy, target_path_template)
+             VALUES ('s-ok', 'x', 'fail', '/tmp/x')",
+            [],
+        )
+        .unwrap();
+
+        // 导出批次状态机十态（§11）。
+        for state in [
+            "draft", "planned", "validating", "fs_prepared", "fs_moved",
+            "db_committed", "verified", "completed", "needs_recovery", "failed",
+        ] {
+            conn.execute(
+                "INSERT INTO dossier_exports (id, spec_id, state) VALUES (?1, 's-ok', ?2)",
+                rusqlite::params![format!("e-{state}"), state],
+            )
+            .unwrap();
+        }
+        let bad_state = conn.execute(
+            "INSERT INTO dossier_exports (id, spec_id, state) VALUES ('e-bad', 's-ok', 'half_done')",
+            [],
+        );
+        assert!(bad_state.is_err(), "非法导出状态应被 CHECK 拒绝");
+
+        // 术语表：未核定（confirmed_by/confirmed_at 为空）的行必须能被单独查出来，
+        // 因为渲染引擎要跳过它们（M1.2「未核定的术语不用，回退到原词」）。
+        conn.execute(
+            "INSERT INTO dossier_term_glossary (id, policy_id, source_term, target_term)
+             VALUES ('g-1', 'naming-builtin-zh', '起诉状', 'Complaint')",
+            [],
+        )
+        .unwrap();
+        let unconfirmed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dossier_term_glossary WHERE confirmed_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(unconfirmed, 1, "未核定条目必须可枚举");
+        conn.execute(
+            "UPDATE dossier_term_glossary SET confirmed_by = '律师', confirmed_at = datetime('now','localtime')
+             WHERE id = 'g-1'",
+            [],
+        )
+        .unwrap();
+        let confirmed: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM dossier_term_glossary WHERE confirmed_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(confirmed, 0);
+    }
+
+    /// v53 种子幂等：重跑迁移不覆盖用户改过的内置模板，也不重复建术语。
+    #[test]
+    fn test_v53_seed_is_idempotent_and_never_overwrites_user_edits() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA_SQL).unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+        run_migrations(&conn, 1).unwrap();
+        run_migrations(&conn, 1).unwrap();
+        run_migrations(&conn, 1).unwrap();
+
+        let policies: i64 = conn
+            .query_row("SELECT COUNT(*) FROM dossier_naming_policies", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(policies, 2, "重跑不得产生第三套策略");
+
+        // 用户改掉内置 zh 的模板后再跑迁移，改动必须保留。
+        conn.execute(
+            "UPDATE dossier_naming_policies SET filename_template = '{case_no}_{original_name}'
+             WHERE id = 'naming-builtin-zh'",
+            [],
+        )
+        .unwrap();
+        run_migrations(&conn, 1).unwrap();
+        let template: String = conn
+            .query_row(
+                "SELECT filename_template FROM dossier_naming_policies WHERE id = 'naming-builtin-zh'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(template, "{case_no}_{original_name}", "种子不得覆盖用户改过的模板");
+    }
 }
 
 /// Global processing history; existing durable queues remain their own source of truth.
@@ -4929,9 +6432,1511 @@ CREATE TABLE IF NOT EXISTS inbox_batch (
 );
 "#;
 
+// ============================================================
+// v52 · dossier（案卷库）M0：身份、根、登记地基
+// 依据 DOSSIER_IMPLEMENTATION_PLAN_2026-11-13.md §3.2「M0 建立」与 §5 M0.1。
+// 只建表、约束、索引；不含任何业务逻辑。
+// 两段必须同事务：case_files 的外键指向 dossier_roots / dossier_blobs，
+// 这些表必须先在本迁移内建成，否则外键解析失败。
+// ============================================================
+pub const MIGRATION_V52_SQL: &str = r#"
+-- ── dossier_blobs：内容身份。SHA-256 只证明字节相同，不证明同一材料或可删除。
+CREATE TABLE IF NOT EXISTS dossier_blobs (
+  sha256           TEXT PRIMARY KEY,
+  size             INTEGER NOT NULL,
+  first_seen_at    TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  last_verified_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_blobs_size ON dossier_blobs(size);
+
+-- ── dossier_roots：存储根。uri 唯一（同一物理根不重复登记）。
+--    kind 五种：registered 原地登记 / managed 经计划整理 / intake 受控收件 /
+--    protected 只读校验 / remote 远程镜像（M3 才使用）。
+--    online_state 与单文件缺失是不同状态（不变量 9：离线不是删除）。
+CREATE TABLE IF NOT EXISTS dossier_roots (
+  id                 TEXT PRIMARY KEY,
+  workspace_id       TEXT,
+  uri                TEXT NOT NULL UNIQUE,
+  kind               TEXT NOT NULL CHECK(kind IN ('registered','managed','intake','protected','remote')),
+  online_state       TEXT NOT NULL DEFAULT 'unknown'
+                       CHECK(online_state IN ('unknown','online','offline','unmounted','degraded')),
+  fingerprint        TEXT,
+  protection_policy  TEXT NOT NULL DEFAULT 'readonly'
+                       CHECK(protection_policy IN ('readonly','append_only','managed','custom')),
+  sync_policy_json   TEXT,
+  capabilities_json  TEXT,
+  last_seen_at       TEXT,
+  created_at         TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  updated_at         TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_roots_kind ON dossier_roots(kind);
+
+-- ── dossier_documents：逻辑材料族。metadata_status 标记哪些字段仍是未知
+--    （不变量 5：未知就是未知，不用 mtime/当前位置/模型常识补齐）。
+CREATE TABLE IF NOT EXISTS dossier_documents (
+  id              TEXT PRIMARY KEY,
+  workspace_id    TEXT,
+  display_title   TEXT,
+  doc_type        TEXT,
+  document_date   TEXT,
+  metadata_status TEXT NOT NULL DEFAULT 'unknown'
+                    CHECK(metadata_status IN ('unknown','partial','complete','conflicted')),
+  notes           TEXT,
+  created_at      TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  updated_at      TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_documents_type ON dossier_documents(doc_type);
+
+-- ── dossier_collections：目录/快照/汇总/分发/邮件话题/原始包集合。
+--    kind 取值来自 §3.2 枚举（共八种）；export / rendered_view 为 M1 预留，
+--    M0 不得使用（见 DOSSIER_ISSUES.md：计划 §5 M0.1 写「七种」与 §3.2 枚举不一致）。
+--    protection_policy 的继承是单向只读的（§3.3：修改集合策略不静默覆盖成员保护）。
+CREATE TABLE IF NOT EXISTS dossier_collections (
+  id                TEXT PRIMARY KEY,
+  workspace_id      TEXT,
+  kind              TEXT NOT NULL
+                     CHECK(kind IN ('directory','snapshot','summary','distribution','mail_topic','package','export','rendered_view')),
+  source_path       TEXT,
+  parent_id         TEXT REFERENCES dossier_collections(id) ON DELETE SET NULL,
+  captured_at       TEXT,
+  protection_policy TEXT NOT NULL DEFAULT 'inherit'
+                     CHECK(protection_policy IN ('inherit','readonly','append_only','managed','custom')),
+  view_spec_json    TEXT,
+  created_at        TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_collections_kind ON dossier_collections(kind);
+CREATE INDEX IF NOT EXISTS idx_dossier_collections_parent ON dossier_collections(parent_id);
+
+-- ── dossier_collection_items：集合成员及其当时路径/角色。
+--    entry_path 是历史事实；文件改名不改变这份成员记录。
+CREATE TABLE IF NOT EXISTS dossier_collection_items (
+  collection_id TEXT NOT NULL REFERENCES dossier_collections(id) ON DELETE CASCADE,
+  file_id       TEXT NOT NULL REFERENCES case_files(id) ON DELETE CASCADE,
+  entry_path    TEXT,
+  blob_sha256   TEXT REFERENCES dossier_blobs(sha256) ON DELETE SET NULL,
+  role          TEXT,
+  created_at    TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  PRIMARY KEY (collection_id, file_id, entry_path)
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_collection_items_collection ON dossier_collection_items(collection_id);
+
+-- ── dossier_collection_links：集合间关系候选（mirror/snapshot/distribution/unpacked/summary）。
+--    高覆盖率只是候选，不等于可删除（§5.4）。
+CREATE TABLE IF NOT EXISTS dossier_collection_links (
+  source_collection_id TEXT NOT NULL REFERENCES dossier_collections(id) ON DELETE CASCADE,
+  target_collection_id TEXT NOT NULL REFERENCES dossier_collections(id) ON DELETE CASCADE,
+  type                 TEXT NOT NULL
+                         CHECK(type IN ('mirror','snapshot','distribution','unpacked','summary','unknown')),
+  coverage_json        TEXT,
+  evidence_json        TEXT,
+  status               TEXT NOT NULL DEFAULT 'candidate'
+                         CHECK(status IN ('candidate','confirmed','rejected')),
+  created_at           TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  PRIMARY KEY (source_collection_id, target_collection_id, type)
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_collection_links_target ON dossier_collection_links(target_collection_id);
+
+-- ── dossier_field_observations：字段候选与冲突，不直接冒充事实。
+--    路径说 404、文件名说 405、正文指向另一专利时三项都保留并显示冲突。
+CREATE TABLE IF NOT EXISTS dossier_field_observations (
+  id               TEXT PRIMARY KEY,
+  file_id          TEXT NOT NULL REFERENCES case_files(id) ON DELETE CASCADE,
+  field            TEXT NOT NULL,
+  raw_value        TEXT,
+  normalized_value TEXT,
+  source_type      TEXT NOT NULL
+                     CHECK(source_type IN ('path','filename','content','scan','user','rule','ai','manifest')),
+  source_locator   TEXT,
+  extractor        TEXT,
+  status           TEXT NOT NULL DEFAULT 'current'
+                     CHECK(status IN ('current','superseded','conflicted','confirmed','rejected')),
+  created_at       TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_field_observations_file_field
+  ON dossier_field_observations(file_id, field);
+
+-- ── dossier_evidence_assignments：证据/附件编号是分配关系，不是文件固有属性。
+--    编号只在 案件 + 提交方 + 批次 作用域内有意义。
+CREATE TABLE IF NOT EXISTS dossier_evidence_assignments (
+  id               TEXT PRIMARY KEY,
+  case_id          TEXT REFERENCES cases(id) ON DELETE CASCADE,
+  process_event_id TEXT,
+  party_role       TEXT,
+  evidence_label   TEXT,
+  document_id      TEXT REFERENCES dossier_documents(id) ON DELETE SET NULL,
+  file_id          TEXT REFERENCES case_files(id) ON DELETE CASCADE,
+  evidence_json    TEXT,
+  created_at       TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_evidence_case ON dossier_evidence_assignments(case_id);
+CREATE INDEX IF NOT EXISTS idx_dossier_evidence_file ON dossier_evidence_assignments(file_id);
+
+-- ── dossier_derivations：节选/合并/翻译/签署/扫描/OCR 谱系。
+--    dossier_representations 尚未建立（不在 M0 表清单内），故此处不建外键；
+--    mapping_json 的节选页码映射语义见设计文档 §10.1（M0.7 已补稿）。
+CREATE TABLE IF NOT EXISTS dossier_derivations (
+  id                        TEXT PRIMARY KEY,
+  source_representation_id  TEXT,
+  derived_representation_id TEXT,
+  kind                      TEXT NOT NULL
+                              CHECK(kind IN ('excerpt','merge','translation','signature','scan','ocr','unlock','compress','rerender','unknown')),
+  mapping_json              TEXT,
+  status                    TEXT NOT NULL DEFAULT 'candidate'
+                              CHECK(status IN ('candidate','confirmed','rejected')),
+  evidence_json             TEXT,
+  created_at                TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_derivations_source ON dossier_derivations(source_representation_id);
+CREATE INDEX IF NOT EXISTS idx_dossier_derivations_derived ON dossier_derivations(derived_representation_id);
+
+-- ── dossier_intake：新增文件 triage。
+--    resolved_at 可空，且 NULL 是正常状态：未裁决不等于缺失，「先放着」是合法终态，
+--    不设期限、不因无法归类而拒绝或隐藏文件（不变量 13）。
+--    resolution 的 NULL 与 'unclassified' 是两种状态：
+--      NULL         = 尚未跑过 triage（索引 idx_dossier_intake_unresolved 的覆盖对象）
+--      unclassified = 已跑过 triage 但没有任何证据，默认且永远合法
+CREATE TABLE IF NOT EXISTS dossier_intake (
+  id             TEXT PRIMARY KEY,
+  file_id        TEXT NOT NULL REFERENCES case_files(id) ON DELETE CASCADE,
+  source_kind    TEXT NOT NULL DEFAULT 'unknown'
+                   CHECK(source_kind IN ('registered_dir','managed_dir','intake_root','download','mail_attachment','clipboard','unknown')),
+  source_uri     TEXT,
+  observed_at    TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  candidates_json TEXT,
+  confidence     TEXT CHECK(confidence IN ('certain','likely','multiple_candidates','no_evidence')),
+  resolution     TEXT CHECK(resolution IN ('unclassified','case_stage','existing_document','existing_collection','new_document','duplicate')),
+  resolved_by    TEXT,
+  resolved_at    TEXT,
+  created_at     TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  updated_at     TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_intake_file ON dossier_intake(file_id);
+CREATE INDEX IF NOT EXISTS idx_dossier_intake_unresolved ON dossier_intake(resolution) WHERE resolution IS NULL;
+
+-- ── dossier_proposals：提案。规则与用户裁决都只写候选，物理执行另走操作计划。
+CREATE TABLE IF NOT EXISTS dossier_proposals (
+  id                   TEXT PRIMARY KEY,
+  kind                 TEXT NOT NULL,
+  target_id            TEXT,
+  payload_json         TEXT NOT NULL,
+  evidence_json        TEXT,
+  field_confidence_json TEXT,
+  input_fingerprint    TEXT,
+  status               TEXT NOT NULL DEFAULT 'pending'
+                         CHECK(status IN ('pending','confirmed','rejected','superseded')),
+  created_at           TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  resolved_at          TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_proposals_status ON dossier_proposals(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_dossier_proposals_target ON dossier_proposals(kind, target_id);
+
+-- ── dossier_operations / dossier_operation_items：操作批次与逐项恢复（§11 状态机）。
+--    M0 只建表；执行器在后续里程碑（见 DOSSIER_ISSUES.md）。
+CREATE TABLE IF NOT EXISTS dossier_operations (
+  id         TEXT PRIMARY KEY,
+  plan_hash  TEXT,
+  state      TEXT NOT NULL DEFAULT 'draft'
+               CHECK(state IN ('draft','planned','validating','fs_prepared','fs_moved','db_committed','verified','completed','needs_recovery','failed')),
+  actor      TEXT,
+  reason     TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_operations_state ON dossier_operations(state, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS dossier_operation_items (
+  operation_id   TEXT NOT NULL REFERENCES dossier_operations(id) ON DELETE CASCADE,
+  file_id        TEXT REFERENCES case_files(id) ON DELETE SET NULL,
+  expected_sha256 TEXT,
+  source         TEXT,
+  destination    TEXT,
+  phase          TEXT NOT NULL DEFAULT 'planned'
+                  CHECK(phase IN ('planned','validated','prepared','moved','committed','verified','failed','skipped')),
+  error          TEXT,
+  created_at     TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  PRIMARY KEY (operation_id, file_id, source)
+);
+
+"#;
+/// v52 第二段：`case_files` 落入 dossier 扩展列并把 `case_id` 放宽为可空。
+///
+/// 放在条件执行段而不是 MIGRATION_V52_SQL，原因有三：
+/// 1. 本仓库惯例：`ALTER TABLE` 无 IF NOT EXISTS，裸进版本化迁移会在失败重试时
+///    duplicate column 永久卡死，故列级变更一律走条件段（v11/v13/v15/v20 同）；
+/// 2. 重建要按名拷贝 `ocr_status` / `index_status` / `ocr_text`（`ocr_text` 存已抽取正文，
+///    丢了就是数据丢失），而这三列由条件段补齐，只有条件段能保证它们就位；
+/// 3. 以 `case_id` 是否仍为 NOT NULL 为守卫天然幂等：重建成功后不再重跑。
+///
+/// SQLite 无法原地去掉列的 NOT NULL，必须走「建新表 → 带 rowid 拷数据 → 换名 →
+/// 重建 FTS/索引/触发器」的标准重建。约束：
+/// - rowid 显式拷贝：files_fts 是 external-content 表，rowid 一变索引即错位；
+/// - 既有列名、类型、默认值、CHECK 全部保持原样，只是 case_id 变为可空；
+/// - 重建期间 run_migrations 已把 foreign_keys 置 OFF，DROP 不会级联清空
+///   document_pages / fact_nodes 等子表；换名后这些表按名重新解析外键；
+/// - FTS 表在内容表被 DROP 后内部状态会损坏（v23 实测），必须一并丢弃重建并重灌；
+/// - 换名必须开 legacy_alter_table：RENAME 在 SQLCipher 3.45.3 上会重解析库内全部
+///   触发器并校验其引用的列，而 fact_history_* 引用 case_files、trg_cases_to_proj_*
+///   引用 cases.raw_track（后者也由条件段补齐），在 case_files 缺席的窗口必然报错。
+///   legacy 模式下 RENAME 只改表名、不动其它对象，这些触发器按名继续解析到
+///   重建后的 case_files。本仓库运行期没有任何 ALTER TABLE RENAME，该连接级开关
+///   无外溢影响。
+pub const CASE_FILES_DOSSIER_EXTENSION_V52_SQL: &str = r#"
+
+-- ── case_files 扩展（§3.2「case_files 扩展）：file instance 权威表继续沿用现有 ID。
+--    root_id + relative_path 是逻辑定位；绝对挂载路径只是根当前的连接属性。
+--    case_id 同时放宽为可空：项目级/待归类文件没有案件归属，
+--    不得为它们制造假的「共享案件」（设计文档 §3.3 兼容策略）。
+--    SQLite 无法原地去掉列的 NOT NULL，必须走标准重建：
+--    建新表 → 带 rowid 拷数据 → 换名 → 重建 FTS/索引/触发器。约束：
+--    - rowid 显式拷贝：files_fts 是 external-content 表，rowid 一变索引即错位；
+--    - 既有列名、类型、默认值、CHECK 全部保持原样，只是 case_id 变为可空；
+--    - 重建期间 run_migrations 已把 foreign_keys 置 OFF，DROP 不会级联清空
+--      document_pages / fact_nodes 等子表；换名后这些表按名重新解析外键；
+--    - FTS 表在内容表被 DROP 后内部状态会损坏（v23 实测），必须一并丢弃重建并重灌；
+--    - 换名必须开 legacy_alter_table：RENAME 在 SQLCipher 3.45.3 上会重解析库内
+--      全部触发器并校验其引用的列，而 fact_history_* 引用 case_files、
+--      trg_cases_to_proj_* 引用 cases.raw_track（后者要到条件补列段才补齐），
+--      在 case_files 缺席的窗口必然报错。legacy 模式下 RENAME 只改表名、
+--      不动其它对象，这些触发器按名继续解析到重建后的 case_files。
+--      本仓库运行期没有任何 ALTER TABLE RENAME，故该连接级开关无外溢影响。
+
+PRAGMA legacy_alter_table=ON;
+
+DROP TABLE IF EXISTS case_files_v52;
+CREATE TABLE case_files_v52 (
+  id              TEXT PRIMARY KEY,
+  case_id         TEXT REFERENCES cases(id) ON DELETE CASCADE,
+  file_name       TEXT NOT NULL,
+  file_path       TEXT NOT NULL,
+  file_size       INTEGER,
+  file_type       TEXT,
+  category        TEXT NOT NULL CHECK(category IN ('summons','evidence','submitted','received','internal','correspondence','other')),
+  sub_category    TEXT,
+  source_inbox_id TEXT,
+  source_type     TEXT CHECK(source_type IN ('inbox','manual','generated','imported',NULL)),
+  knowledge_mark  INTEGER DEFAULT 0 CHECK(knowledge_mark IN (0,1,2)),
+  knowledge_summary TEXT,
+  knowledge_keywords TEXT,
+  document_date   TEXT,
+  created_at      TEXT DEFAULT (datetime('now','localtime')),
+  updated_at      TEXT DEFAULT (datetime('now','localtime')),
+  deleted_at      TEXT,
+  ocr_status      TEXT DEFAULT 'pending' CHECK(ocr_status IN ('pending','processing','completed','failed')),
+  index_status    TEXT DEFAULT 'pending' CHECK(index_status IN ('pending','processing','completed','failed')),
+  ocr_text        TEXT,
+  source_sha256       TEXT,
+  searchable_pdf_path TEXT,
+  document_ir_path    TEXT,
+  ocr_markdown_path   TEXT,
+  ocr_engine          TEXT,
+  ocr_error           TEXT,
+  root_id         TEXT REFERENCES dossier_roots(id) ON DELETE SET NULL,
+  relative_path   TEXT,
+  blob_sha256     TEXT REFERENCES dossier_blobs(sha256) ON DELETE SET NULL,
+  original_name   TEXT,
+  original_path   TEXT,
+  management_mode TEXT CHECK(management_mode IN ('registered','managed','intake')),
+  path_state      TEXT NOT NULL DEFAULT 'unknown'
+    CHECK(path_state IN ('unknown','stable','unstable','missing','moved','hash_mismatch','offline')),
+  scan_size       INTEGER,
+  scan_mtime_ms   INTEGER,
+  scan_inode      INTEGER,
+  scan_checked_at TEXT
+);
+
+INSERT INTO case_files_v52 (rowid, id, case_id, file_name, file_path, file_size, file_type,
+  category, sub_category, source_inbox_id, source_type, knowledge_mark, knowledge_summary,
+  knowledge_keywords, document_date, created_at, updated_at, deleted_at, ocr_status, index_status, ocr_text,
+  source_sha256, searchable_pdf_path, document_ir_path, ocr_markdown_path, ocr_engine, ocr_error)
+SELECT rowid, id, case_id, file_name, file_path, file_size, file_type,
+  category, sub_category, source_inbox_id, source_type, knowledge_mark, knowledge_summary,
+  knowledge_keywords, document_date, created_at, updated_at, deleted_at, ocr_status, index_status, ocr_text,
+  source_sha256, searchable_pdf_path, document_ir_path, ocr_markdown_path, ocr_engine, ocr_error
+FROM case_files;
+
+DROP TABLE case_files;
+ALTER TABLE case_files_v52 RENAME TO case_files;
+
+PRAGMA legacy_alter_table=OFF;
+
+-- files_fts 随内容表重建丢弃后重建，避免 external-content 状态损坏
+DROP TABLE IF EXISTS files_fts;
+CREATE VIRTUAL TABLE files_fts USING fts5(
+  file_name, knowledge_summary, knowledge_keywords,
+  content=case_files, content_rowid=rowid
+);
+INSERT INTO files_fts(files_fts) VALUES('rebuild');
+
+CREATE INDEX IF NOT EXISTS idx_files_case ON case_files(case_id);
+CREATE INDEX IF NOT EXISTS idx_files_category ON case_files(category);
+CREATE INDEX IF NOT EXISTS idx_files_knowledge ON case_files(knowledge_mark);
+CREATE INDEX IF NOT EXISTS idx_files_live ON case_files(case_id, deleted_at);
+CREATE INDEX IF NOT EXISTS idx_files_root_path ON case_files(root_id, relative_path);
+CREATE INDEX IF NOT EXISTS idx_files_blob ON case_files(blob_sha256);
+
+CREATE TRIGGER IF NOT EXISTS trg_files_ai AFTER INSERT ON case_files BEGIN
+  INSERT INTO files_fts(rowid, file_name, knowledge_summary, knowledge_keywords)
+  VALUES (new.rowid, new.file_name, new.knowledge_summary, new.knowledge_keywords);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_files_ad AFTER DELETE ON case_files BEGIN
+  INSERT INTO files_fts(files_fts, rowid, file_name, knowledge_summary, knowledge_keywords)
+  VALUES ('delete', old.rowid, old.file_name, old.knowledge_summary, old.knowledge_keywords);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_files_updated
+AFTER UPDATE ON case_files FOR EACH ROW
+BEGIN
+  UPDATE case_files SET updated_at = datetime('now','localtime') WHERE id = NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_files_au AFTER UPDATE OF file_name,knowledge_summary,knowledge_keywords ON case_files
+WHEN OLD.file_name IS NOT NEW.file_name OR OLD.knowledge_summary IS NOT NEW.knowledge_summary OR OLD.knowledge_keywords IS NOT NEW.knowledge_keywords
+BEGIN
+  INSERT INTO files_fts(files_fts,rowid,file_name,knowledge_summary,knowledge_keywords)
+    VALUES('delete',OLD.rowid,OLD.file_name,OLD.knowledge_summary,OLD.knowledge_keywords);
+  INSERT INTO files_fts(rowid,file_name,knowledge_summary,knowledge_keywords)
+    VALUES(NEW.rowid,NEW.file_name,NEW.knowledge_summary,NEW.knowledge_keywords);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_files_remove AFTER UPDATE OF deleted_at ON case_files
+WHEN OLD.deleted_at IS NULL AND NEW.deleted_at IS NOT NULL
+BEGIN
+  UPDATE document_processing_jobs SET status='cancelled',error_code='FILE_REMOVED',
+    error_message='文件登记已移除',updated_at=datetime('now','localtime')
+    WHERE file_id=NEW.id AND status IN ('queued','running');
+END;
+
+"#;
+
+/// v53：M1 呈现与导出地基（§3.2「M1 建立」）。
+///
+/// 四张表一次建齐：命名策略、术语表、导出规格、导出批次。
+///
+/// 设计要点：
+/// - `dossier_naming_policies` 的 `is_builtin` 区分内置 zh/en 与用户自定义；
+///   内置行的 id 固定（`naming-builtin-zh` / `naming-builtin-en`），种子数据用
+///   `INSERT OR IGNORE`，用户改过模板后不会被下一次迁移覆盖回默认值。
+/// - `dossier_term_glossary.confirmed_by` / `confirmed_at` 是**人工核定**的凭据。
+///   二者为空的术语一律不得使用（回退原词），所以这里不预填任何翻译——
+///   预填等于把未经核定的翻译塞进用户的案卷名（§6.5「术语表人工核定界面」）。
+/// - `dossier_export_specs.conflict_policy` 只有 `fail` 一个合法值：目标已存在即停止该项
+///   并报错，绝不自动追加 `-1`（铁律 4）。不提供 `overwrite` / `rename` 选项，
+///   是从 schema 上杜绝"以后有人加一个覆盖策略"。
+/// - `dossier_exports.state` 复用 §11 操作状态机的十个状态，导出批次与
+///   `dossier_operations` 一一对应（M1.4 接线，M1.1 只建表）。
+pub const MIGRATION_V53_SQL: &str = r#"
+
+-- ── dossier_naming_policies：每语言一套命名策略（§3.2 / §6.5）。
+--    glossary_version 单调递增：术语表每次被人工核定都升一次，导出批次据此证明
+--    "这批文件名是用哪一版术语渲染的"（M1.5 manifest 不可清理的原因之一）。
+CREATE TABLE IF NOT EXISTS dossier_naming_policies (
+  id                 TEXT PRIMARY KEY,
+  name               TEXT NOT NULL,
+  language           TEXT NOT NULL CHECK(language IN ('zh','en','other')),
+  filename_template  TEXT NOT NULL,
+  directory_template TEXT NOT NULL,
+  glossary_version   INTEGER NOT NULL DEFAULT 0,
+  is_builtin         INTEGER NOT NULL DEFAULT 0 CHECK(is_builtin IN (0,1)),
+  notes              TEXT,
+  created_at         TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  updated_at         TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_dossier_naming_policy_builtin
+  ON dossier_naming_policies(language) WHERE is_builtin = 1;
+
+-- ── dossier_term_glossary：中英术语对照，人工核定后才生效。
+--    confirmed_by / confirmed_at 为空 = 未核定 = 渲染时不用这个词，回退原词。
+CREATE TABLE IF NOT EXISTS dossier_term_glossary (
+  id            TEXT PRIMARY KEY,
+  policy_id     TEXT NOT NULL REFERENCES dossier_naming_policies(id) ON DELETE CASCADE,
+  source_term   TEXT NOT NULL,
+  target_term   TEXT NOT NULL,
+  domain        TEXT,
+  confirmed_by  TEXT,
+  confirmed_at  TEXT,
+  notes         TEXT,
+  created_at    TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  updated_at    TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_glossary_policy ON dossier_term_glossary(policy_id);
+-- 未核定条目要能被界面单独列出（"还有 N 条等你核定"）。
+CREATE INDEX IF NOT EXISTS idx_dossier_glossary_unconfirmed
+  ON dossier_term_glossary(policy_id) WHERE confirmed_at IS NULL;
+
+-- ── dossier_export_specs：导出规格，全维度（§3.2 / M1.4）。
+--    scope_query_json / form_filter_json / exclusion_rules_json / attachments_json
+--    四个 JSON 列分别是：范围查询、形态取舍、排除规则、附加生成物。
+--    exclusion_rules_json 不是可选项：内部批注、分析稿、报价信息必须可配置排除
+--    （律所保密义务，设计文档 §6.5 / 实施计划 M1.4）。
+CREATE TABLE IF NOT EXISTS dossier_export_specs (
+  id                    TEXT PRIMARY KEY,
+  name                  TEXT NOT NULL,
+  scope_query_json      TEXT NOT NULL DEFAULT '{}',
+  projection            TEXT NOT NULL DEFAULT 'by_case'
+                          CHECK(projection IN ('by_case','by_stage','by_evidence','by_batch')),
+  language              TEXT NOT NULL DEFAULT 'zh' CHECK(language IN ('zh','en','other')),
+  naming_policy_id      TEXT REFERENCES dossier_naming_policies(id) ON DELETE SET NULL,
+  form_filter_json      TEXT,
+  exclusion_rules_json  TEXT,
+  attachments_json      TEXT,
+  output_format         TEXT NOT NULL DEFAULT 'directory'
+                          CHECK(output_format IN ('directory','zip','both')),
+  target_path_template  TEXT NOT NULL,
+  conflict_policy       TEXT NOT NULL DEFAULT 'fail' CHECK(conflict_policy IN ('fail')),
+  created_at            TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  updated_at            TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_export_specs_policy ON dossier_export_specs(naming_policy_id);
+
+-- ── dossier_exports：导出批次与回执（§3.2 / M1.4–M1.5）。
+--    manifest_json 永久保留：字节可按保留策略清理，manifest 不可清理
+--    （"什么时间把哪些文件的哪些版本发给了谁"是披露历史的唯一凭据）。
+--    blob_set_fingerprint + coverage_json 是导出的可信度证明：源选择集与
+--    导出产物集合的比对结果，100% 覆盖才算导全了。
+CREATE TABLE IF NOT EXISTS dossier_exports (
+  id                   TEXT PRIMARY KEY,
+  spec_id              TEXT NOT NULL REFERENCES dossier_export_specs(id) ON DELETE CASCADE,
+  spec_version         INTEGER NOT NULL DEFAULT 1,
+  state                TEXT NOT NULL DEFAULT 'draft'
+                         CHECK(state IN ('draft','planned','validating','fs_prepared','fs_moved',
+                                         'db_committed','verified','completed','needs_recovery','failed')),
+  target_path          TEXT,
+  manifest_json        TEXT,
+  blob_set_fingerprint TEXT,
+  coverage_json        TEXT,
+  process_event_id     TEXT,
+  actor                TEXT,
+  created_at           TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  completed_at         TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_exports_spec ON dossier_exports(spec_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_dossier_exports_state ON dossier_exports(state) WHERE state NOT IN ('completed');
+
+"#;
+
+/// v54：`dossier_saved_views`（M1.3 视图规格与投影）。
+///
+/// 设计文档 §3.3 把它列为**基表**（`id, name, query_json, sort_json`，职责"虚拟资料库和
+/// 保存搜索"），但 M0 的表清单里没有它，M0.6 的五个内置视图是即时 SQL 查询、不需要持久化。
+/// 到 M1.3 才第一次需要它，于是连同 M1 扩展列一次建齐——这比"先建基表再 ALTER 加四列"
+/// 少一次迁移，也不会留下一个中间版本让降级回归测试重放。
+///
+/// M1 扩展列（实施计划 §6 M1.3 / §3.3）：
+/// - `projection`：by_case / by_stage / by_evidence / by_batch。**投影是查询，不是物理目录**
+///   （M1.3 明确"不生成第二套物理目录树"），所以这一列只是给保存的查询贴标签，
+///   不驱动任何文件系统动作。
+/// - `language` / `naming_policy_id`：这个视图**渲染提案名**时用的语言与策略。
+///   与 `dossier_export_specs` 的同名列语义一致，但不等于"会导出"——区分
+///   「查询视图」与「可导出视图」靠的是 `exportable`，不是策略列。
+/// - `exportable`：这个保存视图是否允许被导出规格直接引用。查询视图默认 0。
+/// - `view_spec_json`：投影渲染出的分组/条目缓存与排序偏好。**缓存可丢**：
+///   清空后下次查询重算，不影响正确性（投影是纯查询）。
+pub const MIGRATION_V54_SQL: &str = r#"
+
+CREATE TABLE IF NOT EXISTS dossier_saved_views (
+  id               TEXT PRIMARY KEY,
+  name             TEXT NOT NULL,
+  query_json       TEXT NOT NULL DEFAULT '{}',
+  sort_json        TEXT,
+  projection       TEXT NOT NULL DEFAULT 'by_case'
+                     CHECK(projection IN ('by_case','by_stage','by_evidence','by_batch')),
+  language         TEXT NOT NULL DEFAULT 'zh' CHECK(language IN ('zh','en','other')),
+  naming_policy_id TEXT REFERENCES dossier_naming_policies(id) ON DELETE SET NULL,
+  exportable       INTEGER NOT NULL DEFAULT 0 CHECK(exportable IN (0,1)),
+  view_spec_json   TEXT,
+  created_at       TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  updated_at       TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_dossier_saved_views_name ON dossier_saved_views(name);
+CREATE INDEX IF NOT EXISTS idx_dossier_saved_views_policy ON dossier_saved_views(naming_policy_id);
+
+"#;
+
+/// v55：`dossier_exports` 补两列（M1.4 导出引擎的恢复协议需要它们）。
+///
+/// - `error`：失败/需恢复时的**原因**。成功行为 NULL。M1.4 之前失败只有 state，
+///   没有原因，恢复协议无法判断该续跑还是该回滚，界面也说不清"为什么失败"。
+/// - `created_target_dir`：目标目录是否由本批创建。回滚只许删本批建的目录
+///   与本批写的文件（铁律：删除不默认传播），所以必须把这一点记下来，
+///   不能靠"现在空着"倒推。
+///
+/// 走条件补列段而不是版本化 SQL：本仓库 ALTER TABLE 一律幂等补列（v11/v13/v15/v20 同），
+/// 版本化迁移可能被降级 user_version 的回归测试重放。
+pub const MIGRATION_V55_SQL: &str = r#"
+-- 两列由 apply_conditional_segments 幂等补列；这里只留说明，不写 DDL。
+"#;
+
+/// v56：`dossier_process_events` + `dossier_process_event_items`（M1.5 导出即披露事件），
+/// 以及两条**保护 manifest 的触发器**。
+///
+/// 设计依据：设计文档 §3.2 / §12.4；实施计划 §6 M1.5。
+///
+/// 为什么事件单独建表而不塞进 `dossier_exports` 的几列：
+/// 「什么时间把哪些文件的哪些版本发给了谁」是**披露历史**，它的时间轴比导出批次长 ——
+/// 同一个卷宗会被反复导出给不同对象，而导出批次只回答"这一次写了什么"。
+/// 事件表回答"发给谁"，两者是一对多（一次导出 = 一条事件，一条事件对应一批文件版本）。
+///
+/// 两条触发器是"manifest 不可清理"的**数据库层落地**（M1.5 完成判据第 3 条）：
+/// 保留策略清理的是字节，manifest 是披露历史的唯一凭据，所以不允许被清空，
+/// 也不允许把已完成的批次整行删掉。放在 DB 层而不是只放在 Rust 代码里，
+/// 是因为清理路径将来会越来越多（M2.4 保留策略、M3 快照），每加一条都要记得排除
+/// manifest——靠人记不如靠约束。
+///
+/// `dossier_process_events.document_id` 按设计稿 §3.2 保留，但**不建外键**：
+/// `dossier_documents` 与 `case_files` 的关联尚未建立（同 F-3），建了外键只会得到
+/// 一串永远为 NULL 的列和一条骗人的约束。
+pub const MIGRATION_V56_SQL: &str = r#"
+
+CREATE TABLE IF NOT EXISTS dossier_process_events (
+  id             TEXT PRIMARY KEY,
+  type           TEXT NOT NULL
+                 CHECK(type IN ('draft','review','send','submit','receive','disclose',
+                                'export_client','export_court','export_opposing','export_internal',
+                                'note','other')),
+  document_id    TEXT,
+  export_id      TEXT REFERENCES dossier_exports(id) ON DELETE CASCADE,
+  -- 收件方/受众。**未知留空**：不写"相关方""客户"这类占位词充数。
+  recipient      TEXT,
+  recipient_kind TEXT CHECK(recipient_kind IN ('client','court','opposing','internal','agent','other')),
+  channel        TEXT,
+  -- 事件发生时间。导出类事件取导出完成时刻（这是操作事实，不是对文书日期的推测）；
+  -- 没有证据的事件留空，不用 created_at 冒充。
+  occurred_at    TEXT,
+  actor          TEXT,
+  subject        TEXT,
+  -- 快照：入选/排除项数、两个指纹、术语表版本。事件发生时的事实，事后不改。
+  payload_json   TEXT,
+  created_at     TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_process_events_type
+  ON dossier_process_events(type, occurred_at DESC);
+CREATE INDEX IF NOT EXISTS idx_dossier_process_events_export ON dossier_process_events(export_id);
+CREATE INDEX IF NOT EXISTS idx_dossier_process_events_recipient
+  ON dossier_process_events(recipient_kind, occurred_at DESC);
+
+-- ── 事件逐项：哪些文件的哪个版本发给了谁。
+--    blob_sha256 是"哪个版本"的凭据：同名文件换内容就是另一个 blob，
+--    所以披露历史必须记 blob，不能只记文件名。
+--    file_id 设 ON DELETE SET NULL：文件实例被清理后，披露记录仍在
+--    （"当时发出去的是这个哈希"不因本地文件消失而变成不存在）。
+CREATE TABLE IF NOT EXISTS dossier_process_event_items (
+  event_id     TEXT NOT NULL REFERENCES dossier_process_events(id) ON DELETE CASCADE,
+  file_id      TEXT REFERENCES case_files(id) ON DELETE SET NULL,
+  blob_sha256  TEXT,
+  destination  TEXT,
+  created_at   TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  PRIMARY KEY (event_id, file_id, destination)
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_process_event_items_file
+  ON dossier_process_event_items(file_id, event_id);
+-- 反查"这个 blob 什么时候发给过谁"（§12.4 分发集合的数据源之一）。
+CREATE INDEX IF NOT EXISTS idx_dossier_process_event_items_blob
+  ON dossier_process_event_items(blob_sha256, event_id);
+
+-- manifest 不可清空。空串与 NULL 一律拒绝：清空 manifest 等于抹掉披露凭据。
+CREATE TRIGGER IF NOT EXISTS trg_dossier_exports_manifest_kept
+BEFORE UPDATE OF manifest_json ON dossier_exports
+WHEN NEW.manifest_json IS NULL OR length(trim(NEW.manifest_json)) = 0
+BEGIN
+  SELECT RAISE(ABORT, 'dossier_exports.manifest_json 是披露历史凭据，不可清空');
+END;
+
+-- 已完成的导出批次不可整行删除。规格删除已经在前一层拦过（有批次就不许删规格），
+-- 这条触发器兜住直接删批次与将来的任何清理路径。
+CREATE TRIGGER IF NOT EXISTS trg_dossier_exports_completed_kept
+BEFORE DELETE ON dossier_exports
+WHEN OLD.state = 'completed'
+BEGIN
+  SELECT RAISE(ABORT, '已完成的导出批次不可删除：披露历史必须可查');
+END;
+
+"#;
 
 
+/// v57：版本四分离与定稿保护（M2.1 / M2.2 / M2.3）。
+///
+/// **任务 05 写的是「Schema v54」，实际用 v57**：v54/v55/v56 已经分别被
+/// M1.3 的保存视图、M1.4 的导出补列、M1.5 的披露事件占掉。版本号按仓库既有顺序
+/// 递增，不改前面三个。已登记到 DOSSIER_ISSUES.md H-1。
+///
+/// `dossier_revisions` **不在任何已建表清单里**（设计稿 §3.2 有定义，M0.1 没建），
+/// 所以这次是连基表一起建，不是 ALTER。基表列取自 §3.2，五个新列来自实施计划 §3.2 M2。
+///
+/// 版本四分离（M2.2）落在列上而不是约定上：
+/// - `version_major` / `version_minor`：**用户在 check-in 时选**，不是系统自动决定
+///   （LogicalDOC / OpenKM 模式）。列上带 CHECK 只防负数，不防业务规则。
+/// - `metadata_version`：元数据双计数器的元数据一侧。任何元数据变更都递增，
+///   **不产生新 revision**——"只改个案号，文件版本号就从 3 跳到 4" 是错的。
+/// - `source` 四值：manual / auto / export / revert。`revert` 见下。
+/// - `order_basis`：版本顺序的依据。`version_label` 时"未核定就不猜"由 Rust 侧保证，
+///   这里只记"当前按什么排"。
+///
+/// 回滚建模为新 revision（Flare Online 模式）：`source='revert'` 的新行，
+/// `supersedes_id` 指向**被回滚到的那个版本**（任务 05 自检 6 的字面要求），
+/// `reverted_from_id` 记下回滚前的那一版——少了这一列，版本链就断在回滚点上，
+/// "谁在什么时候从哪一版退到哪一版"答不出来。回滚动作本身写在 revision 行里
+/// （author / change_note / created_at 三件套都是新的），所以再次回滚不会抹掉第一次。
+pub const MIGRATION_V57_SQL: &str = r#"
 
+-- ── dossier_revisions：编辑/范围版本。设计稿 §3.2 + 实施计划 §3.2 M2 扩展。
+--    document_id 与 file_id 都可空且**都不猜**：归属未知不等于要造一个假的 document。
+--    blob_sha256 指向这一版的内容；NULL = 这一版没有登记内容（例如纯元数据修订）。
+CREATE TABLE IF NOT EXISTS dossier_revisions (
+  id                TEXT PRIMARY KEY,
+  document_id       TEXT REFERENCES dossier_documents(id) ON DELETE CASCADE,
+  file_id           TEXT REFERENCES case_files(id) ON DELETE SET NULL,
+  blob_sha256       TEXT REFERENCES dossier_blobs(sha256) ON DELETE SET NULL,
+  -- 文件版本号：用户在 check-in 时选 major/minor。默认 1.0 只用于"第一条 revision"，
+  -- 之后每一版都由人给——系统自动决定的版本号会把编辑历史变成猜谜。
+  version_major     INTEGER NOT NULL DEFAULT 1 CHECK(version_major >= 1),
+  version_minor     INTEGER NOT NULL DEFAULT 0 CHECK(version_minor >= 0),
+  -- 原文里的版本串与排序键。未核定就留空（不变量 3）：不用 mtime/文件名猜版本。
+  version_label_raw TEXT,
+  version_sort      TEXT,
+  order_basis       TEXT NOT NULL DEFAULT 'checkin_time'
+                      CHECK(order_basis IN ('checkin_time','version_label','blob_hash','user_set')),
+  -- 范围指纹：V2 不证明范围不变（§3.3）。关联案件/专利/样品/证据/页范围的差异
+  -- 必须由比较方展示，不能只看版本号。
+  scope_hash        TEXT,
+  -- 本版取代的版本。普通 check-in 指向前一版；回滚（source='revert'）时
+  -- 指向被回滚到的版本。
+  supersedes_id     TEXT REFERENCES dossier_revisions(id) ON DELETE SET NULL,
+  -- 仅 source='revert' 有值：回滚前的那一版。缺了它，"从 v5 退到 v3" 中的 v5 无据可查。
+  reverted_from_id  TEXT REFERENCES dossier_revisions(id) ON DELETE SET NULL,
+  -- 作者与修改说明。定稿类操作强制填 change_note（Perforce 模式），
+  -- 不允许默认占位文本提交——占位文本比没有说明更危险，因为它看起来像说明。
+  author            TEXT,
+  change_note       TEXT,
+  -- 版本来源四值。
+  source            TEXT NOT NULL DEFAULT 'manual'
+                      CHECK(source IN ('manual','auto','export','revert')),
+  -- 定稿三档。不可篡改与不可删除是**两个独立开关**（Worldox F-Lock 教训），
+  -- 由 dossier/revisions.rs 的 is_immutable() / is_undeletable() 分别判定。
+  protection        TEXT NOT NULL DEFAULT 'none'
+                      CHECK(protection IN ('none','final','regulatory')),
+  -- 元数据双计数器的元数据一侧：任何元数据变更递增，**不产生新 revision**。
+  metadata_version  INTEGER NOT NULL DEFAULT 1 CHECK(metadata_version >= 1),
+  metadata_status   TEXT NOT NULL DEFAULT 'unknown'
+                      CHECK(metadata_status IN ('unknown','partial','complete','conflicted')),
+  created_at        TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  updated_at        TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_revisions_document ON dossier_revisions(document_id, version_major DESC, version_minor DESC);
+CREATE INDEX IF NOT EXISTS idx_dossier_revisions_file ON dossier_revisions(file_id);
+CREATE INDEX IF NOT EXISTS idx_dossier_revisions_blob ON dossier_revisions(blob_sha256);
+CREATE INDEX IF NOT EXISTS idx_dossier_revisions_source ON dossier_revisions(source, created_at);
+CREATE INDEX IF NOT EXISTS idx_dossier_revisions_supersedes ON dossier_revisions(supersedes_id);
+
+-- ── dossier_locks：文件级锁。
+--    **expires_at NOT NULL**：无超时的锁是明确的反模式（Perforce 的教训）——
+--    持有人离职/宕机/断网之后，那把锁会永久挡住所有人，而没有任何机制能救。
+--    到期自动释放在 Rust 侧做（M2.4），这里只保证"想建一把不会过期的锁"不可能。
+CREATE TABLE IF NOT EXISTS dossier_locks (
+  id            TEXT PRIMARY KEY,
+  file_id       TEXT NOT NULL REFERENCES case_files(id) ON DELETE CASCADE,
+  holder        TEXT NOT NULL,
+  acquired_at   TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  expires_at    TEXT NOT NULL,
+  released_at   TEXT,
+  -- 强制解锁留痕。released_at 有值而 forced_by 为空 = 正常释放；
+  -- 两者都有 = 被强制解开，且必须说得出是谁、为什么。
+  forced_by     TEXT,
+  forced_reason TEXT,
+  lock_kind     TEXT NOT NULL DEFAULT 'exclusive'
+                  CHECK(lock_kind IN ('exclusive','shared')),
+  note          TEXT,
+  created_at    TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_locks_file ON dossier_locks(file_id, acquired_at DESC);
+CREATE INDEX IF NOT EXISTS idx_dossier_locks_holder ON dossier_locks(holder, acquired_at DESC);
+-- 生效中的锁：到期自动释放与"谁在改什么"都只查这一部分。
+CREATE INDEX IF NOT EXISTS idx_dossier_locks_active ON dossier_locks(file_id) WHERE released_at IS NULL;
+
+-- 已释放的锁不许被改回"未释放"：释放是事实，不是可撤销的状态位。
+CREATE TRIGGER IF NOT EXISTS trg_dossier_locks_release_is_final
+BEFORE UPDATE OF released_at ON dossier_locks
+WHEN OLD.released_at IS NOT NULL AND NEW.released_at IS NULL
+BEGIN
+  SELECT RAISE(ABORT, '锁一旦释放就不可复原：重开一把新锁，不要改这一行');
+END;
+
+-- ── dossier_retention_policies：分层衰减曲线。
+--    event_field 记"保留期从哪个案卷元数据字段起算"（iManage Disposition Manager 模式：
+--    保留期 = 事件 + 期间，不是绝对日期）。NULL = 还没定起点，此时策略不得执行。
+CREATE TABLE IF NOT EXISTS dossier_retention_policies (
+  id               TEXT PRIMARY KEY,
+  name             TEXT NOT NULL,
+  scope_query_json TEXT,
+  curve_json       TEXT NOT NULL,
+  action           TEXT NOT NULL DEFAULT 'archive'
+                     CHECK(action IN ('archive','delete_candidate','purge','review_only')),
+  event_field      TEXT,
+  enabled          INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+  created_by       TEXT,
+  created_at       TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  updated_at       TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_retention_policies_enabled ON dossier_retention_policies(enabled);
+
+-- ── dossier_retention_pins：按对象 pin。**任何清理策略都不得触碰**（Nix GC root 范式）。
+--    十个版本管理系统都没有这个机制，所以必须自建，且必须在 DB 层挡住——
+--    靠每条清理路径记得查 pin，等于靠人记得。
+CREATE TABLE IF NOT EXISTS dossier_retention_pins (
+  id          TEXT PRIMARY KEY,
+  target_type TEXT NOT NULL
+                CHECK(target_type IN ('revision','blob','file','document','collection','export')),
+  target_id   TEXT NOT NULL,
+  reason      TEXT NOT NULL,
+  pinned_by   TEXT,
+  pinned_at   TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  released_by TEXT,
+  released_at TEXT
+);
+-- 同一对象同时只允许一个生效的 pin（部分唯一索引，已释放的不占位）。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_dossier_retention_pins_active
+  ON dossier_retention_pins(target_type, target_id) WHERE released_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_dossier_retention_pins_target ON dossier_retention_pins(target_type, target_id);
+
+-- ── dossier_retention_holds：覆盖层。到期也不销毁（iManage 模式）——
+--    销毁任务照常生成、照常可审批，但 hold 生效期间不执行。
+CREATE TABLE IF NOT EXISTS dossier_retention_holds (
+  id               TEXT PRIMARY KEY,
+  name             TEXT NOT NULL,
+  scope_query_json TEXT,
+  reason           TEXT NOT NULL,
+  created_by       TEXT,
+  created_at       TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  released_by      TEXT,
+  released_at      TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_retention_holds_active ON dossier_retention_holds(released_at);
+
+-- 定稿档位的两个独立开关（M2.3 / 不变量 17）。
+--
+-- **不可删除**：final 与 regulatory 都不可删。这条触发器是第二道防线，
+-- 第一道在 Rust 侧（给得出人话错误）；DB 层兜住将来的任何清理路径。
+CREATE TRIGGER IF NOT EXISTS trg_dossier_revisions_final_kept
+BEFORE DELETE ON dossier_revisions
+WHEN OLD.protection IN ('final','regulatory')
+BEGIN
+  SELECT RAISE(ABORT, '定稿版本不可删除：final 与 regulatory 两档都保留该版本（不变量 17）');
+END;
+
+-- **不可篡改**：regulatory 连元数据都不能改。注意这道触发器只拦 UPDATE，
+-- 不拦 INSERT——"内容可继续编辑"在 final 档是靠产生新 revision 实现的，
+-- 在 regulatory 档则连新 revision 都不许指向旧内容之外的东西，那一条在 Rust 侧判。
+CREATE TRIGGER IF NOT EXISTS trg_dossier_revisions_regulatory_immutable
+BEFORE UPDATE ON dossier_revisions
+WHEN OLD.protection = 'regulatory'
+BEGIN
+  SELECT RAISE(ABORT, 'regulatory 版本内容与元数据均不可改（不变量 17 的不可篡改开关）');
+END;
+
+"#;
+
+
+/// v58：pin 的数据库层防线（M2.4 / M2.5）。
+///
+/// **为什么单独一次迁移**：v57 建了 `dossier_retention_pins` 表与"只有一个生效
+/// pin"的部分唯一索引，但当时没有触发器。M2.5 要求 pin 是 Nix GC root 范式——
+/// "任何清理策略都不得触碰"。只在 Rust 清理路径里 `WHERE` 排除 pin，等于靠每条
+/// 路径都记得查；漏一条，被 pin 的版本就真的没了。
+///
+/// 所以这里是**两层里的 DB 那一层**：Rust 侧清理路径仍然显式排除（给人话错误、
+/// 给人话理由），这两条触发器兜住直接 `DELETE` 与将来任何新写的清理路径。
+/// 少任何一层都不够——只有 DB 层，报错是"constraint failed"；只有 Rust 层，
+/// 绕过的路径静默删掉。
+///
+/// 两条而不是一条：pin 既能按 revision pin，也能按 blob pin。按 blob pin 的
+/// 意义是"这一份内容不许物理消失"——将来 unlink 内容文件的路径要过
+/// `dossier_blobs`，那条路与版本行是两回事。
+// ============================================================
+// v60：M3.4 结构快照与归档副本（两个能力，不混）。
+//
+// 这两个能力服务不同目的，所以**分成两组表，不合成一个「备份」功能**：
+//
+//   dossier_structure_snapshots / dossier_snapshot_entries —— git 式结构快照。
+//     轻、频繁、可 diff、可回放。它回答「这次整理改了什么」。
+//     它不存字节，只存每条路径的内容身份与相对上一版的变更。
+//
+//   dossier_archive_copies —— append-only 式归档副本。
+//     重、按策略、防销毁。逻辑删除可以；物理回收必须走 M2.5 那条
+//     更高权限的路（retention::purge_archived_blob 的四条边界）。
+//
+// 两者的纽带是 blob_set_fingerprint：同一个内容集合的两个快照，
+// 指纹相同说明「内容没变，只有位置/元数据变了」——这个区分对判断
+// 「要不要重新做一份归档副本」是决定性的。
+// ============================================================
+pub const MIGRATION_V60_SQL: &str = r#"
+
+CREATE TABLE IF NOT EXISTS dossier_structure_snapshots (
+  id          TEXT PRIMARY KEY,
+  root_id     TEXT NOT NULL REFERENCES dossier_roots(id) ON DELETE CASCADE,
+  kind        TEXT NOT NULL DEFAULT 'structure'
+                CHECK(kind IN ('structure','archive')),
+  -- 上一版快照。diff 是相对它算的；第一版的 parent 为 NULL，
+  -- 那时所有条目都是 added——「从无到有」不是「改」。
+  parent_id   TEXT REFERENCES dossier_structure_snapshots(id) ON DELETE SET NULL,
+  actor       TEXT,
+  note        TEXT,
+  -- 这一版全部 blob 的集合指纹（排序后拼接再哈希）。
+  -- 相同指纹 = 内容集合一致，差异只在路径或元数据。
+  blob_set_fingerprint TEXT,
+  entry_count INTEGER NOT NULL DEFAULT 0 CHECK(entry_count >= 0),
+  total_size  INTEGER NOT NULL DEFAULT 0 CHECK(total_size >= 0),
+  created_at  TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_structure_snapshots_root
+  ON dossier_structure_snapshots(root_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS dossier_snapshot_entries (
+  snapshot_id TEXT NOT NULL REFERENCES dossier_structure_snapshots(id) ON DELETE CASCADE,
+  path        TEXT NOT NULL,
+  -- 内容身份。NULL = 这次没算哈希（size+mtime 未变，沿用了上一版那份）。
+  -- 有它才能判断「同内容不同路径」与「同路径不同内容」。
+  blob_sha256 TEXT,
+  size        INTEGER,
+  mtime_ms    INTEGER,
+  -- 相对 parent 的变更。unchanged 也记：回放时「没变」和「不在」是两回事，
+  -- 少了 unchanged 就没法回答「这次整理到底动了多少」。
+  change      TEXT NOT NULL DEFAULT 'unchanged'
+                CHECK(change IN ('added','removed','modified','unchanged','moved')),
+  -- change='moved' 时原来的路径。缺了它，「文件去哪了」答不上来。
+  from_path   TEXT,
+  PRIMARY KEY (snapshot_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_snapshot_entries_change
+  ON dossier_snapshot_entries(snapshot_id, change);
+-- 按内容反查「这个 blob 在哪几版快照里、哪几条路径上」。
+CREATE INDEX IF NOT EXISTS idx_dossier_snapshot_entries_blob
+  ON dossier_snapshot_entries(snapshot_id, blob_sha256);
+
+-- 归档副本的物理位置。**append-only 式**：逻辑删除可以，物理回收
+-- 必须走 M2.5 的更高权限路径。
+CREATE TABLE IF NOT EXISTS dossier_archive_copies (
+  blob_sha256  TEXT NOT NULL,
+  root_id      TEXT NOT NULL REFERENCES dossier_roots(id) ON DELETE CASCADE,
+  location     TEXT NOT NULL,
+  transport    TEXT NOT NULL DEFAULT 'local_share'
+                 CHECK(transport IN ('local_share','webdav')),
+  size         INTEGER,
+  copied_at    TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  copied_by    TEXT,
+  -- 传完之后复核算出来的哈希。与 blob_sha256 不同即说明传坏了，
+  -- 那份副本不许当成可用副本。
+  verified_sha256 TEXT,
+  state        TEXT NOT NULL DEFAULT 'present'
+                 CHECK(state IN ('present','logically_deleted','reclaimed','damaged')),
+  logically_deleted_at TEXT,
+  reclaimed_at TEXT,
+  PRIMARY KEY (blob_sha256, root_id, location)
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_archive_copies_state
+  ON dossier_archive_copies(root_id, state);
+
+-- 归档副本的物理回收必须留痕：没有 reclaimed_at 就把 present 改成 reclaimed，
+-- 说明有人绕过了那条更高权限的路。
+CREATE TRIGGER IF NOT EXISTS trg_dossier_archive_copies_reclaim_is_explicit
+BEFORE UPDATE OF state ON dossier_archive_copies
+WHEN OLD.state <> 'reclaimed' AND NEW.state = 'reclaimed' AND NEW.reclaimed_at IS NULL
+BEGIN
+  SELECT RAISE(ABORT, '归档副本回收必须写 reclaimed_at：走 retention 的更高权限路径');
+END;
+
+"#;
+
+// v61：标准案卷核心骨架的构建批次与逐项绑定（任务 09 阶段一）。
+//
+// 设计依据：追加需求《文件夹拖入预整理、压缩包透视、三级归属与标准案卷核心骨架》
+// §5「两阶段组织」；双跑道分工定稿第 2 条。
+//
+// 为什么单独两张表而不复用 `dossier_exports`：
+// 导出回答「这一次把哪些文件的哪些版本发给了谁」，骨架回答「拖入的一棵文件夹树
+// 被组织成了什么样的标准案卷」。两者的执行协议都是 §11 状态机（`dossier_operations`），
+// 但**产物形状完全不同**——导出的产物是一次性的、发出去就结束；骨架的产物是后续
+// 一切派生（阶段二投影、命名、导出）的唯一数据源。混在一张表里，`manifest_json`
+// 就得同时容纳两种语义，而那张表已经有一个 `blob_set_fingerprint` 语义绑死在导出上了。
+//
+// `dossier_skeleton_items` 一行对应**一个 blob**（不是一次出现）。追加规格 §5 硬约束：
+// 物理字节只在 `02-案件相关实体卷宗/` 下存唯一一份，同一 blob 的其它出现位置只记
+// `locations_json`。所以主键是 `(build_id, file_id)`，而 `file_id` 指向那份唯一的
+// 物理副本；`locations_json` 记全部原始出现位置。
+//
+// `original_path` 是**证据**：拖入树永不修改，原结构本身就是证据，所以每条都要能
+// 回溯到它拖进来时的位置。没有这一列，「原路径映射」（追加规格对
+// `00-进程与时间进度总览.md` 的明确要求）就无从生成。
+pub const MIGRATION_V62_SQL: &str = r#"
+
+-- ── calendar_events.event_type / reminder_date：让前端本来就声明的两个字段真正落地。
+--    `CalendarEventInput` 一直带着 eventType / reminderDate（src/types/ipc.ts），
+--    案件详情页也有真实的表单控件在绑它们，但表里没有这两列：
+--      · create_calendar_event 静默丢弃——界面弹"客观事件已记入本案时间轴与日历"，
+--        用户选的事件类型和提醒日期凭空消失，且没有任何报错；
+--      · update_calendar_event 的字段白名单直接拒绝——同一个键两种命运。
+--    补列而不是删字段：这两个值是用户已经在填的真实意图。
+--    reminder_date 只存日期（YYYY-MM-DD），与 case_deadlines.due_date 同构，
+--    真正到点发提醒仍由提醒引擎按各自的 offset_snapshot 决定，这里不当第二套事实源。
+--
+--    两列的 ALTER 不写在这里：裸 ALTER 进 MIGRATIONS，迁移中途失败重试时
+--    duplicate column 会永久卡死。列级变更一律走 apply_conditional_segments
+--    的 v62 条件段（v11/v13/v15/v19/v20/v52 同例）。
+
+"#;
+
+pub const MIGRATION_V63_SQL: &str = r#"
+-- ── tasks.blocked_reason：让 update_task 已经在写的这一列真正存在。
+--
+--    `UpdateTaskPatch` 从第一天起就声明了 `blocked_reason`
+--    （src-tauri/src/commands/tasks.rs:882，apply_patch_text! 在 :1116 写它），
+--    而 `bindings.ts:1180` 的 UpdateTaskPatch、`src/types/ipc.ts:238` 的
+--    TaskMutationInput 也都对外承诺了这个字段——但 schema.rs 里从来没有
+--    `ALTER TABLE tasks ADD COLUMN blocked_reason`。
+--
+--    后果：任何带上 `blockedReason` 的 update_task 载荷会让整条更新失败，
+--    前端弹出原始的 `update_task 失败: no such column: blocked_reason`。
+--    类型层承诺了一次数据库接不下的写入——这是"坏类型/坏查询"类缺陷的典型形态。
+--    之所以是潜伏的：目前没有任何调用方发送这个键（tasks.rs 的 update 白名单
+--    之外也无 UI 绑它），但 AI/MCP 提案随时可能带上它。
+--
+--    选择补列而不是删字段：`blocked`（:2168）已经是真实列，blocked_reason 是它
+--    设计上的伴生说明；而且删字段要让 bindings.ts 这个 specta 生成物立即过期，
+--    那比补一列更糟。
+--
+--    ALTER 不写在这里，走下面 apply_conditional_segments 的 v63 条件段：
+--    裸 ALTER 进 MIGRATIONS，迁移中途失败重试会被 duplicate column 永久卡死
+--    （v11/v13/v15/v19/v20/v52/v62 同例）。
+--
+-- ── v64：v_case_unified.next_deadline 改从 case_deadlines 取。
+--
+--    原定义用 `formula_petitioner_supp / formula_defense_deadline /
+--    formula_estimated_trial_limit` 三列算 next_deadline。全仓库 grep 确认：
+--    这三列**除了 crate::formula::recalculate_case_formulas 之外没有任何
+--    SQL 写入方**——insert_case 不写、update_case 白名单不写、
+--    import_excel / import_feishu / feishu_snapshot / inbox / sync 全都不写。
+--    而 recalculate_case_formulas 只能经两个连 commandMap 都没有的孤儿命令触达
+--    （commands/cases.rs:833 / :844），也没有任何内部调用方。
+--
+--    后果：所有经 create_case 建的案件 formula_* 恒为 NULL →
+--    v_case_unified.next_deadline 恒为 NULL →
+--    list_cases 的 deadlineFrom/deadlineTo 条件变成
+--    `substr(NULL,1,10) >= ?`，恒不成立。
+--    CaseFilterBar 的「已逾期 / 今天 / 3天 / 7天 / 30天」快捷筛选
+--    **永远返回 0 条**；而同一批案件卡上的「期限已逾期 N 天」
+--    （compute_deadline_hints 读的是真实表 case_deadlines）照常显示——
+--    界面自相矛盾：卡片说着要到期，筛选说没有。
+--
+--    改成从 case_deadlines 取未完成期限的最小到期日，与卡片口径统一。
+--    保留原 formula 表达式作为 COALESCE 兜底：万一将来 formula_* 真被写上了，
+--    行为不会比现在更差。
+--
+--    next_hearing 的定义保持与 v37 完全一致（含 case_hearing_links 关联开庭），
+--    只动 next_deadline，把这次迁移的影响面收到最小。
+
+"#;
+
+pub const MIGRATION_V64_SQL: &str = r#"
+DROP VIEW IF EXISTS v_case_unified;
+CREATE VIEW v_case_unified AS
+SELECT c.id,c.case_name,c.case_no,c.client_name,c.cause_action,c.track,c.case_status AS status,c.court,c.case_level,c.attorneys AS operator,c.trial_date,c.filing_date,
+COALESCE(
+  (SELECT MIN(d.due_date) FROM case_deadlines d WHERE d.case_id = c.id AND d.completed = 0),
+  CASE WHEN c.cause_action LIKE '%无效%' THEN c.formula_petitioner_supp END,
+  CASE WHEN c.cause_action LIKE '%侵权%' OR c.cause_action LIKE '%侵害%' THEN c.formula_defense_deadline END,
+  CASE WHEN c.cause_action LIKE '%行政%' THEN c.relief_deadline END,
+  c.formula_estimated_trial_limit
+) AS next_deadline,
+CASE WHEN EXISTS(SELECT 1 FROM hearings h WHERE h.case_id=c.id OR EXISTS(SELECT 1 FROM case_hearing_links l WHERE l.hearing_id=h.id AND l.case_id=c.id)) THEN
+      (SELECT MIN(h.hearing_date) FROM hearings h WHERE (h.case_id=c.id OR EXISTS(SELECT 1 FROM case_hearing_links l WHERE l.hearing_id=h.id AND l.case_id=c.id)) AND h.lifecycle_status='scheduled' AND COALESCE(h.actual_status,'未开')!='已开' AND substr(h.hearing_date,1,10)>=date('now','localtime'))
+    ELSE c.trial_date END AS next_hearing,c.updated_at FROM cases c;
+"#;
+
+/// v65：统一捕获资产与可恢复写入协议（V2 规格 §4 / §4.1 / §5）。
+///
+/// 背景：`inbox.add_inbox_item` 的文件分支自己搞了一套
+/// `documents_root()/inbox/capture-*` 临时目录 + `keep()`：DB INSERT 成功后才
+/// `keep()`，进程在 insert 与 keep 之间死掉就留下一条指向已删路径的收件项；
+/// SHA-256 算了两边却从不落库；没有 operation ID，重试就多一条。
+///
+/// 这里把"落盘"和"写库"之间那段无法单事务提交的间隙变成可恢复状态机：
+///
+/// - `capture_operations`：客户端 operation ID 唯一键 + 状态 + 参数指纹。
+///   重复同一 operation ID 返回同一结果（幂等重试），参数不同返回明确冲突错误。
+/// - `capture_assets`：内容寻址资产。`relative_path` 相对 documents_root，
+///   因此完整备份恢复到别的根目录时它天然仍然成立，不需要 `relocate_database`
+///   去改写它（相对路径不是绝对路径，`relocate_string` 不会碰）。
+/// - `inbox_capture_meta`：收件项与资产/捕获种类的桥。`inbox_items` 本身不动：
+///   规格 §2.2 要求截图继续用 `source_type='file'`，另存 `capture_kind='screenshot'`，
+///   不新增未贯通的枚举。
+///
+/// 全部是新建表 + 索引，没有任何 ALTER，所以可以直接进 MIGRATIONS
+/// （不会踩 duplicate column 那条雷）；`CREATE TABLE IF NOT EXISTS` 让
+/// user_version 被回归测试回退后重放也安全。
+///
+/// `capture_assets.missing_since`：已提交但文件不见了要能说"文件缺失，可重试"，
+/// 不能反过来返回成功、也不能顺手删掉别的引用。
+///
+/// 注意：这段注释**不能有 4 空格缩进的正文行**。rustdoc 会把缩进块当成
+/// Markdown 代码块，于是 `cargo test` 的 doctest 阶段拿这段中文散文当 Rust
+/// 代码编译，报 37 个 "unknown start of token" 然后让整个 `cargo test` 退出 101
+/// ——而所有单测/集成测试其实都是过的。改这段时保持顶格。
+pub const MIGRATION_V65_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS capture_assets (
+  id                TEXT PRIMARY KEY,
+  relative_path     TEXT NOT NULL UNIQUE,
+  media_type        TEXT NOT NULL,
+  original_name     TEXT NOT NULL,
+  sha256            TEXT NOT NULL,
+  byte_size         INTEGER NOT NULL CHECK(byte_size >= 0),
+  width             INTEGER,
+  height            INTEGER,
+  -- captured / clipboard_image / imported_file / sticky_image / annotation
+  origin            TEXT NOT NULL DEFAULT 'captured',
+  -- 标注派生项指向被标注的原始资产；原始字节永不被覆盖。
+  original_asset_id TEXT,
+  missing_since     TEXT,
+  created_at        TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_capture_assets_origin ON capture_assets(origin, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_capture_assets_sha256 ON capture_assets(sha256);
+
+CREATE TABLE IF NOT EXISTS capture_operations (
+  operation_id   TEXT PRIMARY KEY,
+  kind           TEXT NOT NULL,
+  state          TEXT NOT NULL DEFAULT 'preparing'
+                 CHECK(state IN ('preparing','staged','committed','failed')),
+  asset_id       TEXT,
+  inbox_item_id  TEXT,
+  params_json    TEXT NOT NULL DEFAULT '{}',
+  error          TEXT,
+  created_at     TEXT NOT NULL,
+  updated_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_capture_operations_state ON capture_operations(state, created_at);
+
+CREATE TABLE IF NOT EXISTS inbox_capture_meta (
+  inbox_item_id     TEXT PRIMARY KEY REFERENCES inbox_items(id) ON DELETE CASCADE,
+  asset_id          TEXT REFERENCES capture_assets(id) ON DELETE SET NULL,
+  capture_kind      TEXT NOT NULL,
+  captured_at       TEXT NOT NULL,
+  origin_label      TEXT,
+  original_asset_id TEXT REFERENCES capture_assets(id) ON DELETE SET NULL
+);
+CREATE INDEX IF NOT EXISTS idx_inbox_capture_meta_asset ON inbox_capture_meta(asset_id);
+CREATE INDEX IF NOT EXISTS idx_inbox_capture_meta_kind ON inbox_capture_meta(capture_kind, captured_at DESC);
+
+-- 列表的默认次序就是 (created_at DESC, id DESC)，状态筛选几乎总是同时出现。
+-- 没有这个索引时，`WHERE status=? ORDER BY created_at DESC, id DESC` 在万级收件箱上
+-- 会走全表扫 + 临时排序；分页每翻一页就重付一次这个代价。
+-- 既有 idx_inbox_status 只覆盖 status 单列，排序列拿不到有序性。
+CREATE INDEX IF NOT EXISTS idx_inbox_status_created_id ON inbox_items(status, created_at DESC, id DESC);
+
+"#;
+
+/// v66：多目标非终结「另存」回执 + 通用资产关联（V2 规格 §5.3）。
+///
+///    背景：`inbox_action_results` 的主键是 `inbox_item_id`，一条收件项只能有
+///    一张收据，第一次终结（`confirm_inbox_action` / `file_inbox_item`）之后
+///    另一个动作就被拒。可"另存"的本质是**同一条收件项可以产出多个目标**：
+///    一张截图既要进案件卷宗、又要进知识库、还要挂到一个任务上。把这些塞进
+///    旧收据表只有两条路——改主键（破坏既有命令与重试语义，规格明令禁止），
+///    或者悄悄覆盖旧收据（用户看不到之前那个目标了）。所以另建一张表。
+///
+///    与 `inbox_action_results` 的分工，写清楚免得后来人混：
+///      · `inbox_action_results` = 「整理完成」，终态，一条一项，写它就会把
+///        收件项标成 filed。用户明确点「完成整理」才走这条。
+///      · `inbox_exports`       = 「另存到…」，非终态，一条项可以有很多张，
+///        写它**不动** inbox_items.status。已处理项也能再另存。
+///
+///    幂等键是 `operation_id`（客户端生成），参数指纹在 `params_json`：
+///    同一 ID + 同一参数 → 返回原回执；同一 ID + 不同参数 → 明确冲突错误；
+///    用户要再创建一个目标就换新 ID。与 v65 的 capture_operations 同一套规矩。
+pub const MIGRATION_V66_SQL: &str = r#"
+-- ── v66：多目标非终结「另存」回执 + 通用资产关联（V2 规格 §5.3）。
+--
+--    背景：`inbox_action_results` 的主键是 `inbox_item_id`，一条收件项只能有
+--    一张收据，第一次终结（`confirm_inbox_action` / `file_inbox_item`）之后
+--    另一个动作就被拒。可"另存"的本质是**同一条收件项可以产出多个目标**：
+--    一张截图既要进案件卷宗、又要进知识库、还要挂到一个任务上。把这些塞进
+--    旧收据表只有两条路——改主键（破坏既有命令与重试语义，规格明令禁止），
+--    或者悄悄覆盖旧收据（用户看不到之前那个目标了）。所以另建一张表。
+--
+--    与 `inbox_action_results` 的分工，写清楚免得后来人混：
+--      · `inbox_action_results` = 「整理完成」，终态，一条一项，写它就会把
+--        收件项标成 filed。用户明确点「完成整理」才走这条。
+--      · `inbox_exports`       = 「另存到…」，非终态，一条项可以有很多张，
+--        写它**不动** inbox_items.status。已处理项也能再另存。
+--
+--    幂等键是 `operation_id`（客户端生成），参数指纹在 `params_json`：
+--    同一 ID + 同一参数 → 返回原回执；同一 ID + 不同参数 → 明确冲突错误；
+--    用户要再创建一个目标就换新 ID。与 v65 的 capture_operations 同一套规矩。
+CREATE TABLE IF NOT EXISTS inbox_exports (
+  operation_id    TEXT PRIMARY KEY,
+  inbox_item_id   TEXT NOT NULL REFERENCES inbox_items(id) ON DELETE CASCADE,
+  target_kind     TEXT NOT NULL
+                  CHECK(target_kind IN ('knowledge','case','task','event')),
+  target_id       TEXT,
+  target_asset_id TEXT,
+  state           TEXT NOT NULL DEFAULT 'preparing'
+                  CHECK(state IN ('preparing','committed','failed')),
+  params_json     TEXT NOT NULL DEFAULT '{}',
+  error           TEXT,
+  created_at      TEXT NOT NULL,
+  updated_at      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_inbox_exports_item ON inbox_exports(inbox_item_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_inbox_exports_target ON inbox_exports(target_kind, target_id);
+CREATE INDEX IF NOT EXISTS idx_inbox_exports_state ON inbox_exports(state, created_at);
+
+-- 通用「某个实体挂着哪个资产」关联。任务和日程此前没有任何附件机制，
+-- 「只保存 inboxSourceId 或文字不算完成」（规格 §5.3）——用户要能在任务详情
+-- 里点开那张图。
+--
+-- `entity_id` 故意**不加外键**：它同时指向 tasks / calendar_events /
+-- case_files / knowledge_items，SQLite 没有多态外键。代价是删实体时不会级联
+-- 清理链接，所以各删除路径要显式删自己的链接（见 commands/tasks.rs 与
+-- calendar_events.rs 的 delete）。反过来 `asset_id` 有 CASCADE：删资产就该删
+-- 链接；而删链接绝不删资产——同一个资产可能被多个目标共用，删一个任务
+-- 不能把别的目标手里的图一起弄没（规格 §5.3 明确要求）。
+CREATE TABLE IF NOT EXISTS entity_asset_links (
+  id          TEXT PRIMARY KEY,
+  entity_type TEXT NOT NULL
+              CHECK(entity_type IN ('task','event','case_file','knowledge_item','sticky_note')),
+  entity_id   TEXT NOT NULL,
+  asset_id    TEXT NOT NULL REFERENCES capture_assets(id) ON DELETE CASCADE,
+  role        TEXT NOT NULL DEFAULT 'attachment',
+  ordinal     INTEGER NOT NULL DEFAULT 0,
+  created_at  TEXT NOT NULL
+);
+-- 同一实体同一资产同一角色只存一条：重复另存不该堆出一串一模一样的附件。
+CREATE UNIQUE INDEX IF NOT EXISTS idx_entity_asset_links_unique
+  ON entity_asset_links(entity_type, entity_id, asset_id, role);
+CREATE INDEX IF NOT EXISTS idx_entity_asset_links_entity
+  ON entity_asset_links(entity_type, entity_id, ordinal);
+-- 反查「这个资产还被谁引用」：垃圾回收与删除前检查都要用它。
+CREATE INDEX IF NOT EXISTS idx_entity_asset_links_asset ON entity_asset_links(asset_id);
+
+"#;
+
+/// ── v67：桌面便签（V2 规格 §6）。
+///
+/// `sticky_notes` 带 `revision`：便签可以在主窗口和 N 个 `sticky-<id>` 小窗里
+/// 同时打开，CAS（`UPDATE ... WHERE id=? AND revision=?`）是唯一能让"两处
+/// 同时改"不互相静默覆盖的办法。0 行更新 = 不存在 / 已删除 / 版本冲突，
+/// 后端再查一次把三种情况分开报。
+///
+/// `sticky_windows` 的主键是 `(note_id, device_id)` 而不是规格示例里的
+/// `note_id`：这个库会经 WebDAV/飞书同步，单列主键会让另一台电脑的窗口坐标
+/// 覆盖本机（规格 §4 明确点出这个坑）。窗口几何单独一张表，所以拖动改位置
+/// 只动这张表，`sticky_notes.revision` 不会因为挪了个窗口就被顶上去。
+///
+/// 便签图片不新建表，复用 v66 的 `entity_asset_links(entity_type='sticky_note')`
+/// ——它的 CHECK 里早就给便签留了位。正文里写稳定 asset ID，编辑/保存/打开
+/// 统一解析（规格 §4「能复用就复用」）。
+///
+/// `sticky_deliveries` 是 §6.4 的"送入 Inbox/知识/任务/日程"：便签改动
+/// **不能**静默改写已经处理过的收件项，所以快照+关系单独记账，幂等键仍是
+/// 客户端 operation ID（同 ID 同参数 → 原回执，不同参数 → 明确冲突）。
+pub const MIGRATION_V67_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS sticky_notes (
+  id            TEXT PRIMARY KEY,
+  title         TEXT NOT NULL DEFAULT '',
+  body_markdown TEXT NOT NULL DEFAULT '',
+  revision      INTEGER NOT NULL DEFAULT 1,
+  color         TEXT NOT NULL DEFAULT 'amber',
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL,
+  deleted_at    TEXT
+);
+-- 列表只翻未删除的；部分索引让"便签很多、归档的也很多"时这个查询不扫全表。
+CREATE INDEX IF NOT EXISTS idx_sticky_notes_live
+  ON sticky_notes(updated_at DESC, id) WHERE deleted_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS sticky_windows (
+  note_id       TEXT NOT NULL REFERENCES sticky_notes(id) ON DELETE CASCADE,
+  device_id     TEXT NOT NULL,
+  x             REAL,
+  y             REAL,
+  width         REAL,
+  height        REAL,
+  display_id    TEXT,
+  is_open       INTEGER NOT NULL DEFAULT 0,
+  always_on_top INTEGER NOT NULL DEFAULT 0,
+  updated_at    TEXT NOT NULL,
+  PRIMARY KEY (note_id, device_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sticky_windows_open ON sticky_windows(is_open) WHERE is_open = 1;
+
+CREATE TABLE IF NOT EXISTS sticky_deliveries (
+  operation_id TEXT PRIMARY KEY,
+  note_id      TEXT NOT NULL REFERENCES sticky_notes(id) ON DELETE CASCADE,
+  target_kind  TEXT NOT NULL
+               CHECK(target_kind IN ('inbox','knowledge','task','event')),
+  target_id    TEXT,
+  state        TEXT NOT NULL DEFAULT 'preparing'
+               CHECK(state IN ('preparing','committed','failed')),
+  params_json  TEXT NOT NULL DEFAULT '{}',
+  error        TEXT,
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sticky_deliveries_note
+  ON sticky_deliveries(note_id, created_at DESC);
+
+-- 便签"新建"的幂等账本。没有它，用户连点两下"新建便签"（或者网卡住重试）
+-- 就会得到两张一模一样的空便签，而用户看到的却是"我明明只点了一次"。
+CREATE TABLE IF NOT EXISTS sticky_operations (
+  operation_id TEXT PRIMARY KEY,
+  kind         TEXT NOT NULL,
+  note_id      TEXT NOT NULL REFERENCES sticky_notes(id) ON DELETE CASCADE,
+  state        TEXT NOT NULL DEFAULT 'committed'
+               CHECK(state IN ('preparing','committed','failed')),
+  params_json  TEXT NOT NULL DEFAULT '{}',
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL
+);
+
+"#;
+
+/// ── v68：截图暂存架（V2 规格 §7 的角落堆栈）。
+///
+/// **为什么不把 `capture_shelf` 加进 v66 的 `entity_asset_links`。**
+/// 那张表的 `entity_type` 有 CHECK 白名单，而 SQLite 改不了已建表的 CHECK——
+/// 只能"建新表 → 拷数据 → 删旧表 → 改名"。而 `schema_equivalence_test` 会
+/// **重放**迁移，那个四步在第二次跑时会把表搬空（拷数据的条件判的是"旧表
+/// 还没有 capture_shelf"，重放时它已经有了 → 不拷 → 然后 DROP → 全丢）。
+/// 为一条待处理队列冒这个险不值得，所以暂存架单独一张表。
+///
+/// 代价是 `entity_asset_links` 上那个"这个资产还被谁引用"的反查覆盖不到暂存架。
+/// 可接受：暂存架的每一项都由用户显式取出或显式处理，不参与"删了实体顺手
+/// 清理附件"的级联语义；真正需要反查的是任务/日程/知识/案件那些长期归属。
+pub const MIGRATION_V68_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS capture_shelf_items (
+  asset_id  TEXT PRIMARY KEY REFERENCES capture_assets(id) ON DELETE CASCADE,
+  ordinal   INTEGER NOT NULL DEFAULT 0,
+  added_at  TEXT NOT NULL
+);
+-- 暂存架的读取顺序就是 ordinal DESC（后放的最先处理）。
+CREATE INDEX IF NOT EXISTS idx_capture_shelf_ordinal
+  ON capture_shelf_items(ordinal DESC, added_at DESC);
+
+"#;
+
+pub const MIGRATION_V61_SQL: &str = r#"
+
+-- ── dossier_skeleton_builds：一次「拖入树 → 标准案卷核心骨架」的实体组织批次。
+--    state 复用 §11 状态机，与 dossier_operations.state 一一对应。
+CREATE TABLE IF NOT EXISTS dossier_skeleton_builds (
+  id               TEXT PRIMARY KEY,
+  operation_id     TEXT NOT NULL REFERENCES dossier_operations(id) ON DELETE CASCADE,
+  root_id          TEXT REFERENCES dossier_roots(id) ON DELETE SET NULL,
+  skeleton_root    TEXT NOT NULL,
+  source_root      TEXT NOT NULL,
+  skeleton_version INTEGER NOT NULL DEFAULT 1,
+  state            TEXT NOT NULL DEFAULT 'planned'
+                    CHECK(state IN ('draft','planned','validating','fs_prepared','fs_moved',
+                                    'db_committed','verified','completed','needs_recovery','failed')),
+  actor            TEXT,
+  manifest_json    TEXT NOT NULL,
+  source_file_count INTEGER NOT NULL DEFAULT 0,
+  item_count        INTEGER NOT NULL DEFAULT 0,
+  blob_count        INTEGER NOT NULL DEFAULT 0,
+  total_bytes       INTEGER NOT NULL DEFAULT 0,
+  error            TEXT,
+  created_at       TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  updated_at       TEXT NOT NULL DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_skeleton_builds_root
+  ON dossier_skeleton_builds(root_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_dossier_skeleton_builds_state
+  ON dossier_skeleton_builds(state, created_at DESC);
+
+-- ── dossier_skeleton_items：骨架里的每一条绑定。
+--    phase 与 dossier_operation_items.phase 同一套取值，恢复协议直接照搬。
+CREATE TABLE IF NOT EXISTS dossier_skeleton_items (
+  build_id        TEXT NOT NULL REFERENCES dossier_skeleton_builds(id) ON DELETE CASCADE,
+  file_id         TEXT NOT NULL REFERENCES case_files(id) ON DELETE CASCADE,
+  blob_sha256     TEXT,
+  original_name   TEXT NOT NULL,
+  original_path   TEXT NOT NULL,
+  -- 案件分类：CASE_CATEGORIES 六个子类之一（含 99-存疑待核查）。
+  category        TEXT NOT NULL,
+  -- 时间类型：drafted / received / submitted / unknown。**未知就是 unknown**，
+  -- 不用 mtime、不用当前位置猜一个日期出来。
+  time_type       TEXT NOT NULL DEFAULT 'unknown'
+                  CHECK(time_type IN ('drafted','received','submitted','unknown')),
+  -- 年月。有文件名证据才填，没有就留空——空是合法状态。
+  time_period     TEXT,
+  process_stage   TEXT,
+  -- 三级归属：confirmed / inferred_likely / doubtful。
+  attribution_level TEXT NOT NULL DEFAULT 'doubtful'
+                     CHECK(attribution_level IN ('confirmed','inferred_likely','doubtful')),
+  -- 映射到 dossier_intake.confidence：certain / likely / no_evidence。
+  attribution_confidence TEXT NOT NULL DEFAULT 'no_evidence'
+                     CHECK(attribution_confidence IN ('certain','likely','multiple_candidates','no_evidence')),
+  evidence_json   TEXT,
+  -- 相对骨架根的落点（02-案件相关实体卷宗/ 之下的路径）。
+  destination     TEXT NOT NULL,
+  -- 同一 blob 的全部原始出现位置。第一条是物理副本那一份，其余只记位置不记字节。
+  locations_json  TEXT NOT NULL DEFAULT '[]',
+  container_path  TEXT,
+  inner_path      TEXT,
+  name_encoding   TEXT NOT NULL DEFAULT 'unknown',
+  phase           TEXT NOT NULL DEFAULT 'planned'
+                  CHECK(phase IN ('planned','prepared','moved','committed','verified','failed','skipped')),
+  error           TEXT,
+  created_at      TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  PRIMARY KEY (build_id, file_id)
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_skeleton_items_blob
+  ON dossier_skeleton_items(build_id, blob_sha256);
+CREATE INDEX IF NOT EXISTS idx_dossier_skeleton_items_category
+  ON dossier_skeleton_items(build_id, category, time_type);
+
+-- 骨架条目必须挂在已存在的批次上。这条触发器看着像废话（外键已经在做），
+-- 但它拦的是另一件事：外键约束可以被 `PRAGMA foreign_keys=OFF` 绕开，
+-- 而迁移脚本自己就会关外键。少一条记录不可怕，多一条指向不存在批次的记录才可怕——
+-- 它会让人以为 `02-案件相关实体卷宗/` 下还有东西。
+CREATE TRIGGER IF NOT EXISTS trg_dossier_skeleton_items_build_must_exist
+BEFORE INSERT ON dossier_skeleton_items
+BEGIN
+  SELECT RAISE(ABORT, '骨架条目必须挂在已存在的构建批次上')
+    WHERE NOT EXISTS (SELECT 1 FROM dossier_skeleton_builds WHERE id = NEW.build_id);
+END;
+
+"#;
+
+pub const MIGRATION_V59_SQL: &str = r#"
+
+-- ── dossier_remote_state：远程侧的 blob 集合 + 路径映射（M3.1）。
+--    PK(root_id, path)：某条路径在某个根下只有一个当前观测。
+--    这张表是**缓存**，不是事实源：远程根才是事实源，这里只记"上次看到什么"。
+--    所以缺一次观测绝不等于删除——见 miss_count / missing_since / state。
+CREATE TABLE IF NOT EXISTS dossier_remote_state (
+  root_id      TEXT NOT NULL REFERENCES dossier_roots(id) ON DELETE CASCADE,
+  path         TEXT NOT NULL,
+  -- 远程内容的哈希。NULL = 这次只 stat 没算哈希（size/mtime 未变，不重读字节）。
+  blob_sha256  TEXT,
+  size         INTEGER,
+  observed_at  TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  -- present：这次观测还在。
+  -- missing：这次没看到。可能只是根离线、SMB 瞬断、或文件正在被写——
+  --         不变量 9：离线不是删除，所以这一档什么都不做，只计数。
+  -- quarantined：连续 REMOTE_MISS_CONFIRMATIONS 次观测都缺，才判定远程删除，
+  --         进隔离区（保留原路径与 blob 映射，可恢复）。
+  state        TEXT NOT NULL DEFAULT 'present'
+                CHECK(state IN ('present','missing','quarantined')),
+  -- 第一次没看到的时间与连续次数。两个都要：前者回答"从什么时候开始缺的"，
+  -- 后者是判定门槛，缺了它就得靠时间猜，而时间猜不出"是不是瞬断"。
+  missing_since TEXT,
+  miss_count    INTEGER NOT NULL DEFAULT 0 CHECK(miss_count >= 0),
+  -- 远程侧的可观测证据。远程不是 casy 写的，这些只是"看到的事实"，
+  -- 不许从它们推出修改者（不变量 19：绝不虚构修改者）。
+  remote_mtime_ms INTEGER,
+  remote_owner    TEXT,
+  quarantined_at  TEXT,
+  quarantine_reason TEXT,
+  restored_at     TEXT,
+  PRIMARY KEY (root_id, path)
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_remote_state_state ON dossier_remote_state(root_id, state);
+-- 差分要按 blob 反查"这个内容在远程的哪条路径上"，没有这个索引就是全表扫。
+CREATE INDEX IF NOT EXISTS idx_dossier_remote_state_blob ON dossier_remote_state(root_id, blob_sha256);
+
+-- ── dossier_sync_jobs：一次同步运行。
+--    **状态机不在这里**：§11 的 dossier_operations 才是权威，这里只挂一个
+--    operation_id。再造一套状态机就会出现两处可以互相矛盾的"现在到哪一步"。
+CREATE TABLE IF NOT EXISTS dossier_sync_jobs (
+  id           TEXT PRIMARY KEY,
+  root_id      TEXT NOT NULL REFERENCES dossier_roots(id) ON DELETE CASCADE,
+  operation_id TEXT NOT NULL REFERENCES dossier_operations(id) ON DELETE CASCADE,
+  -- push：本地 → 远程。pull：显式拉取（远程 → 本地）。both：差分后按四类处理。
+  direction    TEXT NOT NULL DEFAULT 'both' CHECK(direction IN ('push','pull','both')),
+  actor        TEXT,
+  reason       TEXT,
+  created_at   TEXT NOT NULL DEFAULT (datetime('now','localtime')),
+  -- 有值 = 这次运行结束了（不管成功还是失败）。NULL + operation 未终态 =
+  -- 被 kill -9 打断，恢复流程认这个（M3.2 逐项可恢复）。
+  finished_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_sync_jobs_root ON dossier_sync_jobs(root_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_dossier_sync_jobs_unfinished ON dossier_sync_jobs(root_id) WHERE finished_at IS NULL;
+
+-- ── dossier_sync_items：逐项差分结果与恢复依据。
+--    每个 item 是"某一侧的一条路径的一次观测"，所以 same_path_two_blobs
+--    会产出两个 item（local 一个、remote 一个），各自记归属。
+CREATE TABLE IF NOT EXISTS dossier_sync_items (
+  job_id       TEXT NOT NULL REFERENCES dossier_sync_jobs(id) ON DELETE CASCADE,
+  seq          INTEGER NOT NULL,
+  kind         TEXT NOT NULL
+                CHECK(kind IN ('push_only_local','pull_candidate','same_blob_two_paths','same_path_two_blobs')),
+  side         TEXT NOT NULL CHECK(side IN ('local','remote')),
+  path         TEXT NOT NULL,
+  blob_sha256  TEXT,
+  size         INTEGER,
+  local_file_id TEXT REFERENCES case_files(id) ON DELETE SET NULL,
+  -- 另一侧的路径与内容。同哈希不同路径、同路径不同哈希都要能说清"对面是什么"。
+  other_path         TEXT,
+  other_blob_sha256  TEXT,
+  -- 归属。casy = 这次变更是 casy 介入的，actor 有值；
+  -- remote_unknown = 远程手改，actor 一律 NULL，证据进 evidence_json
+  --                 （不变量 19：绝不虚构修改者）。
+  attribution  TEXT NOT NULL DEFAULT 'casy'
+                CHECK(attribution IN ('casy','remote_unknown','none')),
+  actor        TEXT,
+  phase        TEXT NOT NULL DEFAULT 'planned'
+                CHECK(phase IN ('planned','validated','prepared','moved','committed','verified','failed','skipped')),
+  error        TEXT,
+  evidence_json TEXT,
+  PRIMARY KEY (job_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_dossier_sync_items_kind ON dossier_sync_items(job_id, kind);
+
+-- 隔离区记录不许被悄悄改回"还在"：恢复必须走 restore_from_quarantine，
+-- 它要记 restored_at 与操作者，否则"这个文件回来了"没有任何痕迹。
+CREATE TRIGGER IF NOT EXISTS trg_dossier_remote_state_quarantine_is_explicit
+BEFORE UPDATE OF state ON dossier_remote_state
+WHEN OLD.state = 'quarantined' AND NEW.state = 'present' AND NEW.restored_at IS NULL
+BEGIN
+  SELECT RAISE(ABORT, '隔离区记录恢复必须写 restored_at：走 restore_from_quarantine，不要直接改状态');
+END;
+
+-- casy 介入的项必须带 actor；远程手改的项不许带 actor。
+-- 少了后半条，"不虚构修改者"就只剩一句口号——数据库这一层直接不允许。
+CREATE TRIGGER IF NOT EXISTS trg_dossier_sync_items_attribution_matches_actor
+BEFORE INSERT ON dossier_sync_items
+BEGIN
+  SELECT CASE
+    WHEN NEW.attribution = 'casy' AND (NEW.actor IS NULL OR TRIM(NEW.actor) = '')
+      THEN RAISE(ABORT, 'casy 介入的项必须记 actor')
+    WHEN NEW.attribution = 'remote_unknown' AND NEW.actor IS NOT NULL
+      THEN RAISE(ABORT, '远程手改的项不许记 actor：那不成了虚构修改者')
+  END;
+END;
+
+"#;
+
+pub const MIGRATION_V58_SQL: &str = r#"
+-- 被 pin 的版本不可删。子查询每次现算，所以"先 pin 再删"与"先删再 pin"
+-- 都会被正确拦住——顺序不该决定结果。
+CREATE TRIGGER IF NOT EXISTS trg_dossier_revisions_pinned_kept
+BEFORE DELETE ON dossier_revisions
+WHEN EXISTS (
+  SELECT 1 FROM dossier_retention_pins p
+  WHERE p.target_type = 'revision' AND p.target_id = OLD.id AND p.released_at IS NULL
+)
+BEGIN
+  SELECT RAISE(ABORT, '该版本被 pin：任何清理策略都不得触碰（Nix GC root 范式）');
+END;
+
+-- 被 pin 的内容不可物理删除。
+CREATE TRIGGER IF NOT EXISTS trg_dossier_blobs_pinned_kept
+BEFORE DELETE ON dossier_blobs
+WHEN EXISTS (
+  SELECT 1 FROM dossier_retention_pins p
+  WHERE p.target_type = 'blob' AND p.target_id = OLD.sha256 AND p.released_at IS NULL
+)
+BEGIN
+  SELECT RAISE(ABORT, '该内容被 pin：物理回收一律拒绝（Nix GC root 范式）');
+END;
+
+"#;
 
 
 /// 同步推送重试计数：失败记录按 attempts 指数退避，达上限才写 push_failed。

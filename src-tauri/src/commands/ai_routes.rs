@@ -385,12 +385,23 @@ pub struct ProposalPreviewDto {
 }
 
 /// 实体类型 → (主表名, 显示名列)。白名单制，未知类型不查询。
+///
+/// 与 gateway.rs::compute_current_entity_hash 的白名单必须同步：那边算前置状态哈希，
+/// 这边读整行做字段级 diff。少一边的后果是 create_ai_proposal 直接 Err
+/// （hash 侧缺）或 preview 退化成"无实体 diff"（table 侧缺）。
 fn proposal_entity_table(entity_type: &str) -> Option<(&'static str, &'static str)> {
     match entity_type {
         "task" | "tasks" => Some(("tasks", "task_name")),
         "case" | "cases" => Some(("cases", "case_name")),
         "knowledge" | "knowledge_item" | "knowledge_items" => Some(("knowledge_items", "title")),
         "file" | "case_file" | "case_files" => Some(("case_files", "file_name")),
+        // K-5：新增模块的提案目标实体（日程 / 收件箱 / 文书草稿 / 报表 / 便签）。
+        // 纯增量 match 臂；既有类型的走向不变。
+        "calendar_event" | "calendar_events" => Some(("calendar_events", "title")),
+        "inbox_item" | "inbox_items" => Some(("inbox_items", "title")),
+        "draft" | "drafts" => Some(("drafts", "title")),
+        "summary" | "smart_summaries" => Some(("smart_summaries", "title")),
+        "sticky_note" | "sticky_notes" => Some(("sticky_notes", "title")),
         _ => None,
     }
 }
@@ -450,7 +461,10 @@ fn collect_patch_fields(payload: &serde_json::Value) -> serde_json::Map<String, 
     fn is_meta_key(k: &str) -> bool {
         matches!(
             k,
-            "id" | "origin" | "proposalToken" | "proposal_token" | "data"
+            // K-5：__decision 是前端塞在 payload 顶层的决策元数据（goal/riskLevel/
+            // fieldDiffs…），不是业务字段。不过滤的话它会在字段 diff 里多出一行
+            // before/after 都是整个元数据对象的噪音行。
+            "id" | "origin" | "proposalToken" | "proposal_token" | "data" | "__decision"
         )
     }
     let mut out = serde_json::Map::new();

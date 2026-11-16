@@ -161,6 +161,7 @@ function legendValue(d: DonutDatum): string {
   transition: opacity var(--motion-fast) var(--ease-out);
 }
 .donut-legend button { display: flex; align-items: center; gap: 8px; width: 100%; padding: 5px 0; border: 0; background: transparent; font: inherit; text-align: left; cursor: pointer; }
+.donut-legend button:focus-visible { outline: 2px solid var(--c-primary); outline-offset: 2px; border-radius: 4px; }
 .donut-legend { flex: 1; }
 .donut-legend button:disabled { cursor: default; opacity: 1; }
 .donut-legend li.dim { opacity: 0.4; }

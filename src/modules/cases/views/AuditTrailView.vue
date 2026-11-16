@@ -8,7 +8,7 @@
  *
  * 与案件详情里的开庭变更链是同一套数据的两个切面：那里按开庭组织，这里全局按时间组织。
  */
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { casyContext } from '../../../core/plugin/context'
@@ -23,6 +23,8 @@ const error = ref('')
 const actorFilter = ref('')
 const typeFilter = ref('')
 const caseFilter = ref('')
+/** 请求序号：连点刷新时过期响应不许覆盖新响应；卸载时 ++ 让在飞的那次白跑 */
+let loadSeq = 0
 
 const ACTOR_LABELS = {
   user: '本人操作',
@@ -60,12 +62,25 @@ const filtered = computed(() => {
 })
 
 async function load() {
+  const request = ++loadSeq
   loading.value = true
   error.value = ''
-  const result = await casyContext.cases.entityAuditEvents(null, null)
-  loading.value = false
-  if (result.ok && Array.isArray(result.data)) events.value = result.data
-  else { events.value = []; error.value = result.error || '操作记录读取失败' }
+  try {
+    const result = await casyContext.cases.entityAuditEvents(null, null)
+    if (request !== loadSeq) return
+    if (result.ok && Array.isArray(result.data)) events.value = result.data
+    else { events.value = []; error.value = result.error || '操作记录读取失败' }
+  } catch (e) {
+    // 修前这里没有 try/catch：`casyContext.cases` 在插件系统还没初始化完时是
+    // undefined（context.ts 的 Proxy 对缺失服务返回 undefined，**不抛**），
+    // 于是这句抛 TypeError → onMounted(load) 不接 → loading 永真 →
+    // 刷新按钮一直转圈，而错误条要等 error 才渲染，用户没有任何出口。
+    if (request !== loadSeq) return
+    events.value = []
+    error.value = e instanceof Error ? e.message : '操作记录读取失败'
+  } finally {
+    if (request === loadSeq) loading.value = false
+  }
 }
 
 function typeLabel(type) { return TYPE_LABELS[type] || type }
@@ -94,6 +109,7 @@ function openCase(item) {
 }
 
 onMounted(load)
+onBeforeUnmount(() => { loadSeq++ })
 </script>
 
 <template>

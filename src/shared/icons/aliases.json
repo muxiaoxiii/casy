@@ -77,6 +77,8 @@
   "Hide": "hide",
   "CopyDocument": "copy",
   "DocumentCopy": "copy",
+  "Copy": "copy",
+  "Camera": "capture",
   "Paperclip": "attachment",
   "Location": "location",
   "Message": "mail",

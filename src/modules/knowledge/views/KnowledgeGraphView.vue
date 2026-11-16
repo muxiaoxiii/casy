@@ -59,30 +59,61 @@ function shortName(nd) {
 // 手写力导向布局：斥力 + 边弹簧 + 向心重力，迭代 160 次
 // ============================================================
 let worker, generation=0
+/** 图谱读取序号：与 generation（布局 worker）分开管，过期响应不许覆盖新响应 */
+let loadSeq = 0
 function arrange(nodeList,edgeList) {
   worker?.terminate()
   const token=++generation
   worker=new Worker(new URL('../graphLayout.worker.js',import.meta.url),{type:'module'})
   worker.onmessage=({data})=>{if(token===generation){nodes.value=data;loading.value=false}worker?.terminate();worker=undefined}
-  worker.onerror=()=>{if(token===generation){degraded.value=true;loading.value=false}worker?.terminate();worker=undefined}
+  worker.onerror=()=>{
+    if(token===generation){
+      // 布局失败时节点还没有 x/y，留着会渲染出 translate(undefined,undefined) 的空 SVG；
+      // 清空后只留这条横幅，至少信号是唯一的、措辞也指向布局本身。
+      nodes.value=[];degraded.value=true;loading.value=false
+    }
+    worker?.terminate();worker=undefined
+  }
   worker.postMessage({nodes:nodeList,edges:edgeList,width:svgWidth.value,height:svgHeight})
 }
-onBeforeUnmount(()=>{generation++;worker?.terminate()})
+onBeforeUnmount(()=>{generation++;loadSeq++;worker?.terminate()})
 
 async function loadGraph() {
+  const request = ++loadSeq
   loading.value = true
   degraded.value = false
-  const result = await casyContext.knowledge.graph(100)
-  loading.value = false
-  if (result.ok && result.data) {
-    nodes.value = (result.data.nodes || []).map(nd => ({ ...nd }))
-    edges.value = result.data.edges || []
-    loading.value=true
-    arrange(JSON.parse(JSON.stringify(nodes.value)),JSON.parse(JSON.stringify(edges.value)))
-  } else {
+  // 刷新会整体替换 nodes，不清选中项的话详情卡会继续渲染一个坐标已过期的节点
+  selectedNode.value = null
+  // arrange() 会自己接管 loading（等布局 worker 回消息才解除），
+  // 走到那条路时 finally 不许抢着把它关掉，否则坐标还没排好就显示成加载完成。
+  let arrangeOwnsLoading = false
+  try {
+    const result = await casyContext.knowledge.graph(100)
+    if (request !== loadSeq) return
+    if (result.ok && result.data) {
+      nodes.value = (result.data.nodes || []).map(nd => ({ ...nd }))
+      edges.value = result.data.edges || []
+      // 空图谱必须自己收尾：布局 worker 在节点数为 0 时直接 return、不发消息，
+      // loading 会永远停在 true，下面的"暂无图谱数据"空态（v-else-if="!loading"）永远渲染不出来。
+      if (!nodes.value.length) return
+      loading.value = true
+      arrangeOwnsLoading = true
+      arrange(JSON.parse(JSON.stringify(nodes.value)), JSON.parse(JSON.stringify(edges.value)))
+    } else {
+      nodes.value = []
+      edges.value = []
+      degraded.value = true
+    }
+  } catch (e) {
+    // 修前这里没有 try/catch：插件系统还没初始化完时 casyContext.knowledge 是
+    // undefined（Proxy 对缺失服务返回 undefined，不抛），这句抛 TypeError →
+    // loading 永真，图谱区永远停在"加载中"，而 degraded 横幅要等 degraded 才渲染。
+    if (request !== loadSeq) return
     nodes.value = []
     edges.value = []
     degraded.value = true
+  } finally {
+    if (request === loadSeq && !arrangeOwnsLoading) loading.value = false
   }
 }
 
@@ -96,6 +127,7 @@ onMounted(() => {
 // 拖拽（SVG pointer 事件）
 // ============================================================
 const dragState = ref(null) // { node, startX, startY, moved }
+let suppressClick = false
 
 function startDrag(event, nd) {
   event.preventDefault()
@@ -112,6 +144,7 @@ function onDrag(event) {
   const y = event.clientY - rect.top
   if (Math.abs(event.clientX - drag.startX) + Math.abs(event.clientY - drag.startY) > 4) {
     drag.moved = true
+    suppressClick = true
   }
   drag.node.x = Math.max(20, Math.min(rect.width - 20, x))
   drag.node.y = Math.max(20, Math.min(rect.height - 20, y))
@@ -122,8 +155,9 @@ function endDrag() {
 }
 
 function onNodeClick(nd) {
-  // 拖拽后不触发点击
-  if (dragState.value?.moved) return
+  // 拖拽后不触发点击。pointerup 先于 click 触发，那时 dragState 已被 endDrag 清空，
+  // 所以守卫必须读 move 时置下的闩，而不是 dragState。
+  if (suppressClick) { suppressClick = false; return }
   selectedNode.value = selectedNode.value?.id === nd.id ? null : nd
 }
 
@@ -140,7 +174,10 @@ function goToNode(node) {
 </script>
 
 <template>
-  <div class="knowledge-graph fade-in">
+  <!-- 修前 class 里有个 fade-in，全仓库 grep 没有任何 CSS 定义它
+       （src/modules/persons/views/PersonsView.vue:121 同样在用）——
+       类名存在但零样式，看着像有淡入其实什么都没有。 -->
+  <div class="knowledge-graph">
     <div class="graph-header">
       <h3>知识图谱</h3>
       <span class="graph-sub">知识 ↔ 案件 ↔ 任务关系网络（真实关联，来自后端）</span>
@@ -177,7 +214,7 @@ function goToNode(node) {
           :y1="e.source.y"
           :x2="e.target.x"
           :y2="e.target.y"
-          stroke="#CBD2DB"
+          stroke="var(--c-border-strong)"
           stroke-width="1.5"
           stroke-opacity="0.6"
         >
@@ -287,18 +324,23 @@ function goToNode(node) {
 .degrade-banner {
   padding: 8px 12px;
   margin-bottom: 12px;
-  background: #F7F1E3;
-  border: 1px solid #E4D3A8;
+  /* 修前 #F7F1E3 / #E4D3A8 / #7A5B24 是写死的暖色三板：暗色主题下
+     这块横幅是一块发黄的亮板，和周围的深底完全不咬合。 */
+  background: var(--c-warning-light);
+  border: 1px solid var(--c-warning);
   border-radius: 6px;
   font-size: 12px;
-  color: #7A5B24;
+  color: var(--c-warning-dark, var(--c-warning));
 }
 
 .graph-container {
   flex: 1;
   min-height: 400px;
-  background: #FFFFFF;
-  border: 1px solid #E0E3E9;
+  /* 修前 #FFFFFF + #E0E3E9：docket-dark 下 --c-bg-card 是 #111c2e，
+     dark / solarized-dark 也都是深色，页面其余部分是深的，这两块硬编码白板
+     在暗色工作区里像两块补丁。 */
+  background: var(--c-bg-card);
+  border: 1px solid var(--c-border);
   border-radius: 8px;
   overflow: hidden;
 }
@@ -330,8 +372,11 @@ function goToNode(node) {
 
 .selected-node-card {
   margin-top: 12px;
-  background: #FFFFFF;
-  border: 1px solid #E0E3E9;
+  /* 修前 #FFFFFF + #E0E3E9：docket-dark 下 --c-bg-card 是 #111c2e，
+     dark / solarized-dark 也都是深色，页面其余部分是深的，这两块硬编码白板
+     在暗色工作区里像两块补丁。 */
+  background: var(--c-bg-card);
+  border: 1px solid var(--c-border);
   border-radius: 8px;
   padding: 12px 16px;
 }

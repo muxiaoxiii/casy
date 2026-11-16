@@ -28,6 +28,7 @@
 
   /* ── 语义色（克制用色）────────────────────────────── */
   --c-success: #4C8067;
+  --c-success-contrast: #FFFFFF;
   --c-success-light: #EDF4F0;
   --bg-success-weak: #EDF4F0;
   --status-success: #4C8067;
@@ -43,6 +44,7 @@
   --status-risk: #AB514B;
 
   --c-info: #6C6A9C;
+  --c-info-contrast: #FFFFFF;
   --c-info-light: #F0EFF6;
   --bg-discovery-weak: #F0EFF6;
   --status-discovery: #6C6A9C;
@@ -72,7 +74,22 @@
   --c-border-lighter: #F2F4F6;
   --c-border-strong: #C4C6D1;
   --c-primary-contrast: #FFFFFF;
+  --c-danger-contrast: #FFFFFF;
   --c-overlay: rgba(25, 28, 30, 0.48);
+
+  /* ── 便签纸与墨（StickyListView / StickyEditor / StickyNoteWindow）─────
+     纸和墨必须**成对**定义。便签纸在任何主题里都是一块"纸面"：浅色主题是浅纸，
+     暗色主题换成深纸——但墨色永远跟着纸走。曾经这里直接写 `#fdf6e3` 配
+     `var(--c-text)`，而 `--c-text` 在三个暗色主题里是近白（#F5F7FA/#EEE8D5/#e7edf5），
+     近白压浅纸 ≈ 1.05:1：暗色主题下整个便签列表和编辑器**一个字都看不见**。
+     所以纸走 `--sticky-paper-*`、墨走 `--sticky-ink*`，两边一起翻。 */
+  --sticky-paper-amber: #fdf6e3;
+  --sticky-paper-sky: #eaf4fb;
+  --sticky-paper-mint: #eaf7ef;
+  --sticky-paper-lilac: #f3eefb;
+  --sticky-paper-slate: #eef1f4;
+  --sticky-ink: #26241f;
+  --sticky-ink-secondary: #6b6455;
 
   /* ── 圆角 ─────────────────────────────────────────── */
   --c-radius-sm: 4px;
@@ -123,7 +140,21 @@
   --sidebar-width: 240px;
   --sidebar-width-expanded: 240px;
 
-  /* ── Element Plus 变量覆盖 ─────────────────────────── */
+  /* ── Element Plus 变量覆盖 ───────────────────────────
+     ⚠️ 已知缺口（不要再踩，已经踩过三次）：
+     theme.css / docket.css 重映射了 --el-color-{success,warning,danger,info}
+     四个**基色**、--el-color-primary-light-3..9、--el-{bg,fill,border}-* 系列，
+     但**没有**重映射下面这些，它们恒取 Element Plus 默认值（亮色）：
+       --el-color-success-light-9   #f0f9eb
+       --el-color-danger-light-9    #fef0f0
+       --el-color-warning-light-9   #fdf6ec
+       --el-color-info-light-9      #f4f4f5
+       --el-fill-color-dark         #ebedf0
+     DossierDiffView（insert/delete 行）、DossierExportView（dossier-tag）、
+     AddRelationDialog（warning-tip）先后因为引用它们而在三套暗色主题下
+     得到 0.90–2.11:1 的对比度。**新代码一律直接用语义令牌**
+     （--c-success-light / --c-danger-light / --c-warning-light / --c-bg-subtle），
+     不要图省事写 --el-*-light-9。 */
   --el-color-primary: var(--c-primary);
   --el-color-primary-light-3: #4A6BAA;
   --el-color-primary-light-5: #7A96CC;
@@ -183,6 +214,7 @@
   --c-on-primary-container: #C8D7FF;
 
   --c-success: #4C8067;
+  --c-success-contrast: #FFFFFF;
   --c-success-light: #EDF4F0;
   --bg-success-weak: #EDF4F0;
   --status-success: #4C8067;
@@ -198,6 +230,7 @@
   --status-risk: #AB514B;
 
   --c-info: #6C6A9C;
+  --c-info-contrast: #FFFFFF;
   --c-info-light: #F0EFF6;
   --bg-discovery-weak: #F0EFF6;
   --status-discovery: #6C6A9C;
@@ -223,6 +256,7 @@
   --c-border-lighter: #F2F4F6;
   --c-border-strong: #C4C6D1;
   --c-primary-contrast: #FFFFFF;
+  --c-danger-contrast: #FFFFFF;
   --c-overlay: rgba(25, 28, 30, 0.48);
 }
 
@@ -248,6 +282,7 @@
   --gray-900: #1C1C18;
 
   --c-success: #446556;
+  --c-success-contrast: #FFFFFF;
   --c-success-light: #EFF4EF;
   --bg-success-weak: #EFF4EF;
   --status-success: #446556;
@@ -263,6 +298,7 @@
   --status-risk: #BA1A1A;
 
   --c-info: #3F6375;
+  --c-info-contrast: #FFFFFF;
   --c-info-light: #EBF4F9;
   --bg-discovery-weak: #EBF4F9;
   --status-discovery: #3F6375;
@@ -290,6 +326,7 @@
   --c-border-lighter: #F6F3EC;
   --c-border-strong: #C9C5BC;
   --c-primary-contrast: #FFFFFF;
+  --c-danger-contrast: #FFFFFF;
   --c-overlay: rgba(28, 28, 24, 0.46);
 }
 
@@ -315,6 +352,7 @@
   --gray-900: #002B36;
 
   --c-success: #6E8200;
+  --c-success-contrast: #001F28;
   --c-success-light: #EFF4D2;
   --bg-success-weak: #EFF4D2;
   --status-success: #6E8200;
@@ -330,6 +368,7 @@
   --status-risk: #BE3B38;
 
   --c-info: #6469B0;
+  --c-info-contrast: #FFFFFF;
   --c-info-light: #EBEBFA;
   --bg-discovery-weak: #EBEBFA;
   --status-discovery: #6469B0;
@@ -357,6 +396,7 @@
   --c-border-lighter: #EBE5D1;
   --c-border-strong: #B8AE92;
   --c-primary-contrast: #FFFFFF;
+  --c-danger-contrast: #FFFFFF;
   --c-overlay: rgba(0, 43, 54, 0.5);
 }
 
@@ -374,14 +414,22 @@
   --gray-100: #073642;
   --gray-200: #0C4352;
   --gray-300: #145365;
-  --gray-400: #586E75;
-  --gray-500: #657B83;
+  /* 修前这里是一颗裸 hex（solarized-dark #586E75 / dark #5C6474）。
+     --gray-400 在全仓约 50 处被当作次要文字色用，暗色主题下
+     #5C6474 压在 #181D27 上只有 2.84:1， solarized-dark 2.23:1，
+     全部低于 AA。docket.css:71 早就把它别名到语义令牌，
+     theme.css 这两块是漏掉的。别名到 --c-text-placeholder 而不是
+     --c-text-secondary：保住"比正文暗一档"的层级，同时过 AA。
+     顺带让 @media (prefers-contrast: more) 的抬升也能覆盖到这 50 处
+     （此前 --gray-400 是裸 hex，那个媒体查询抬不到它）。 */
+  --gray-400: var(--c-text-placeholder);
   --gray-600: #839496;
   --gray-700: #93A1A1;
   --gray-800: #EEE8D5;
   --gray-900: #FDF6E3;
 
   --c-success: #A2B62D;
+  --c-success-contrast: #001F28;
   --c-success-light: #123B17;
   --bg-success-weak: #123B17;
   --status-success: #A2B62D;
@@ -397,6 +445,7 @@
   --status-risk: #E56562;
 
   --c-info: #8E92D2;
+  --c-info-contrast: #101827;
   --c-info-light: #20224A;
   --bg-discovery-weak: #20224A;
   --status-discovery: #8E92D2;
@@ -424,7 +473,17 @@
   --c-border-lighter: #073642;
   --c-border-strong: #276477;
   --c-primary-contrast: #001F28;
+  --c-danger-contrast: #001F28;
   --c-overlay: rgba(0, 18, 24, 0.68);
+
+  /* 便签纸在暗色主题里换成深纸，墨色跟着翻成浅墨。 */
+  --sticky-paper-amber: #2e2a20;
+  --sticky-paper-sky: #1b2b38;
+  --sticky-paper-mint: #1d3029;
+  --sticky-paper-lilac: #2b2540;
+  --sticky-paper-slate: #232a33;
+  --sticky-ink: #EDE6D3;
+  --sticky-ink-secondary: #A8B2B4;
 }
 
 /* ── 主题：暗夜深色 (Dark) ─────────────────────────────────── */
@@ -441,7 +500,7 @@
   --gray-100: #181B22;
   --gray-200: #222630;
   --gray-300: #2E3442;
-  --gray-400: #5C6474;
+  --gray-400: var(--c-text-placeholder);
   --gray-500: #7A8394;
   --gray-600: #9BA2AF;
   --gray-700: #C2C7D0;
@@ -449,6 +508,7 @@
   --gray-900: #F6F7F9;
 
   --c-success: #5E9E80;
+  --c-success-contrast: #101827;
   --c-success-light: #142E23;
   --bg-success-weak: #142E23;
   --status-success: #5E9E80;
@@ -464,6 +524,7 @@
   --status-risk: #D26F69;
 
   --c-info: #8683BC;
+  --c-info-contrast: #101827;
   --c-info-light: #26243D;
   --bg-discovery-weak: #26243D;
   --status-discovery: #8683BC;
@@ -491,7 +552,17 @@
   --c-border-lighter: #181B22;
   --c-border-strong: #495363;
   --c-primary-contrast: #101827;
+  --c-danger-contrast: #101827;
   --c-overlay: rgba(3, 6, 12, 0.72);
+
+  /* 便签纸在暗色主题里换成深纸，墨色跟着翻成浅墨。 */
+  --sticky-paper-amber: #2b2820;
+  --sticky-paper-sky: #1a2836;
+  --sticky-paper-mint: #1c2e27;
+  --sticky-paper-lilac: #29243c;
+  --sticky-paper-slate: #222834;
+  --sticky-ink: #EDF0F5;
+  --sticky-ink-secondary: #9BA2AF;
 }
 
 /* ── 主题到 Element Plus 的统一语义映射 ────────────────────── */

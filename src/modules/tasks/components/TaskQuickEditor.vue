@@ -7,6 +7,7 @@ import type { UpdateTaskPayload } from '../../../types/ipc'
 import { minutes } from '../../calendar/parseCalendarCapture'
 import type { Task } from '../../../types'
 import RelatedWork from '../../../shared/components/RelatedWork.vue'
+import EntityAssetLinks from '../../../shared/components/EntityAssetLinks.vue'
 
 import { taskPlanLabel } from '../../../shared/utils/taskSchedule'
 const props = defineProps<{ task: Task; cases: Array<{ id: string; caseName?: string | null; caseNo?: string | null }> }>()
@@ -93,12 +94,13 @@ defineExpose({ saveIfDirty: () => snapshot() === savedSnapshot ? Promise.resolve
       <button type="button" class="primary" :disabled="busy || !title.trim()" @click="saveAndClose">{{ busy ? '保存中…' : '完成' }}</button>
     </footer>
     <button v-if="task.knowledgeId" type="button" class="task-source-link" @click="router.push({ path: '/knowledge', query: { select: task.knowledgeId } })">↗ 返回来源笔记</button>
+    <EntityAssetLinks entity-type="task" :entity-id="task.id" />
     <RelatedWork v-if="caseId" :case-id="caseId" />
   </section>
 </template>
 
 <style scoped>
-.task-quick-editor { padding: 22px 24px; margin: 0 8px 16px 32px; background: var(--c-bg-card); border: 1px solid var(--c-border-strong); border-radius: 12px; box-shadow: 0 8px 24px #00000009; }
+.task-quick-editor { padding: 22px 24px; margin: 0 8px 16px 32px; background: var(--c-bg-card); border: 1px solid var(--c-border-strong); border-radius: 12px; box-shadow: var(--shadow-lg); }
 input, textarea, select, button { font: inherit; color: var(--c-text); }
 input, select { min-width: 0; width: 100%; border: 1px solid var(--c-border); background: var(--c-bg-card); border-radius: 6px; padding: 7px 8px; box-sizing: border-box; }
 .quick-title { border: 0; font-size: 18px; font-weight: 600; padding: 4px 0; }
@@ -110,7 +112,9 @@ footer { margin-top: 20px; }
 footer span { flex: 1; }
 button { border: 0; background: transparent; padding: 7px 10px; font-size: 12px; border-radius: 6px; cursor: pointer; }
 button:hover { background: var(--c-bg-hover); }
-button.primary { background: var(--c-primary); color: var(--c-text-on-primary, white); }
+/* `--c-text-on-primary` 全仓没有定义，所以那个回退值 white 一直都在生效——
+   三个暗色主题的 primary 是亮色，白字压上去 2.2:1，主按钮上的字是糊的。 */
+button.primary { background: var(--c-primary); color: var(--c-primary-contrast); }
 button:disabled { opacity: .5; cursor: wait; }
 input:focus-visible, textarea:focus-visible, select:focus-visible, button:focus-visible { outline: 2px solid var(--c-primary); outline-offset: 3px; }
 .schedule-fields { margin-top: 16px; grid-template-columns: 1.5fr 1fr 1fr; gap: 10px; padding: 14px; background: var(--c-bg-hover); border-radius: 8px; }

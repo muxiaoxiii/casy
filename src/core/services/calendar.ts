@@ -8,6 +8,7 @@ import type { CalendarEventInput, HolidayCalendarPayload } from '../../types/ipc
 type CalendarSyncStatus = CommandMap['get_calendar_sync_status']['result']
 type SmartSummaryRow = CommandMap['get_today_brief']['result']
 type DailyBriefPayload = CommandMap['generate_daily_brief_cmd']['result']
+type WeeklySummaryPayload = CommandMap['generate_weekly_summary_cmd']['result']
 type TodayRecommendations = CommandMap['get_today_recommendations']['result']
 
 /** 日历与期限服务：ctx.calendar */
@@ -147,6 +148,21 @@ export class CalendarService extends Service {
   /** 重新生成每日早报（返回 DailyBrief，markdown 字段） */
   async generateDailyBrief(): Promise<{ ok: boolean; data?: DailyBriefPayload; error?: string }> {
     return tauriCallSafe('generate_daily_brief_cmd', {})
+  }
+
+  /**
+   * 最新一期周报（smart_summaries 行，content 为人读版 Markdown；没有则后端现算并落库）
+   *
+   * 对应 `get_latest_weekly_summary`。首页周报模态框之前既不取正文也不接
+   * `regenerate`，于是那个"重新生成"按钮 emits 到一个没有监听器的组件上。
+   */
+  async weeklySummary(): Promise<{ ok: boolean; data?: SmartSummaryRow; error?: string }> {
+    return tauriCallSafe('get_latest_weekly_summary', {})
+  }
+
+  /** 重新生成周报（返回 WeeklySummary，markdown 字段） */
+  async generateWeeklySummary(): Promise<{ ok: boolean; data?: WeeklySummaryPayload; error?: string }> {
+    return tauriCallSafe('generate_weekly_summary_cmd', {})
   }
 
   /** 今日智能推荐（get_today_recommendations） */

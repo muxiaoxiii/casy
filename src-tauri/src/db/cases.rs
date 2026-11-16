@@ -4,6 +4,20 @@ use serde::{Deserialize, Serialize};
 
 use super::{row_get_string, row_get_string_or};
 
+/// 把用户输入转成可安全用于 `LIKE ? ESCAPE '\'` 的模式。
+///
+/// `list_cases` 和 `search_cases` 都写着 `ESCAPE '\\'`，但原来只有
+/// `search_cases` 真的转义了输入——于是列表搜索框里打一个 `%` 命中全部案件，
+/// 打一个 `\` 反而一条不中。转义必须和 ESCAPE 子句成对出现，只写一半等于没写。
+pub fn escape_like_pattern(raw: &str) -> String {
+    format!(
+        "%{}%",
+        raw.replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    )
+}
+
 /// 案件数据结构
 #[derive(Debug, Clone, Serialize, Deserialize, Default, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
@@ -167,7 +181,7 @@ pub fn list_cases(conn: &Connection, filter: &CaseFilter) -> Result<CaseListResu
     }
     if let Some(search) = &filter.search {
         if !search.is_empty() {
-            let like = format!("%{}%", search);
+            let like = escape_like_pattern(search);
             // SQLite LIKE with same param for all columns
             let cond = format!(
                 " AND (case_name LIKE ?{0} ESCAPE '\\' OR case_no LIKE ?{0} ESCAPE '\\' OR client_name LIKE ?{0} ESCAPE '\\' OR opponent_name LIKE ?{0} ESCAPE '\\')",
@@ -262,12 +276,16 @@ pub fn list_cases(conn: &Connection, filter: &CaseFilter) -> Result<CaseListResu
     sql.push_str(&format!(" ORDER BY {}", order));
 
     // 分页
-    let page = filter.page.unwrap_or(1).max(1);
+    // page 必须有上界：原来是 `filter.page.unwrap_or(1).max(1)`，只有下界。
+    // `(page - 1) * per_page` 在 page 极大时 debug 构建下乘法溢出 panic
+    // （run_blocking 把它变成 "task panicked ..." 错误串），release 下回绕成
+    // 负数 → `OFFSET -400` → SQLite 报一个谁也看不懂的错。
+    let page = filter.page.unwrap_or(1).clamp(1, 100_000);
     let per_page = filter.per_page.unwrap_or(50).clamp(1, 200);
     sql.push_str(&format!(
         " LIMIT {} OFFSET {}",
         per_page,
-        (page - 1) * per_page
+        (page - 1).saturating_mul(per_page)
     ));
 
     let param_refs: Vec<&dyn rusqlite::types::ToSql> =
@@ -577,13 +595,7 @@ pub fn search_cases(conn: &Connection, query: &str) -> Result<Vec<Case>> {
     if query.is_empty() {
         return Ok(vec![]);
     }
-    let pattern = format!(
-        "%{}%",
-        query
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_")
-    );
+    let pattern = escape_like_pattern(query);
     let mut stmt = conn.prepare(
         "SELECT * FROM cases WHERE case_name LIKE ?1 ESCAPE '\\' OR case_no LIKE ?1 ESCAPE '\\'
          OR client_name LIKE ?1 ESCAPE '\\' OR opponent_name LIKE ?1 ESCAPE '\\'
@@ -839,6 +851,53 @@ fn row_to_case(row: &rusqlite::Row) -> rusqlite::Result<Case> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// per_page 被 clamp 到 200 是给界面列表的保护，不该顺带把导出砍成 200 行。
+    /// 导出靠翻页绕开它，所以这里钉住翻页所依赖的两件事：
+    /// total 报的是真实总数（不是本页长度），且每一页都真的给出新行。
+    #[test]
+    fn paging_past_the_per_page_clamp_collects_every_case() {
+        let conn = test_conn();
+        // 不用 generate_series：SQLite 默认不编译该扩展。
+        conn.execute_batch(
+            "CREATE TEMP TABLE seq(n INTEGER);
+             WITH RECURSIVE c(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM c WHERE x<450)
+             INSERT INTO seq SELECT x FROM c;",
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO cases (id, case_name, client_name, track)
+             SELECT 'c' || (1000 + n), '案件' || n, '委托人', 'civil_tort' FROM seq",
+        )
+        .unwrap();
+
+        let mut collected: Vec<String> = Vec::new();
+        let mut total: i64 = 0;
+        for page in 1.. {
+            let filter = CaseFilter {
+                page: Some(page),
+                per_page: Some(200),
+                ..Default::default()
+            };
+            let result = list_cases(&conn, &filter).unwrap();
+            total = result.total;
+            if result.items.is_empty() {
+                break;
+            }
+            collected.extend(result.items.into_iter().map(|c| c.id));
+            if collected.len() as i64 >= total {
+                break;
+            }
+        }
+
+        assert_eq!(total, 450, "total 必须是真实总数，否则翻页的终止条件失效");
+        assert_eq!(collected.len(), 450, "按 200/页翻页必须取到全部，而不是被 clamp 截断");
+        assert_eq!(
+            collected.iter().collect::<std::collections::HashSet<_>>().len(),
+            450,
+            "翻页不能重复取到同一行"
+        );
+    }
 
     fn test_conn() -> Connection {
         let conn = Connection::open_in_memory().unwrap();

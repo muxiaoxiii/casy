@@ -2,6 +2,29 @@ use anyhow::Result;
 use reqwest::Client;
 use std::time::Duration;
 
+/// HEAD 的结果。**必须**把"文件不存在"和"文件在但服务器没给 ETag"分开：
+/// 很多 WebDAV 服务器（反代、rclone、部分 Apache/SMB 后端）根本不在响应里带
+/// ETag 头，而原来的 `head` 对两者都返回 `Ok(None)`。`startup_sync` 把
+/// `Ok(None)` 读成"远程不存在"，于是每次启动都走"首次上传"，把其他设备
+/// 已经推上去的改动无条件覆盖掉——用户看不到任何冲突提示。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeadResult {
+    /// HTTP 404：远程确实没有这个文件
+    Missing,
+    /// HTTP 2xx：文件在；`Option<String>` 是服务器返回的 ETag（可能没有）
+    Present(Option<String>),
+}
+
+impl HeadResult {
+    /// 能用来做版本比对的 ETag；服务器没给就是 None
+    pub fn etag(&self) -> Option<&str> {
+        match self {
+            HeadResult::Missing => None,
+            HeadResult::Present(etag) => etag.as_deref().filter(|s| !s.is_empty()),
+        }
+    }
+}
+
 pub struct WebDavClient {
     base_url: String,
     username: String,
@@ -106,8 +129,8 @@ impl WebDavClient {
         format!("{}/{}", self.base_url, path.trim_start_matches('/'))
     }
 
-    /// HEAD 请求，返回 ETag
-    pub async fn head(&self, path: &str) -> Result<Option<String>> {
+    /// HEAD 请求：区分"不存在"与"存在但没有 ETag"（见 `HeadResult`）
+    pub async fn head(&self, path: &str) -> Result<HeadResult> {
         let resp = self
             .client
             .head(self.url(path))
@@ -116,17 +139,18 @@ impl WebDavClient {
             .await?;
 
         if resp.status() == 404 {
-            return Ok(None);
+            return Ok(HeadResult::Missing);
         }
         if !resp.status().is_success() {
             anyhow::bail!("HEAD {} failed: {}", path, resp.status());
         }
 
-        Ok(resp
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string()))
+        Ok(HeadResult::Present(
+            resp.headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string()),
+        ))
     }
 
     /// PUT 上传

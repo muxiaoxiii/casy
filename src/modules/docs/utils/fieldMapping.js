@@ -106,10 +106,17 @@ export function mapCaseToTemplate(caseData, settings = {}) {
   values['败诉'] = caseData.caseResult === '败诉'
   values['部分胜诉'] = caseData.caseResult === '部分胜诉'
 
-  // 清理空值
+  // 收尾：本表所有条目都带默认值（`|| ''` / 布尔字面量），
+  // 正常不会出现 undefined/null。这里做一次兜底归一，防止将来新增字段
+  // 漏写默认值就把 undefined 泄给渲染层。
+  //
+  // 原来写的是 `values[key] = typeof values[key] === 'boolean' ? false : ''`——
+  // 在那个 if 里 values[key] 已经是 undefined 或 null，typeof 永远不是
+  // 'boolean'，三元永远取 ''。那是一支永不可达的分支，读代码的人会以为
+  // 这里在区分布尔，实际从不。
   for (const key of Object.keys(values)) {
     if (values[key] === undefined || values[key] === null) {
-      values[key] = typeof values[key] === 'boolean' ? false : ''
+      values[key] = ''
     }
   }
 

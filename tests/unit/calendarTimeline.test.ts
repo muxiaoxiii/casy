@@ -85,6 +85,86 @@ describe('calendar timeline interactions', () => {
     expect(wrapper.text()).not.toContain('核对证据目录')
     expect((wrapper.findAll('.case-native-checkbox')[0].element as HTMLInputElement).checked).toBe(false)
   })
+  // 议程视图原先调用一个不存在的 getCaseName(task)，模板编译成
+  // `_ctx.getCaseName(_ctx.task)`，于是每个带 caseId 的任务行一渲染就抛
+  // TypeError，整个议程视图白屏。这条测试锁住"能渲染 + 案件名真的显示出来"。
+  // 议程是"从今天起 14 天"，所以任务得落在真实今天——共享 fixture 的 2026-09-25
+  // 落在窗口之外，渲染出来必然是空列表，那样即使崩了也看不出来。
+  function todayISO() {
+    const now = new Date()
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+  }
+
+  async function mountAgenda(view = 'agenda') {
+    const base = fixtureServices('mixed')
+    const today = todayISO()
+    base.tasks = { list: () => Promise.resolve({ ok: true, data: [
+      { id: 'task-today', taskName: '今日待办', startDate: today, dueDate: today, startTime: '09:00', estimatedMinutes: 60, caseId: 'case1', completed: 0 },
+    ] }) }
+    Object.assign(context, base)
+    const router = createRouter({ history: createMemoryHistory(), routes: [
+      { path: '/calendar', component: { template: '<div />' } },
+      { path: '/cases/:id', name: 'case-detail', component: { template: '<div />' } },
+      { path: '/tasks', name: 'tasks', component: { template: '<div />' } },
+    ] })
+    await router.push(`/calendar?date=${today}&view=${view}`)
+    await router.isReady()
+    const local = mount(CalendarView, { global: {
+      plugins: [router, ElementPlus, createI18n({ legacy: false, locale: 'zh-CN', missingWarn: false, fallbackWarn: false, messages: {} })],
+      stubs: { PersonalDaysDialog: true, ElDialog: { props: ['modelValue', 'title'], template: '<section v-if="modelValue" role="dialog" :aria-label="title"><slot/><slot name="footer"/></section>' } },
+    } })
+    await flushPromises()
+    return local
+  }
+
+  it('renders the agenda view with real case names instead of throwing', async () => {
+    const local = await mountAgenda()
+    const rows = local.findAll('.agenda-item.is-task')
+    expect(rows.length).toBeGreaterThan(0)
+    // 带 caseId 的行必须显示案件名：不能为空，也不能是机器键
+    const label = rows[0].find('.agenda-item-case')
+    expect(label.exists()).toBe(true)
+    expect(label.text().trim()).toContain('测试案件')
+    local.unmount()
+  })
+
+  // `?view=agenda` 深链原先被视图白名单漏掉，静默回落到月视图：
+  // 用户在议程里刷新或分享链接就跳回月视图，且没有任何提示。
+  it('honours ?view=agenda deep links instead of silently falling back to month', async () => {
+    const local = await mountAgenda('agenda')
+    expect(local.find('.agenda-layout').exists()).toBe(true)
+    expect(local.find('.timeline-global-layout').exists()).toBe(false)
+    local.unmount()
+  })
+
+  // 取消独立计划后任务只剩截止日期：月/周/日/议程四个视图都不能把它弄丢。
+  it('keeps a task whose independent plan was cleared visible by its due date', async () => {
+    const base = fixtureServices('mixed')
+    const today = todayISO()
+    base.tasks = { list: () => Promise.resolve({ ok: true, data: [
+      { id: 'task-today', taskName: '计划已取消', startDate: today, dueDate: today, caseId: 'case1', completed: 0 },
+    ] }) }
+    // save_task_plan(null, null) 留下的正是这种起止皆空的计划行
+    base.calendar = { ...base.calendar, taskPlans: () => Promise.resolve({ ok: true, data: [
+      { taskId: 'task-today', startDate: null, endDate: null, revision: 1 },
+    ] }) }
+    Object.assign(context, base)
+    const router = createRouter({ history: createMemoryHistory(), routes: [
+      { path: '/calendar', component: { template: '<div />' } },
+    ] })
+    await router.push(`/calendar?date=${today}&view=agenda`)
+    await router.isReady()
+    const local = mount(CalendarView, { global: {
+      plugins: [router, ElementPlus, createI18n({ legacy: false, locale: 'zh-CN', missingWarn: false, fallbackWarn: false, messages: {} })],
+      stubs: { PersonalDaysDialog: true, ElDialog: { props: ['modelValue', 'title'], template: '<section v-if="modelValue" role="dialog" :aria-label="title"><slot/><slot name="footer"/></section>' } },
+    } })
+    await flushPromises()
+    const rows = local.findAll('.agenda-item.is-task')
+    expect(rows.length).toBe(1)
+    expect(rows[0].text()).toContain('计划已取消')
+    local.unmount()
+  })
+
   it('propagates saved Gantt ranges into month and year views while retaining task deadlines', async () => {
     const { wrapper } = await setup('gantt')
     await switchView(wrapper, 'forecast')

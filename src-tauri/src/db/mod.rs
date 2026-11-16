@@ -388,6 +388,15 @@ fn migrate_to_encrypted(key: &str) -> Result<()> {
 static IS_TEST_MODE: AtomicBool = AtomicBool::new(false);
 static TEST_DB_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
+/// 串行化所有会碰共享测试库的用例。
+///
+/// 测试模式下 `db_path()` 是 `OnceLock`——**整个 `--lib` 进程共用一个临时库**。
+/// 两个用例并发 `init_db()` 时会同时看到 `user_version = 0`，于是一起跑建表/
+/// 迁移，撞出 `UNIQUE constraint failed: deadline_rules.id` 之类的偶发失败。
+/// 原来这把锁声明在 `email/mod.rs`，放在这里更贴合它守护的东西。
+#[cfg(test)]
+pub(crate) static TEST_DB_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 启用测试模式（仅内存/独立临时文件，不走 Keychain）
 pub fn enable_test_mode() {
     IS_TEST_MODE.store(true, Ordering::SeqCst);

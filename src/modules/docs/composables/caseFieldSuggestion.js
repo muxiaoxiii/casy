@@ -2,6 +2,7 @@ import { Extension } from '@tiptap/core'
 import { PluginKey } from '@tiptap/pm/state'
 import { Suggestion } from '@tiptap/suggestion'
 import { joinAttorneys } from '../../../core/caseNormalize'
+import { createSuggestionPopup, suggestionConfig } from './suggestionPopup'
 
 function getSuggestionItems({ query, editor }) {
   const caseData = editor.storage.caseData || {}
@@ -27,7 +28,12 @@ function getSuggestionItems({ query, editor }) {
     .map(f => ({
       ...f,
       command: ({ editor, range }) => {
-        editor.chain().focus().deleteRange(range).insertContent(f.value).run()
+        // 必须走 JSON 文本节点：`insertContent(字符串)` 在 TipTap 里是
+        // **HTML 解析**（@tiptap/core createNodeFromContent 对 string 调
+        // DOMParser.parseSlice），案件名 `甲方<b>乙方</b>` 会插出加粗、
+        // 含 `<img src=...>` 的姓名会插出真图片节点。JSON 节点永远不会被当
+        // HTML 解析，与 WikiLinkSuggestion / BlockReference 的处置对齐。
+        editor.chain().focus().deleteRange(range).insertContent({ type: 'text', text: f.value }).run()
       },
     }))
 }
@@ -39,90 +45,36 @@ export const CaseFieldSuggestion = Extension.create({
       suggestion: {
         char: '{',
         items: getSuggestionItems,
-        render: () => {
-          let popup, items
-
-          function renderItems(props) {
-            if (!popup) return
-            items = props.items
-            popup.innerHTML = ''
-            popup.style.cssText = `
-              position: fixed;
-              background: white;
-              border: 1px solid #e0e0e0;
-              border-radius: 6px;
-              box-shadow: 0 4px 12px rgba(0,0,0,0.15);
-              max-height: 200px;
-              overflow-y: auto;
-              z-index: 9999;
-              min-width: 200px;
-            `
-
-            const rect = props.clientRect?.()
-            if (rect) {
-              popup.style.top = `${rect.bottom + 4}px`
-              popup.style.left = `${rect.left}px`
-            }
-
-            items.forEach((item, index) => {
-              const div = document.createElement('div')
-              div.style.cssText = `
-                padding: 6px 12px;
-                cursor: pointer;
-                display: flex;
-                align-items: center;
-                gap: 8px;
-                font-size: 13px;
-                ${index === props.selected ? 'background: #ecf5ff; color: #409eff;' : ''}
-              `
+        render: () =>
+          createSuggestionPopup({
+            emptyText: '无匹配字段',
+            renderItem(div, item, selected) {
               div.textContent = item.label
               if (item.value) {
                 const span = document.createElement('span')
-                span.style.cssText = 'color: #999; font-size: 12px; margin-left: auto;'
-                span.textContent = item.value.slice(0, 20)
+                span.className = 'docs-suggestion-value'
+                // 按码点切，不按 UTF-16 码元切：slice(0,20) 会把 emoji
+                // 或生僻字切成半个代理对，渲染成替换方块。
+                span.textContent = Array.from(item.value).slice(0, 20).join('')
                 div.appendChild(span)
               }
-              div.addEventListener('click', () => {
-                props.command(item)
-              })
-              popup.appendChild(div)
-            })
-
-            if (items.length === 0) {
-              const div = document.createElement('div')
-              div.style.cssText = 'padding: 6px 12px; color: #999; font-size: 13px;'
-              div.textContent = '无匹配字段'
-              popup.appendChild(div)
-            }
-          }
-
-          return {
-            onStart(props) {
-              popup = document.createElement('div')
-              document.body.appendChild(popup)
-              renderItems(props)
+              if (selected) div.classList.add('is-selected')
             },
-            onUpdate(props) {
-              renderItems(props)
-            },
-            onKeyDown(props) {
-              if (props.event.key === 'Escape') {
-                popup?.remove()
-                popup = null
-                return true
-              }
-              return false
-            },
-            onExit() {
-              popup?.remove()
-              popup = null
-            },
-          }
-        },
+          }),
       },
     }
   },
   addProseMirrorPlugins() {
-    return [Suggestion({ editor: this.editor, ...this.options.suggestion, pluginKey: new PluginKey('caseFieldSuggestion') })]
+    return [
+      Suggestion({
+        editor: this.editor,
+        ...suggestionConfig({
+          char: this.options.suggestion.char,
+          items: this.options.suggestion.items,
+          render: this.options.suggestion.render,
+          pluginKey: new PluginKey('caseFieldSuggestion'),
+        }),
+      }),
+    ]
   },
 })

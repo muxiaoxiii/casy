@@ -15,19 +15,12 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Bell, AlarmClock, InfoFilled, Check, Delete, CircleCheck } from '../../../shared/icons'
 import { tauriCall, tauriCallSafe } from '../../../core/tauriBridge'
+import type { AppNotification } from '../../../types/bindings'
 import EmptyState from '../../../shared/components/EmptyState.vue'
 
-// ── 本地类型契约（对齐后端 AppNotification DTO，serde camelCase）──
-interface AppNotification {
-  id: string
-  type: string
-  title: string
-  body: string | null
-  payloadJson: string | null
-  createdAt: string | null
-  readAt: string | null
-}
-
+// ── 本地类型契约 ──
+// AppNotification 与 bindings.ts 里的生成产物一字不差，这里直接引生成产物，
+// 不留第二份定义（同一套字段两个源头，后端加字段时只会改到一个）。
 interface NotificationPayload {
   caseId?: string | null
   taskId?: string | null
@@ -49,13 +42,29 @@ const listError = ref('')
 const countError = ref('')
 const bellRef = ref<HTMLElement | null>(null)
 
+/**
+ * 本地改动序号。
+ *
+ * dismiss / snooze / 标记已读 都会改 `notifications`，而 `observeChanges`
+ * （80ms 防抖）随时可能再拉一次全量列表。若那份快照的请求发生在某次本地改动
+ * **之前**，它就不包含那次改动：直接覆盖会把用户刚"处理掉"的那条又放回列表里，
+ * 看起来就是"点了没用，它自己长回来了"。
+ */
+let localMutation = 0
+/** 全量列表请求序号：连开/连关面板时过期响应不许覆盖新响应 */
+let listRequest = 0
+/** 角标轮询序号：60s 轮询与事件触发的刷新并发时，慢的那个不许回退数字 */
+let countRequest = 0
+
 onUnmounted(() => { for (const timer of snoozeTimers.values()) clearTimeout(timer); snoozeTimers.clear() })
 onUnmounted(observeChanges(casyContext, ['task','calendar','holiday'], async () => { await refreshUnread(); if (panelOpen.value) await loadList() }))
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
 
 async function refreshUnread() {
+  const request = ++countRequest
   const n = await tauriCall('unread_notification_count', {}, { silent: true })
+  if (request !== countRequest) return
   if (typeof n === 'number') { unreadCount.value = n; countError.value = '' }
   else {
     // 角标轮询失败：不得静默显示 0（那等于"没有待办"）
@@ -65,16 +74,20 @@ async function refreshUnread() {
 }
 
 async function loadList() {
+  const request = ++listRequest
+  const seenMutation = localMutation
   listLoading.value = true
   listError.value = ''
   const list = await tauriCall('list_notifications', {}, { silent: true })
+  if (request !== listRequest) return
+  listLoading.value = false
+  if (seenMutation !== localMutation) return
   if (Array.isArray(list)) notifications.value = list
   else {
     // 读取失败不得渲染成"暂无待处理通知"
     listError.value = '通知列表读取失败'
     console.warn('[Casy] 通知列表读取失败')
   }
-  listLoading.value = false
 }
 
 const pendingList = computed(() => notifications.value.filter((n) => !n.readAt))
@@ -83,6 +96,7 @@ const visibleList = computed(() => activeTab.value === 'handled' ? handledList.v
 
 /** R2：稍后提醒——现在收起，1 小时后按原内容重新写入（应用需保持运行） */
 async function snoozeOne(n: AppNotification) {
+  localMutation++
   const res = await tauriCallSafe('dismiss_notification', { id: n.id })
   if (!res.ok) { ElMessage.error('稍后提醒设置失败，请重试'); return }
   const idx = notifications.value.findIndex((x) => x.id === n.id)
@@ -99,6 +113,8 @@ async function snoozeOne(n: AppNotification) {
       payloadJson: n.payloadJson,
     })
     if (created.ok) { await loadList(); await refreshUnread() }
+    // 1 小时后这条是静默失败的话，用户等的那声提醒就永远不来了
+    else ElMessage.error('稍后提醒的通知未能重新创建，请在通知中心手动核对')
   }, 60 * 60 * 1000)
   snoozeTimers.set(n.id, timer)
   ElMessage.success('已稍后提醒：1 小时后重新出现（应用需保持运行）')
@@ -116,6 +132,7 @@ function onItemCommand(command: string, n: AppNotification) {
 
 async function dismissOne(n: AppNotification) {
   // 乐观移除（Inbox-Zero：处理即消失）；失败回滚并提示
+  localMutation++
   const idx = notifications.value.findIndex(x => x.id === n.id)
   notifications.value = notifications.value.filter(x => x.id !== n.id)
   if (!n.readAt) unreadCount.value = Math.max(0, unreadCount.value - 1)
@@ -128,8 +145,12 @@ async function dismissOne(n: AppNotification) {
 }
 
 async function dismissAll() {
+  localMutation++
   const backup = [...notifications.value]
   const backupUnread = unreadCount.value
+  // 后端这一句的条件是 dismissed_at IS NULL，**不区分读没读**：点一次"全部清空"，
+  // 待处理和已处理档案一起从库里消失（notifications.rs 的
+  // dismiss_all_notifications，Rust 侧有测试钉住）。所以本地也整份清空。
   notifications.value = []
   unreadCount.value = 0
   const res = await tauriCallSafe('dismiss_all_notifications', {})
@@ -154,11 +175,24 @@ function hasTarget(n: AppNotification): boolean {
   return !!(p && (p.caseId || p.taskId || p.calendarDate))
 }
 
+/**
+ * 标记已读。
+ *
+ * 本地先渲染成已读（用户已经点下去、也跳走了，回滚只会更错），所以 IPC 失败时
+ * 不能默默算了：库里还是未读，下次打开通知中心这条会回到"待处理"，
+ * 用户会以为点坏了。说清楚它会回潮。
+ */
+async function markRead(n: AppNotification) {
+  const marked = await tauriCallSafe('mark_notification_read', { id: n.id })
+  if (!marked.ok) ElMessage.error('标记已读失败，重新打开通知中心时它可能仍显示为未读')
+}
+
 async function openNotification(n: AppNotification) {
   if (!n.readAt) {
+    localMutation++
     unreadCount.value = Math.max(0, unreadCount.value - 1)
     n.readAt = new Date().toISOString()
-    void tauriCall('mark_notification_read', { id: n.id }, { silent: true })
+    void markRead(n)
   }
   const p = parsePayload(n)
   if (p?.calendarDate) {
@@ -198,7 +232,15 @@ function relativeTime(iso: string | null): string {
 
 function onClickOutside(e: MouseEvent) {
   if (panelOpen.value && bellRef.value && !bellRef.value.contains(e.target as Node)) {
-    panelOpen.value = false
+    // 每条通知的操作菜单是 el-dropdown，Element Plus 默认 teleported=true，
+    // 菜单挂在 document.body 上。于是点菜单项的 mousedown 落在 bellRef 外面，
+    // 这里先把面板连同 el-dropdown 一起卸载，菜单项的 click 就永远到不了——
+    // "处理掉 / 1 小时后再次提醒"整个下拉是死的（用户看到菜单一闪，面板收起）。
+    // 不能改成 :teleported="false"：.nc-panel 是 overflow:hidden，菜单会被裁掉。
+    // 可见的 .el-popper 只可能由某个 trigger 的 click 打开，而那次 click 若在面板内，
+    // 当时并没有关面板，所以这里不关也是自洽的。
+    const target = e.target
+    if (!(target instanceof Element) || !target.closest('.el-popper, .el-dropdown-menu')) panelOpen.value = false
   }
 }
 
@@ -224,11 +266,19 @@ onUnmounted(() => {
       @click="togglePanel"
     >
       <el-icon :size="17"><Bell /></el-icon>
-      <span v-if="unreadCount > 0" class="nc-badge">
+      <!-- 修前这里只看 unreadCount > 0。refreshUnread 失败时 countError 被置上、
+           而 unreadCount 停在最后一次成功的值上，于是角标和右上角那枚红色 "!"
+           同时渲染——两个都 absolute 定位在铃铛右上（.nc-badge top:2px/right:0，
+           .nc-count-error top:0/right:-2px），糊成一团谁都读不了。
+           读失败时未读数本身就是不可信的，让位给错误标记。 -->
+      <span v-if="unreadCount > 0 && !countError" class="nc-badge">
         {{ unreadCount > 99 ? '99+' : unreadCount }}
       </span>
       <el-tooltip v-if="countError" :content="`${countError}，点击重试`" placement="bottom">
-        <span class="nc-count-error" role="alert" @click.stop="refreshUnread">!</span>
+        <!-- 修前 role="alert" 挂在一个可点击元素上（role 不匹配：alert 不是交互角色），
+             且没有 tabindex/@keydown——"点击重试"这个提示只对鼠标成立。
+             现在它是真 button，用 aria-label 说清点击后果，提示交给 el-tooltip。 -->
+        <button type="button" class="nc-count-error" :aria-label="`${countError}，点击重试`" @click.stop="refreshUnread">!</button>
       </el-tooltip>
     </button>
 
@@ -260,12 +310,13 @@ onUnmounted(() => {
           <el-button text @click="loadList">重试</el-button>
         </div>
 
-        <div v-else-if="!notifications.length" class="nc-empty">
-          <EmptyState type="custom" compact hide-action title="一切就绪，暂无待处理通知" />
-        </div>
-
         <div v-else-if="!visibleList.length" class="nc-empty">
-          <EmptyState type="custom" compact hide-action :title="activeTab === 'pending' ? '暂无待处理通知' : '暂无已处理通知'" />
+          <EmptyState
+            type="custom"
+            compact
+            hide-action
+            :title="notifications.length ? (activeTab === 'pending' ? '暂无待处理通知' : '暂无已处理通知') : '一切就绪，暂无待处理通知'"
+          />
         </div>
 
         <div v-else class="nc-list">
@@ -542,6 +593,13 @@ onUnmounted(() => {
 }
 
 .nc-item:hover .nc-item-dismiss { opacity: 1; }
+/* 修前只有 :hover 一条路。全局 @media (hover:none) 兜底（workspace.css:107-110）
+   那份选择器名单里没有 .nc-item-dismiss，而且它列的全是 .content-scroll 的后代——
+   通知铃铛在顶栏、根本不在 .content-scroll 里，匹配不上。
+   于是触屏设备上这枚"处理掉"按钮**永久不可见**，整个处理/稍后提醒菜单都打不开；
+   键盘用户 Tab 上去也是聚焦一个看不见的控件（全局 :focus-visible 会绕着空气画圈）。
+   这里自己补 focus-within，并把它加进全局 hover:none 名单。 */
+.nc-item:focus-within .nc-item-dismiss { opacity: 1; }
 
 .nc-item-dismiss:hover {
   color: var(--status-success);

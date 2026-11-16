@@ -11,8 +11,9 @@
  * 无案件时先让用户选归卷案件（uncertain_case）。
  */
 import { ref, computed, onMounted } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { casyContext } from '../../../core/plugin/context'
+import { promptAction } from '../../../shared/composables/useConfirmAction'
 import { Calendar, Warning, Check, Close } from '../../../shared/icons'
 
 const proposals = ref([])
@@ -22,6 +23,11 @@ const busy = ref(false)
 const rejectReason = ref('')
 const rejectingId = ref('')
 const assignCaseIds = ref({})
+// 加载失败必须说出来。之前两个 load 都是"失败就静默返回"，
+// 而整个面板是 v-if="pending.length"——查询一失败面板直接消失，
+// 用户看到的是"没有待确认建议"，跟"查过了确实没有"长得一模一样。
+const loadError = ref('')
+const caseLoadError = ref('')
 
 const pending = computed(() => proposals.value.filter((p) => p.status === 'pending'))
 
@@ -96,14 +102,26 @@ function entityLabel(type) {
 
 async function load() {
   loading.value = true
+  loadError.value = ''
   const result = await casyContext.files.proposals('pending')
   loading.value = false
-  if (result.ok && Array.isArray(result.data)) proposals.value = result.data
+  if (result.ok && Array.isArray(result.data)) {
+    proposals.value = result.data
+  } else {
+    proposals.value = []
+    loadError.value = result.error || '待确认建议加载失败'
+  }
 }
 
 async function loadCases() {
+  caseLoadError.value = ''
   const result = await casyContext.cases.listAll()
-  if (result.ok && Array.isArray(result.data)) cases.value = result.data
+  if (result.ok && Array.isArray(result.data)) {
+    cases.value = result.data
+  } else {
+    cases.value = []
+    caseLoadError.value = result.error || '案件列表加载失败'
+  }
 }
 
 async function confirm(p, option, extra = {}) {
@@ -127,17 +145,22 @@ async function confirm(p, option, extra = {}) {
 async function reschedule(p) {
   const existing = p.conflict?.existing || []
   if (!existing.length) { ElMessage.warning('没有可取代的排期'); return }
+  // 原来一个 try 同时罩住 prompt 和 confirm，catch 里写着"用户取消"：
+  // 输入框没能打开、以及 confirmProposal 抛异常（插件系统未就绪时
+  // casyContext.files 是 undefined）全被吞掉，面板看着像点了没反应。
+  const value = await promptAction(
+    `改期依据（如：传票改期通知）：`,
+    '标记改期',
+    { confirmButtonText: '确认改期', cancelButtonText: '取消', inputPlaceholder: '改期依据',
+      failureHint: '改期依据输入框未能打开，请重试' },
+  )
+  if (value === null) return
   try {
-    const { value } = await ElMessageBox.prompt(
-      `改期依据（如：传票改期通知）：`,
-      '标记改期',
-      { confirmButtonText: '确认改期', cancelButtonText: '取消', inputPlaceholder: '改期依据' },
-    )
     await confirm(p, 'reschedule', {
       supersedeHearingId: existing[0].id,
-      reason: String(value || '').trim() || '传票改期',
+      reason: value || '传票改期',
     })
-  } catch { /* 用户取消 */ }
+  } catch (error) { ElMessage.error(error instanceof Error ? error.message : '登记改期失败') }
 }
 
 /** uncertain_case：先选归卷案件 */
@@ -145,6 +168,16 @@ async function assignCase(p) {
   const id = assignCaseIds.value[p.id]
   if (!id) { ElMessage.warning('请先选择归卷案件'); return }
   await confirm(p, 'assign_case', { caseId: id })
+}
+
+/**
+ * 切换某条建议的"不采用"输入框。
+ * rejectReason 是单个 ref：切换条目时必须清空，否则 A 条写好的理由
+ * 会残留到 B 条上，用户不一定会发现，于是把错误的理由记到了另一条上。
+ */
+function toggleReject(p) {
+  rejectingId.value = rejectingId.value === p.id ? '' : p.id
+  rejectReason.value = ''
 }
 
 async function reject(p) {
@@ -162,15 +195,19 @@ onMounted(() => { void load(); void loadCases() })
 </script>
 
 <template>
-  <section v-if="pending.length" class="proposal-panel" aria-label="待确认建议">
+  <section v-if="pending.length || loadError" class="proposal-panel" aria-label="待确认建议">
     <header class="proposal-head ui-row ui-row--between">
       <div class="ui-row" style="gap: 8px">
-        <el-icon :size="16" color="var(--c-warning)"><WarningFilled /></el-icon>
+        <el-icon :size="16" color="var(--c-warning)"><Warning /></el-icon>
         <strong>待确认建议 · {{ pending.length }}</strong>
         <span class="proposal-sub">抽取出的开庭/期限事实不会自动建日程，请你确认</span>
       </div>
       <el-button text size="small" :loading="loading" @click="load">刷新</el-button>
     </header>
+    <!-- 查询失败要说出来，并且给重试。沉默会让"没查到"和"查失败"长得一样。 -->
+    <el-alert v-if="loadError" class="proposal-error" :title="loadError" type="error" :closable="false">
+      <el-button text @click="load">重试</el-button>
+    </el-alert>
 
     <nav v-if="pending.length > 1" class="proposal-filters" aria-label="按类型筛选建议">
       <button
@@ -233,6 +270,10 @@ onMounted(() => { void load(); void loadCases() })
           </el-select>
           <el-button size="small" type="primary" :loading="busy" @click="assignCase(p)">确认并建立</el-button>
         </div>
+        <!-- 案件列表拉不到时，这个下拉是空的：不说清楚就等于把用户关死在死胡同里。 -->
+        <el-alert v-if="caseLoadError" class="conflict-error" :title="`案件列表读取失败：${caseLoadError}`" type="error" :closable="false">
+          <el-button text @click="loadCases">重试</el-button>
+        </el-alert>
       </div>
 
       <!-- 无冲突：直接确认 -->
@@ -241,7 +282,7 @@ onMounted(() => { void load(); void loadCases() })
       </div>
 
       <footer class="proposal-foot ui-row ui-row--between">
-        <el-button text size="small" @click="rejectingId = rejectingId === p.id ? '' : p.id">不采用</el-button>
+        <el-button text size="small" @click="toggleReject(p)">不采用</el-button>
       </footer>
       <div v-if="rejectingId === p.id" class="proposal-reject ui-row">
         <el-input v-model="rejectReason" size="small" placeholder="为什么不适用？（如：日期看错了）" />
@@ -259,6 +300,8 @@ onMounted(() => { void load(); void loadCases() })
 .filter-chip.active { border-color: var(--c-primary); color: var(--c-primary); font-weight: 600; }
 .filter-chip span { font-size: 11px; opacity: 0.75; }
 .proposal-sub { font-size: 12px; color: var(--c-text-secondary); }
+.proposal-error { margin: 8px 14px; }
+.conflict-error { margin-top: 8px; }
 .proposal-card { padding: 12px 14px; border-top: 1px solid var(--c-border-light); }
 .proposal-card-head { gap: 8px; }
 .proposal-action { font-size: 13px; }

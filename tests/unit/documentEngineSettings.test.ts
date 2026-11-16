@@ -130,6 +130,60 @@ describe('DocumentEngineSettings OCR provider', () => {
     view.unmount()
   })
 
+  it('读取失败时禁止保存：不能拿一份来路不明的表单覆盖真实配置', async () => {
+    ipc.call.mockImplementation((command: string) => {
+      if (command === 'get_document_engine_status') return Promise.resolve({ ok: true, data: ENGINE_STATUS })
+      if (command === 'get_settings') return Promise.resolve({ ok: false, error: '读取设置失败' })
+      return Promise.resolve({ ok: true, data: {} })
+    })
+    const view = mount()
+    await flushPromises()
+    expect(view.vm.ocrLoadError).toBe('读取设置失败')
+    // 关键：读失败时 provider 停在初始值 'builtin'，此时保存等于把远端的
+    // OCR 服务静默改回本地。必须拦住。
+    expect(await view.vm.saveOcrSettings()).toBe(false)
+    expect(ipc.call.mock.calls.some(([c]) => c === 'save_settings')).toBe(false)
+    view.unmount()
+  })
+
+  it('撤销密钥时随保存把 ocr.api_key 置成 null', async () => {
+    stubIpc({ settings: { 'ocr.provider': 'api', 'ocr.api_base_url': 'https://ocr.example.com', 'ocr.api_key_configured': true } })
+    const view = mount()
+    await flushPromises()
+    ipc.call.mockClear()
+    view.vm.revokeApiKey = true
+    await view.vm.saveOcrSettings()
+    await flushPromises()
+    const payload = ipc.call.mock.calls.find(([c]) => c === 'save_settings')![1].settings
+    // 空字符串在后端表示"保留"，撤销只能发 null
+    expect(payload['ocr.api_key']).toBeNull()
+    expect(view.vm.revokeApiKey).toBe(false)
+    view.unmount()
+  })
+
+  it('测试连接会先落库：测的是界面上的配置而不是已保存的旧配置', async () => {
+    stubIpc({ settings: { 'ocr.provider': 'api', 'ocr.api_base_url': 'https://old.example.com' } })
+    const view = mount()
+    await flushPromises()
+    view.vm.apiBaseUrl = 'https://new.example.com'
+    ipc.call.mockClear()
+    await view.vm.testOcrConnection()
+    await flushPromises()
+    const saveCall = ipc.call.mock.calls.find(([c]) => c === 'save_settings')
+    expect(saveCall, 'test_ocr_api 不接收参数，不先保存就测到旧地址').toBeTruthy()
+    expect(saveCall![1].settings['ocr.api_base_url']).toBe('https://new.example.com')
+    expect(ipc.call).toHaveBeenCalledWith('test_ocr_api', {})
+    view.unmount()
+  })
+
+  it('内置引擎下仍显示保存按钮：否则从 API 切回本地后无法保存', async () => {
+    const view = mount()
+    await flushPromises()
+    const labels = view.findAll('button').map(b => b.text())
+    expect(labels).toContain('保存')
+    view.unmount()
+  })
+
   it('保存时不带空密钥（留空保留已存 key）', async () => {
     stubIpc({ settings: { 'ocr.provider': 'api', 'ocr.api_base_url': 'https://ocr.example.com', 'ocr.api_key_configured': true } })
     const view = mount()

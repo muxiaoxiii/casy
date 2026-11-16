@@ -96,14 +96,14 @@ onUnmounted(() => window.clearInterval(usageTimer))
           <span class="popover-dot" :class="dotClass"></span>
           <span class="popover-status-text">{{ statusLabel }}</span>
         </div>
-        <el-icon
+        <button
+          type="button"
           class="popover-settings-icon"
-          :size="14"
+          aria-label="打开 AI 设置"
           @click="goToAISettings"
-          title="AI 设置"
         >
-          <Cpu />
-        </el-icon>
+          <el-icon :size="14"><Cpu /></el-icon>
+        </button>
       </div>
 
       <p v-if="aiStatus === 'degraded'" class="popover-degraded">
@@ -128,10 +128,14 @@ onUnmounted(() => window.clearInterval(usageTimer))
           :percentage="dailyLimit === 0 ? 0 : Math.min(100, (todayUsed / dailyLimit) * 100)"
           :stroke-width="4"
           :show-text="false"
-          :color="remaining <= 5 ? '#F59E0B' : '#2563EB'"
+          :color="remaining <= 5 ? 'var(--c-warning)' : 'var(--c-primary)'"
         />
         <p v-if="usageError" role="status">{{ usageError }}</p>
       </div>
+
+      <!-- 降级/关闭时配额块整体隐藏，错误原因也随之看不见。
+           补一条同口径的说明，别让"调用次数暂不可用"静默消失。 -->
+      <p v-else-if="usageError" role="status">{{ usageError }}</p>
 
       <div v-if="aiStatus === 'disabled'" class="popover-hint">
         <p>AI 功能已关闭，当前使用规则版替代方案。</p>
@@ -157,16 +161,29 @@ onUnmounted(() => window.clearInterval(usageTimer))
   gap: 6px;
   padding: 4px 10px;
   border-radius: 16px;
-  background: #F9FAFB;
-  border: 1px solid #E5E7EB;
+  /* 修前 background:#F9FAFB + border:1px solid #E5E7EB：一颗近白胶囊钉在
+     顶栏上，三个暗色主题（solarized-dark / dark / docket-dark）里是一块白斑。 */
+  background: var(--c-bg-subtle);
+  border: 1px solid var(--c-border);
   cursor: pointer;
-  transition: all var(--motion-fast)  ease;
+  /* 修前 transition: all：all 会把 padding/border-radius 一起插值 */
+  transition: background var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out);
   user-select: none;
 }
 
 .ai-badge:hover {
-  background: #F3F4F6;
-  border-color: #D1D5DB;
+  background: var(--c-bg-hover);
+  border-color: var(--c-border-strong);
+}
+
+.ai-badge:active {
+  transform: translateY(1px);
+}
+
+.ai-badge:focus-visible {
+  outline: 2px solid var(--c-primary);
+  outline-offset: 2px;
 }
 
 .badge-dot {
@@ -177,17 +194,17 @@ onUnmounted(() => window.clearInterval(usageTimer))
 }
 
 .dot-available {
-  background: #22C55E;
-  box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.2);
+  background: var(--c-success);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--c-success) 20%, transparent);
 }
 
 .dot-disabled {
-  background: #D1D5DB;
+  background: var(--c-border-strong);
 }
 
 .dot-degraded {
-  background: #F59E0B;
-  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.2);
+  background: var(--c-warning);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--c-warning) 20%, transparent);
   animation: amber-pulse 2s ease-in-out infinite;
 }
 
@@ -199,7 +216,7 @@ onUnmounted(() => window.clearInterval(usageTimer))
 .badge-label {
   font-size: 12px;
   font-weight: 600;
-  color: var(--gray-500);
+  color: var(--c-text-secondary);
   letter-spacing: 0.5px;
 }
 
@@ -221,24 +238,44 @@ onUnmounted(() => window.clearInterval(usageTimer))
   border-radius: 50%;
 }
 
-.popover-dot.dot-available { background: #22C55E; }
-.popover-dot.dot-disabled { background: #D1D5DB; }
-.popover-dot.dot-degraded { background: #F59E0B; }
+.popover-dot.dot-available { background: var(--c-success); }
+.popover-dot.dot-disabled { background: var(--c-border-strong); }
+.popover-dot.dot-degraded { background: var(--c-warning); }
 
 .popover-status-text {
   font-size: 13px;
   font-weight: 600;
-  color: var(--gray-700);
+  color: var(--c-text);
 }
 
+/* 修前是 el-icon 渲染出来的 <i>：挂 @click 但没有 role/tabindex/@keydown，
+   也没有 aria-label——"前往 AI 设置"这条出路键盘和读屏都摸不到。
+   现在模板里是真正的 <button>。 */
 .popover-settings-icon {
-  color: #9CA3AF;
+  display: inline-flex;
+  align-items: center;
+  padding: 4px;
+  border: none;
+  border-radius: var(--c-radius-sm);
+  background: transparent;
   cursor: pointer;
-  transition: color var(--motion-fast) ease;
+  color: var(--slate-gray-light);
+  transition: color var(--motion-fast) var(--ease-out),
+    background var(--motion-fast) var(--ease-out);
 }
 
 .popover-settings-icon:hover {
-  color: var(--gray-500);
+  color: var(--c-text);
+  background: var(--c-bg-hover);
+}
+
+.popover-settings-icon:active {
+  transform: translateY(1px);
+}
+
+.popover-settings-icon:focus-visible {
+  outline: 2px solid var(--c-primary);
+  outline-offset: 1px;
 }
 
 /* 配额区域 */
@@ -247,39 +284,45 @@ onUnmounted(() => window.clearInterval(usageTimer))
   flex-direction: column;
   gap: 8px;
   padding-top: 8px;
-  border-top: 1px solid #F3F4F6;
+  /* 修前 border-top: 1px solid #F3F4F6：暗色主题里一条近白分隔线 */
+  border-top: 1px solid var(--c-border-light);
 }
 
 .quota-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
 }
 
 .quota-label {
   font-size: 12px;
-  color: #9CA3AF;
+  /* 修前 #9CA3AF：暗色主题下与深色背景对比不足 */
+  color: var(--c-text-secondary);
+  min-width: 0;
 }
 
 .quota-value {
   font-size: 13px;
   font-weight: 600;
-  color: var(--gray-700);
+  color: var(--c-text);
+  flex-shrink: 0;
 }
 
 .quota-value.quota-low {
-  color: #F59E0B;
+  /* 修前 #F59E0B */
+  color: var(--c-warning);
 }
 
 /* 提示区域 */
 .popover-hint {
   padding-top: 8px;
-  border-top: 1px solid #F3F4F6;
+  border-top: 1px solid var(--c-border-light);
 }
 
 .popover-hint p {
   font-size: 12px;
-  color: var(--gray-500);
+  color: var(--c-text-secondary);
   margin-bottom: 8px;
   line-height: 1.5;
 }

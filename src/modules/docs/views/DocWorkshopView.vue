@@ -202,8 +202,9 @@ import { Collection, Link } from '../../../shared/icons'
 import LegalEditor from '../components/LegalEditor.vue'
 import KnowledgeSidebar from '../../knowledge/components/KnowledgeSidebar.vue'
 import TemplateBrowser from './TemplateBrowser.vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import debounce from 'lodash-es/debounce'
+import { confirmAction } from '../../../shared/composables/useConfirmAction'
 
 const showKnowledgeSidebar = ref(false)
 const showTypesetPreview = ref(false)
@@ -233,6 +234,11 @@ const caseError = ref('')
 const searchText = ref('')
 const saveStatus = ref('idle') // idle | saving | saved | error
 const saveTimer = ref(null)
+/** "已保存"小绿点 2.5s 后复位成 idle。修前这是个裸 setTimeout，
+    onUnmounted 只清了 saveTimer——离开页面后它仍会触发一次 ref 写入。
+    本身没有外部副作用，但"真实定时器 + 模块级可变状态"正是单测 flaky 的
+    典型来源，所以收到 ref 里、卸载时一起清。 */
+const saveStatusTimer = ref(null)
 const activeTab = ref('drafts') // drafts | templates
 useViewMemory('docs', { searchText, activeTab, currentDraftId }, ["#main-content", ".draft-list"])
 const exporting = ref(false)
@@ -290,10 +296,21 @@ async function loadDrafts() {
 }
 
 // 加载案件列表
+//
+// 修前是 `casyContext.cases.list({ page: 1, perPage: 500 })`，而后端
+// `list_cases` 把 per_page 硬性 `clamp(1, 200)`
+// （src-tauri/src/db/cases.rs:284）——500 被静默钳成 200，且没有任何
+// "显示 200 / 共 N" 的提示。关联到第 201 以后的案件的草稿会更难堪：
+// 下拉里找不到匹配的 el-option，Element Plus 的 getOption 于是把 caseId
+// 原文显示在下拉框里（用户看到一坨 UUID，也改选不了）；
+// `linkedCaseData` 退化成 {} → LegalEditor 的 case-data 为空 →
+// 输入 { 弹出的案件字段标签值全为空，选中后往正文里插一个空字符串。
+// DocumentGenView.vue:348-361 已经踩过并改成 listAll()，这里漏了。
+// listAll() 按 200 一页翻完，和另外 5 个视图同一条路径。
 async function loadCases() {
-  const result = await casyContext.cases.list({ page: 1, perPage: 500 })
+  const result = await casyContext.cases.listAll()
   if (result.ok) {
-    cases.value = Array.isArray(result.data) ? result.data : (result.data?.items || [])
+    cases.value = Array.isArray(result.data) ? result.data : []
     caseError.value = ''
   } else caseError.value = result.error || '案件列表加载失败'
 }
@@ -390,7 +407,9 @@ function saveDraft(commitSources = true) {
     if (idx >= 0) {
       drafts.value[idx] = { ...drafts.value[idx], ...snapshot, version: result.data.version, updatedAt: result.data.updatedAt }
     }
-    setTimeout(() => {
+    if (saveStatusTimer.value) clearTimeout(saveStatusTimer.value)
+    saveStatusTimer.value = setTimeout(() => {
+      saveStatusTimer.value = null
       if (saveStatus.value === 'saved') saveStatus.value = 'idle'
     }, 2500)
   } else {
@@ -423,7 +442,11 @@ async function deleteDraft(id) {
   if (deletingDraftId.value) return
   deletingDraftId.value = id
   try {
-    try { await ElMessageBox.confirm('删除文书将同时删除其历史版本，无法撤销。', '删除文书', { type: 'warning', confirmButtonText: '删除', cancelButtonText: '保留' }) } catch { return }
+    // 删除文书连带历史版本、不可撤销，确认框没能打开必须让用户知道。
+    if (!await confirmAction('删除文书将同时删除其历史版本，无法撤销。', '删除文书', {
+      type: 'warning', confirmButtonText: '删除', cancelButtonText: '保留',
+      failureHint: '删除确认未能打开，请重试',
+    })) return
     if (currentDraftId.value === id && !(await saveDraft())) return
     const result = await casyContext.docs.deleteDraft(id)
     if (!result.ok) { ElMessage.error(result.error || '删除失败，文书已保留'); return }
@@ -496,6 +519,7 @@ async function onTemplateSelect(template) {
 
 onUnmounted(() => {
   if (saveTimer.value) clearTimeout(saveTimer.value)
+  if (saveStatusTimer.value) clearTimeout(saveStatusTimer.value)
 })
 onUnmounted(observeChanges(casyContext, ['doc', 'case'], async () => { await Promise.all([loadDrafts(), loadCases()]) }))
 </script>
@@ -540,7 +564,9 @@ onUnmounted(observeChanges(casyContext, ['doc', 'case'], async () => { await Pro
   color: var(--c-text-secondary);
   cursor: pointer;
   border-bottom: 2px solid transparent;
-  transition: all var(--motion-fast);
+  transition: background var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    border-bottom-color var(--motion-fast) var(--ease-out);
 }
 
 .tab-item.active {
@@ -570,8 +596,12 @@ onUnmounted(observeChanges(casyContext, ['doc', 'case'], async () => { await Pro
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  transition: all var(--motion-fast);
+  transition: background var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out);
 }
+
+.btn-new-draft:active { transform: scale(0.97); }
 
 .btn-new-draft:hover {
   background: var(--c-primary-light);
@@ -596,7 +626,12 @@ onUnmounted(observeChanges(casyContext, ['doc', 'case'], async () => { await Pro
   padding: 10px 12px;
   border-radius: var(--c-radius-lg);
   cursor: pointer;
-  transition: all var(--motion-fast);
+  /* 修前 transition: all：all 会把 padding/border-radius/width 一起插值，
+     行卡在 hover 时边缘会"呼吸"（同排多张卡时整行抖）。改成显式属性列表。 */
+  transition: background var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    transform var(--motion-fast) var(--ease-out);
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -725,7 +760,10 @@ onUnmounted(observeChanges(casyContext, ['doc', 'case'], async () => { await Pro
   height: 100vh;
   position: relative;
   flex-shrink: 0;
-  transition: all 0.3s ease;
+  /* 修前 `transition: all 0.3s ease`：0.3s 不是任何 motion token，
+     而且这个元素自身没有任何会变的属性（宽度来自子组件 KnowledgeSidebar），
+     这条 transition 实际是空转。真正需要动效的是抽屉的进出，
+     用 <Transition name="vfade"> 表达，不要挂一条永不触发的 all。 */
   z-index: 10;
 }
 
@@ -736,10 +774,9 @@ onUnmounted(observeChanges(casyContext, ['doc', 'case'], async () => { await Pro
 }
 </style>
 <style scoped>
-.document-workspace{display:grid;grid-template-columns:minmax(0,1fr);flex:1;min-height:0;overflow:hidden;}
-.document-workspace.with-preview{grid-template-columns:minmax(0,1fr) minmax(300px,1fr);}
-.document-workspace>.notion-legal-editor-shell{min-width:0;min-height:0;}
-@media(max-width:1100px){.document-workspace.with-preview{grid-template-columns:minmax(0,1fr);grid-template-rows:minmax(220px,1fr) minmax(220px,1fr);}}
+/* 修前这个文件里 .document-workspace 那 4 条规则逐字出现了两次
+   （本块和上面的 :528-531）。两份完全相同、后写的覆盖先写的，
+   改一处忘另一处就会静默失效。已删掉后面这份，只保留 :528 那一份。 */
 
 .editor-header{flex-direction:column;align-items:stretch;padding:18px 24px 14px;gap:12px}.notion-title-input{width:100%;min-width:0;box-sizing:border-box}.editor-actions{flex-wrap:wrap;gap:8px}.editor-actions .el-button{margin-left:0}.editor-panel{min-height:0}.doc-workshop{height:100%;min-height:0}.draft-sidebar{width:240px;flex-shrink:0}@media(max-width: 1100px){.draft-sidebar{width:205px}.editor-header{padding:14px 16px}.editor-statusbar{padding:8px 16px;flex-wrap:wrap;gap:6px}}
 .draft-mobile-nav { display: none; }

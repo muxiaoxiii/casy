@@ -3,91 +3,74 @@ import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import {
-  CaretRight,
-  ChatDotRound,
-  Message,
-  Document,
+  Calendar,
+  Compass,
+  DataAnalysis,
   ArrowRight,
   Waiting,
   AlarmClock,
-  Warning,
   Finished,
-  Refresh,
   Reading,
-  Suitcase,
-  Folder,
-  CopyDocument,
-  Printer,
-  Close,
-  Calendar,
-  Compass,
-  Check,
+  Refresh,
   Promotion,
-  Plus,
-  Open,
-  DataAnalysis,
-  Opportunity,
   Opportunity as Sparkles,
 } from '../../shared/icons'
 import { ElMessage } from 'element-plus'
 import { observeChanges } from '../../core/observeChanges'
+import { useLocalDay } from '../../shared/useLocalDay'
 import { casyContext } from '../../core/plugin/context'
 import { useCasesStore } from '../../stores/cases'
 import { useTasksStore } from '../../stores/tasks'
 import { useCalendarStore } from '../../stores/calendar'
 import { useProfileStore } from '../../stores/profile'
-import { useInboxStore } from '../../stores/inbox'
 import { useSettingsStore } from '../../stores/settings'
 import BriefingModal from '../../shared/components/BriefingModal.vue'
-import EmptyState from '../../shared/components/EmptyState.vue'
+import UiDataState from '../../shared/ui/UiDataState.vue'
 import DegradedBanner from '../../shared/components/DegradedBanner.vue'
 // 审查 P0-3：rec.text 的 <strong> 由模板生成，但任务名/案件名来自用户或同步数据，渲染前必须消毒
 import { sanitizeInlineHtml } from '../../shared/markdown/mdBridge'
 import { daysUntil } from '../../shared/utils/date'
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const router = useRouter()
 const casesStore = useCasesStore()
 const tasksStore = useTasksStore()
 const calendarStore = useCalendarStore()
 const profileStore = useProfileStore()
-const inboxStore = useInboxStore()
 const settingsStore = useSettingsStore()
 
 // ============================================================
 // 日期与问候语
 // ============================================================
-const timeFilter = ref('today') // 'today' | 'week'
+// `today` 必须是响应式的：原来是一次性 `const today = localDateKey()`，
+// 桌面应用常常一开一整天，过了午夜之后首页所有"今日"筛选还在用昨天的日期，
+// 而 store 的透视（tasksForPerspective 每次求值都调 todayLocalISO()）已经翻篇，
+// 于是同一个任务在首页显示为"今日待办"、在任务页显示为"已逾期"。
+// useLocalDay 每 30s + focus/visibilitychange 刷新，并在 scope dispose 时摘监听器。
+// 注意声明顺序：它必须在下面所有读它的 computed 之前（同 TaskRow.vue:95 的注释）。
+const today = useLocalDay()
 
-const dateDisplay = computed(() => {
-  const now = new Date()
-  const month = now.getMonth() + 1
-  const date = now.getDate()
-  const dayNames = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
-  return `${month}月${date}日 ${dayNames[now.getDay()]}`
+/** 同一根时钟驱动问候语和 H1 日期，避免"晨间规划"在 20:00 还挂着 */
+const clockTick = ref(Date.now())
+let clockTimer
+onMounted(() => {
+  clockTimer = setInterval(() => { clockTick.value = Date.now() }, 30000)
 })
+onUnmounted(() => { if (clockTimer) clearInterval(clockTimer) })
 
-const fullDateDisplay = computed(() => {
-  return new Date().toLocaleDateString('zh-CN', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' })
-})
+const currentHour = computed(() => new Date(clockTick.value).getHours())
+const isMorning = computed(() => currentHour.value < 14) // Before 14:00 is Morning Planning, after is Evening Summary
 
-function localDateKey(date = new Date()) {
-  const year = date.getFullYear()
-  const month = String(date.getMonth() + 1).padStart(2, '0')
-  const day = String(date.getDate()).padStart(2, '0')
-  return `${year}-${month}-${day}`
-}
-
-const today = localDateKey()
-
-const currentHour = new Date().getHours()
-const currentDay = new Date().getDay()
-const isMorning = computed(() => currentHour < 14) // Before 14:00 is Morning Planning, after is Evening Summary
+const fullDateDisplay = computed(() =>
+  // 不能写死 'zh-CN'：语言是用户设置项（App.vue 从 settingsStore.language 切 locale），
+  // 写死会让整个页面最显眼的那行日期在英文界面里仍然是中文长日期。
+  new Date(clockTick.value).toLocaleDateString(locale.value, { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' })
+)
 
 const isWeekStart = computed(() => {
-  const d = new Date()
+  const d = new Date(clockTick.value)
   const todayDay = d.getDay() === 0 ? 7 : d.getDay()
-  
+
   // 判断本周剩余几天是否还有工作日
   let hasWorkdayLeftThisWeek = false
   for (let i = todayDay; i <= 7; i++) {
@@ -98,16 +81,16 @@ const isWeekStart = computed(() => {
       break
     }
   }
-  
+
   // 如果本周已经没有工作日了，或者是周一到周三，视为新的一周的开始（计划期）
   if (!hasWorkdayLeftThisWeek) return true
   return todayDay >= 1 && todayDay <= 3
 })
 
 const weeklyDateRange = computed(() => {
-  const d = new Date()
+  const d = new Date(clockTick.value)
   const todayDay = d.getDay() === 0 ? 7 : d.getDay()
-  
+
   // 节假日顺延机制：寻找最近的有效工作周
   let hasWorkdayLeftThisWeek = false
   for (let i = todayDay; i <= 7; i++) {
@@ -125,31 +108,53 @@ const weeklyDateRange = computed(() => {
     // 顺延到下周一
     baseDate.setDate(d.getDate() + (8 - todayDay))
   }
-  
+
   const day = baseDate.getDay()
   const diffToMonday = day === 0 ? -6 : 1 - day
-  
+
   const start = new Date(baseDate)
   start.setDate(baseDate.getDate() + diffToMonday)
-  
+
   const end = new Date(start)
   end.setDate(start.getDate() + 6)
-  
+
   return `${localDateKey(start).replace(/-/g, '.')} - ${localDateKey(end).replace(/-/g, '.')}`
 })
 
+function localDateKey(date = new Date()) {
+  const year = date.getFullYear()
+  const month = String(date.getMonth() + 1).padStart(2, '0')
+  const day = String(date.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+/** 首屏是否还在加载：八路 IPC 在飞之前，三个区块不能先渲染"今日暂无日程" */
+const booting = ref(true)
+
 onMounted(async () => {
-  await Promise.all([
-    profileStore.load(),
-    settingsStore.load(),
-    casesStore.loadDashboard(),
-    tasksStore.loadTasks(),
-    casesStore.loadCases(),
-    inboxStore.loadItems(),
-    calendarStore.loadEvents(new Date().getFullYear(), new Date().getMonth() + 1),
-    loadBrief(),
-    loadDeadlineWarnings(),
-  ])
+  // Promise.all 必须兜住：任何一路 reject 都会让 onMounted 变成未处理的 rejection，
+  // 而 booting 永远停在 true（整个页面卡在骨架态）。
+  // 不 fail-fast 取消其余请求——它们已经发出去了，各自记各自的错误即可。
+  try {
+    await Promise.all([
+      profileStore.load(),
+      settingsStore.load(),
+      casesStore.loadDashboard(),
+      tasksStore.loadTasks(),
+      casesStore.loadCases(),
+      calendarStore.loadEvents(new Date().getFullYear(), new Date().getMonth() + 1),
+      loadWeekly(),
+      loadBrief(),
+      loadDeadlineWarnings(),
+      loadCasesTotal(),
+    ])
+  } catch (error) {
+    // 走到这里说明某个 store 的 action 自己抛了（而不是返回 {ok:false}）。
+    // 具体原因由那个 store 的 *Error 字段呈现，这里只保证不留下永久的骨架屏。
+    console.error('首页初始化加载失败:', error)
+  } finally {
+    booting.value = false
+  }
 })
 
 // ============================================================
@@ -158,56 +163,165 @@ onMounted(async () => {
 const showDailyModal = ref(false)
 const showWeeklyModal = ref(false)
 const brief = ref(null)
-const briefDegraded = ref(false)
 const briefError = ref('')
 const briefLoading = ref(false)
+/**
+ * 早报正文是否已过期。
+ *
+ * 后端 get_today_brief（ai/reports.rs:950-961）只读当天已落库的那一行 smart_summaries，
+ * 没有就现算一次；**数据变了它不会重算**。而同一个模态框上的 :metrics
+ * （承诺负荷 / 已完成 / 等待 / 总案件）是实时的 computed。
+ * 修前 observeChanges 里写的是 `brief.value?.periodStart === today.value
+ * ? Promise.resolve() : loadBrief()` —— 当天第一次读成功之后，早报就再也不刷新了，
+ * 而指标照旧每 80ms 变。于是勾掉两个待办再打开早报：
+ * "今日焦点"里还列着它们，同一块屏幕上的"已完成"已经 +2。
+ * 一份能导出 PNG 的报告里两个数字互相矛盾。
+ *
+ * 自动重新生成不是选项：那是一次 LLM 调用，每勾一个复选框就打一次太贵也太意外。
+ * 所以这里只把"过期"这件事说出来，让用户决定要不要点「重新生成」。 */
+const briefStale = ref(false)
+const weeklyBrief = ref(null)
+const weeklyBriefError = ref('')
+const weeklyBriefLoading = ref(false)
 
 function extractBriefContent(data) {
   return data?.content || data?.markdown || ''
 }
 
 const briefContent = computed(() => extractBriefContent(brief.value))
-const briefTime = computed(() => brief.value?.createdAt || brief.value?.date || '')
+const weeklyBriefContent = computed(() => extractBriefContent(weeklyBrief.value))
 
 /** 期限预警（H9）：R1/R2 计数供今日页入口，明细在日历预测视图 */
 const deadlineWarnings = ref([])
 const deadlineWarningError = ref('')
 async function loadDeadlineWarnings() {
-  const result = await casyContext.calendar.deadlineWarningsWithLevels()
-  if (result.ok && Array.isArray(result.data)) {
-    deadlineWarnings.value = result.data
-    deadlineWarningError.value = ''
-  } else deadlineWarningError.value = result.error || ''
+  // 修前这里没有 try/catch（本文件唯一漏掉的那个 loader）。两个调用点都把它丢掉：
+  // refreshHome 的 Promise.all（自身也未兜）和横幅上的 @retry。
+  // 一旦 casyContext.calendar 解析成 undefined（插件 Proxy 的 get 落到
+  // Reflect.get -> undefined，不抛错），读 .deadlineWarningsWithLevels 就是一次
+  // 同步 TypeError -> rejected promise 没人接 -> 横幅上的重试看着完全死了。
+  try {
+    const result = await casyContext.calendar.deadlineWarningsWithLevels()
+    if (result.ok && Array.isArray(result.data)) {
+      deadlineWarnings.value = result.data
+      deadlineWarningError.value = ''
+    } else deadlineWarningError.value = result.error || '期限预警读取失败'
+  } catch (error) {
+    deadlineWarningError.value = String(error) || '期限预警读取失败'
+  }
 }
-const urgentDeadlineCount = computed(() => deadlineWarnings.value.filter(w => w.level === 'R1' || w.level === 'R2').length)
+
+/**
+ * 期限预警的紧急计数。
+ *
+ * `compute_reminder_level`（commands/reminder.rs:1580）的方向是
+ * R4 = 已逾期 → R3 = 今天到期 → R2 = 明天到期 → R1 = 其余，
+ * 即**数字越小越不急**。原来只数 R1||R2，于是一个今天到期、
+ * 一个已逾期 6 天的法定期限，这块牌子显示的是 0、还不上红色高亮。
+ * 这块砖的全部意义就是风险告警，四种级别都该计数；R3/R4 额外上高亮。
+ */
+const urgentDeadlineCount = computed(() => deadlineWarnings.value.filter(w => w.level === 'R1' || w.level === 'R2' || w.level === 'R3' || w.level === 'R4').length)
+const criticalDeadlineCount = computed(() => deadlineWarnings.value.filter(w => w.level === 'R3' || w.level === 'R4').length)
 
 async function loadBrief() {
+  if (briefLoading.value) return
   briefLoading.value = true
-  const result = await casyContext.calendar.todayBrief()
-  briefLoading.value = false
-  if (result.ok && result.data && extractBriefContent(result.data)) {
-    brief.value = result.data
-    briefDegraded.value = false
-    briefError.value = ''
-  } else {
-    brief.value = null
-    briefDegraded.value = true
-    briefError.value = result.error || '今日早报读取失败'
+  try {
+    const result = await casyContext.calendar.todayBrief()
+    if (result.ok && result.data && extractBriefContent(result.data)) {
+      brief.value = result.data
+      briefError.value = ''
+      briefStale.value = false
+    } else {
+      // 失败必须清掉旧正文：留着上一篇早报 + 一条"生成失败"横幅，
+      // 用户看到一份像模像样的报告和一条错误，无法判断哪份是当前的。
+      brief.value = null
+      briefError.value = result.error || '今日早报读取失败'
+    }
+  } catch (error) {
+    // 修前只有 finally：loading 归位了，但 rejection 直接逃到模板上的
+    // @retry / @regenerate 裸处理器里 —— 用户点「重试」，没有转圈、
+    // 没有状态变化、没有任何提示，只会得出「重试是坏的」这个结论。
+    briefError.value = String(error) || '今日早报读取失败'
+  } finally {
+    briefLoading.value = false
   }
 }
 
 async function regenerateBrief() {
+  if (briefLoading.value) return
   briefLoading.value = true
-  const result = await casyContext.calendar.generateDailyBrief()
-  briefLoading.value = false
-  if (result.ok && result.data && extractBriefContent(result.data)) {
-    brief.value = result.data
-    briefDegraded.value = false
-    briefError.value = ''
-    ElMessage.success('早报已重新生成')
-  } else {
-    briefDegraded.value = true
-    briefError.value = result.error || '今日早报生成失败'
+  try {
+    const result = await casyContext.calendar.generateDailyBrief()
+    if (result.ok && result.data && extractBriefContent(result.data)) {
+      brief.value = result.data
+      briefError.value = ''
+      briefStale.value = false
+      ElMessage.success('早报已重新生成')
+    } else {
+      brief.value = null
+      briefError.value = result.error || '今日早报生成失败'
+    }
+  } catch (error) {
+    // 修前只有 finally：loading 归位了，但 rejection 直接逃到模板上的
+    // @retry / @regenerate 裸处理器里 —— 用户点「重试」，没有转圈、
+    // 没有状态变化、没有任何提示，只会得出「重试是坏的」这个结论。
+    briefError.value = String(error) || '今日早报读取失败'
+  } finally {
+    briefLoading.value = false
+  }
+}
+
+/**
+ * 周报正文。
+ *
+ * 后端 `get_latest_weekly_summary` / `generate_weekly_summary_cmd`
+ * （ai/reports.rs:964、commands/mod.rs:920）一直都在，但前端从未接：
+ * 首页"本周规划"按钮打开的模态框没有 :content，"重新生成"按钮 emits 的
+ * `regenerate` 事件没有任何监听器——一个点了绝对没反应的按钮。
+ */
+async function loadWeekly() {
+  if (weeklyBriefLoading.value) return
+  weeklyBriefLoading.value = true
+  try {
+    const result = await casyContext.calendar.weeklySummary()
+    if (result.ok && result.data && extractBriefContent(result.data)) {
+      weeklyBrief.value = result.data
+      weeklyBriefError.value = ''
+    } else {
+      weeklyBrief.value = null
+      weeklyBriefError.value = result.error || '本周复盘读取失败'
+    }
+  } catch (error) {
+    // 修前只有 finally：loading 归位了，但 rejection 直接逃到模板上的
+    // @retry / @regenerate 裸处理器里 —— 用户点「重试」，没有转圈、
+    // 没有状态变化、没有任何提示，只会得出「重试是坏的」这个结论。
+    weeklyBriefError.value = String(error) || '本周复盘读取失败'
+  } finally {
+    weeklyBriefLoading.value = false
+  }
+}
+
+async function regenerateWeeklyBrief() {
+  if (weeklyBriefLoading.value) return
+  weeklyBriefLoading.value = true
+  try {
+    const result = await casyContext.calendar.generateWeeklySummary()
+    if (result.ok && result.data && extractBriefContent(result.data)) {
+      weeklyBrief.value = result.data
+      weeklyBriefError.value = ''
+      ElMessage.success('周报已重新生成')
+    } else {
+      weeklyBrief.value = null
+      weeklyBriefError.value = result.error || '本周复盘生成失败'
+    }
+  } catch (error) {
+    // 修前只有 finally：loading 归位了，但 rejection 直接逃到模板上的
+    // @retry / @regenerate 裸处理器里 —— 用户点「重试」，没有转圈、
+    // 没有状态变化、没有任何提示，只会得出「重试是坏的」这个结论。
+    weeklyBriefError.value = String(error) || '本周复盘读取失败'
+  } finally {
+    weeklyBriefLoading.value = false
   }
 }
 
@@ -240,83 +354,163 @@ const primaryNextAction = computed(() => {
   return nextActionTasks.value[0] || null
 })
 
+/**
+ * 传给 BriefingModal 的"首要焦点"。
+ *
+ * 原来直接返回 task 本身，于是 `caseCode` 恒为 undefined（Task 没有这个字段，
+ * 见 types/bindings.ts:1127），模态框右上角的案号芯片永远不渲染，
+ * matter reference 一直打印占位符"未指定案件 / NO-CODE"——哪怕这个任务
+ * 明明属于一个真实案件。这里用已加载案件把案号补上。
+ */
 const displayNextAction = computed(() => {
-  if (primaryNextAction.value) return primaryNextAction.value
-  return { taskName: '暂无可立即执行的任务', description: '', caseCode: '' }
+  const task = primaryNextAction.value
+  if (!task) return { taskName: '暂无可立即执行的任务', description: '', caseName: '', caseCode: '' }
+  const matter = caseNameMap.value.get(task.caseId)
+  return {
+    ...task,
+    caseName: resolveCaseName(task),
+    caseCode: matter?.caseNo || matter?.internalNo || '',
+  }
 })
+
+/** 本文件所有路由跳转的唯一出口。参数值都核对过落在目标视图的白名单里
+ *  （tasks 的 perspectives 含 all/waiting、?edit= 与 ?metric= 都有读者，
+ *   calendar 的 CALENDAR_VIEWS 含 day/agenda/forecast）。
+ *  router.push 返回的 Promise 仍要接：全局守卫一旦 reject，裸调就是一次
+ *  unhandled rejection —— 用户点了卡片没反应，控制台也没有任何线索。 */
+function go(target) {
+  router.push(target).catch((error) => {
+    console.warn('[Casy] 首页跳转失败:', error)
+    ElMessage.warning('目标页面暂时无法打开，请从左侧导航进入')
+  })
+}
 
 function openNextActionMatter(task) {
   if (!task) return
   if (task.id) {
-    router.push({ name: 'tasks', query: { edit: task.id } })
+    go({ name: 'tasks', query: { edit: task.id } })
   } else {
-    router.push({ name: 'tasks' })
+    go({ name: 'tasks' })
   }
 }
 
 // ============================================================
 // 1. 硬日程排期 (Hard Schedule - 法庭庭审 / 绝限日程)
 // ============================================================
+/**
+ * 日程的紧急度标签。
+ *
+ * `get_calendar_events` 的投影（commands/calendar.rs:61-190）只发这些字段：
+ * id / date / title / eventType / caseId / caseName / startTime / endTime / allDay。
+ * eventType 的取值只有 hearing / task / deadline_red / deadline_yellow /
+ * deadline_green / event，其中 deadline_red 是后端按 days_left<=3 算出来的
+ * （commands/calendar.rs:154）。所以"红"的唯一可信来源就是 eventType。
+ */
+const HARD_TRACK_LABELS = {
+  hearing: '庭审',
+  deadline_red: '紧急期限',
+  deadline_yellow: '期限',
+  deadline_green: '期限',
+  task: '任务',
+  event: '日程',
+}
+
 const hardScheduleItems = computed(() => {
   const events = calendarStore.events || []
-  
-  const targetDateStr = today
+  const targetEvents = events.filter(e => e.date === today.value)
 
-  const targetEvents = events.filter(e => e.date === targetDateStr || e.startDate === targetDateStr)
-
-  return targetEvents.map(e => ({
-    id: e.id,
-    time: e.allDay ? '全天' : e.startTime || e.time || '时间待定',
-    court: e.location || '',
-    title: e.title || e.name || '未命名日程',
-    track: e.track || ({ hearing: '庭审', deadline: '期限', deadline_red: '紧急期限', deadline_yellow: '期限', deadline_green: '期限', task: '任务', other: '日程', event: '日程' }[e.eventType || e.type] || '日程'),
-    judge: e.judge || '',
-    risk: e.priority === 'high' || e.priority === 'urgent',
-    timeRemaining: '今日排期'
-  }))
+  return targetEvents.map(e => {
+    const eventType = e.eventType || 'event'
+    return {
+      id: e.id,
+      date: e.date,
+      time: e.allDay ? '全天' : e.startTime || '时间待定',
+      title: e.title || '未命名日程',
+      track: HARD_TRACK_LABELS[eventType] || '日程',
+      caseName: e.caseName || '',
+      // 原来读 e.priority / e.location / e.judge / e.startDate / e.time / e.name /
+      // e.track——这些字段后端一个都不发，于是 risk 恒为 false（每行都画成
+      // amber 的"安全"点）、法院/法官那一行永远不渲染、time-sub 永远是常量字符串。
+      risk: eventType === 'deadline_red',
+    }
+  })
 })
 
 // ============================================================
 // 2. 今日承诺事项 (Today's Commitments)
 // ============================================================
-// 案件 id → 案件名 映射：任务只存 caseId，需要从已加载案件里解析真实案件名，
+// 案件 id → 案件名/案号 映射：任务只存 caseId，需要从已加载案件里解析真实案件名，
 // 避免在卡片上直接暴露原始 UUID。
 const caseNameMap = computed(() => {
   const map = new Map()
   for (const c of casesStore.cases || []) {
-    if (c.id && c.caseName) map.set(c.id, c.caseName)
+    if (c.id && c.caseName) map.set(c.id, c)
   }
   return map
 })
 
 function resolveCaseName(task) {
-  if (!task?.caseId) return task?.caseName || ''
-  // 降级链（审查 P1-4）：caseNameMap → task.caseName → '重点在办案件'。
+  if (!task?.caseId) return ''
+  // 降级链（审查 P1-4）：caseNameMap → '重点在办案件'。
   // 任务关联的案件可能不在已加载的首页 50 条内，此时 caseNameMap 未命中就返回空串
   // 会让卡片案件名整行消失（配合 v-if="c.caseName"），必须保留兜底。
-  return caseNameMap.value.get(task.caseId) || task.caseName || '重点在办案件'
+  // （中间原本还有一格 task.caseName，但 TaskDto 没有 caseName 字段，
+  //  那一格永远走不到，删掉以免误导后来人。）
+  return caseNameMap.value.get(task.caseId)?.caseName || '重点在办案件'
 }
 
+/** 任务的到期日：dueDate 与 deadline 是同一语义的两个名字，只读一个会漏 */
+function taskDueDate(task) {
+  return task?.dueDate || task?.deadline || null
+}
+
+/**
+ * 今日承诺。
+ *
+ * 原来是自己写 `t.startBucket === 'today' || t.dueDate === today`，和 store 的
+ * `todayTasks`（tasksForPerspective 'today'，modules/tasks/utils/taskFilter.ts:73）
+ * 已经漂移：漏掉 plannedStartDate 已到的任务、漏掉 deadline 列、
+ * 并且把任务页"今日专注"刻意藏起来的推迟任务（deferUntil > today）又显示出来。
+ * 首页因此和任务页的"今日"tab 各说各话。直接用 store 的 getter，规则只有一份。
+ */
 const todayCommitments = computed(() => {
-  const list = tasksStore.pendingTasks.filter(t => t.startBucket === 'today' || t.dueDate === today)
-  return list.map(t => ({
-    id: t.id,
-    title: t.taskName,
-    caseName: resolveCaseName(t),
-    // Task 没有 category 字段（审查 N10）：案件/个人只按是否关联案件划分
-    category: t.caseId ? '案件' : '个人',
-    overdue: t.dueDate && t.dueDate < today,
-    completed: Boolean(t.completed),
-    task: t,
-  }))
+  return tasksStore.todayTasks.map(t => {
+    const due = taskDueDate(t)
+    return {
+      id: t.id,
+      title: t.taskName,
+      caseName: resolveCaseName(t),
+      // Task 没有 category 字段（审查 N10）：案件/个人只按是否关联案件划分
+      category: t.caseId ? '案件' : '个人',
+      overdue: !!due && due < today.value,
+      estimated: t.estimatedMinutes != null,
+      task: t,
+    }
+  })
 })
 
-async function toggleCommitment(item) {
+/** 承诺事项的勾选态。todayCommitments 的元素来自 task，completed === 1 即已完成。
+ *  显式绑定而不是让浏览器自己翻 DOM，失败时勾会自动回到未完成。 */
+function isCommitmentDone(item) {
+  return item?.task?.completed === 1 || item?.task?.completed === true
+}
+
+async function toggleCommitment(item, event) {
   if (pendingCompletions.value.has(item.id)) return
   pendingCompletions.value.add(item.id)
   try {
     const result = await tasksStore.toggleTask(item.id)
-    if (!result.ok) ElMessage.error(result.error || '更新任务失败')
+    if (!result.ok) {
+      ElMessage.error(result.error || '更新任务失败')
+      // 浏览器在 click 时已经把 DOM 的 checked 翻过来了，而失败后
+      // 任务状态没变 —— :checked 的两个 vnode 都是 false，Vue 的 patcher
+      // 在 prev === next 时**不会重写 DOM prop**。不在这里显式复位的话：
+      //   1. 勾永远留在一个还没完成的任务旁，而错误 toast 三秒后就消失；
+      //   2. 这一行的 :key 是 c.id，todayCommitments 之后按 todayIndex 重排时
+      //      Vue 会搬动同一个 DOM 节点 —— 那个假勾跟着跑到**另一个任务**头上。
+      // 这就是为什么光加 :checked 绑定还不够。
+      if (event?.target) event.target.checked = isCommitmentDone(item)
+    }
   }
   finally { pendingCompletions.value.delete(item.id) }
 }
@@ -331,11 +525,15 @@ const waitlistItems = computed(() => {
     id: t.id,
     title: t.taskName,
     elapsedText: followUpLabel(t.followUpDate),
-    overdue: t.followUpDate && t.followUpDate < today,
+    overdue: t.followUpDate && t.followUpDate < today.value,
     submittedText: t.waitingFor || '等待反馈',
-    expectedText: t.followUpDate ? `跟进日 ${t.followUpDate}` : '未设置跟进日',
+    expectedText: t.followUpDate ? `跟进日 ${shortDate(t.followUpDate)}` : '未设置跟进日',
   }))
 })
+
+/** 等待跟进的总数（徽章用它，不是 slice 后的 4） */
+const waitlistTotal = computed(() => tasksStore.waitingTasks.length || 0)
+
 function followUpLabel(date) {
   const days = daysUntil(date)
   if (days == null) return '待跟进'
@@ -343,20 +541,27 @@ function followUpLabel(date) {
   return days === 0 ? '今日跟进' : `${days} 天后跟进`
 }
 
+/** YYYY-MM-DD → M月D日；解析不出来就原样返回，不要印一个 Invalid Date */
+function shortDate(iso) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ''))
+  if (!match) return String(iso || '')
+  return `${Number(match[2])}月${Number(match[3])}日`
+}
+
 // ============================================================
 // 4. 精力负荷与容量 (Energy & Capacity)
 // ============================================================
-const totalEstimatedMinutes = computed(() => {
-  const todayTasksList = tasksStore.pendingTasks.filter(t => t.startBucket === 'today' || t.dueDate === today)
-  return todayTasksList.reduce((sum, t) => sum + Math.max(0, t.estimatedMinutes || 0), 0)
-})
+// 与今日承诺同一份列表（store 的 today 透视），否则"预估负荷"和上面列出来的
+// 不是同一批任务。
+const totalEstimatedMinutes = computed(() =>
+  todayCommitments.value.reduce((sum, c) => sum + Math.max(0, c.task.estimatedMinutes || 0), 0)
+)
 
-const committedHours = computed(() => {
-  const hours = (totalEstimatedMinutes.value / 60).toFixed(1)
-  return hours
-})
+const committedHours = computed(() => (totalEstimatedMinutes.value / 60).toFixed(1))
 
-const unestimatedCount = computed(() => todayCommitments.value.filter(c => !c.task.estimatedMinutes).length)
+// 原来是 `!c.task.estimatedMinutes`，把"预估 0 分钟"也算成未填写，
+// 于是刻意填了 0 的任务会让这条提示一直虚报。
+const unestimatedCount = computed(() => todayCommitments.value.filter(c => c.task.estimatedMinutes == null).length)
 const totalCapacityHours = computed(() => Math.max(0, profileStore.work_hours.end_hour - profileStore.work_hours.start_hour))
 const capacityPercent = computed(() => {
   if (!totalCapacityHours.value) return 0
@@ -372,38 +577,70 @@ const freeSpaceHours = computed(() => {
 // 5. 红线与统计指标
 // ============================================================
 const redlineItems = computed(() => {
-    return tasksStore.pendingTasks
-      .filter(t => t.dueDate && (t.dueDate === today || t.dueDate < today))
-      .map(t => ({
-        id: t.id,
-        title: t.taskName,
-        caseTitle: resolveCaseName(t) || '重点案件',
-        timeText: t.dueDate < today ? '已逾期' : '今日到期',
+    return todayCommitments.value
+      .filter(c => c.overdue || taskDueDate(c.task) === today.value)
+      .map(c => ({
+        id: c.id,
+        title: c.title,
+        caseTitle: c.caseName || '重点案件',
+        timeText: c.overdue ? '已逾期' : '今日到期',
       }))
 })
 
-const waitingCount = computed(() => tasksStore.waitingTasks.length || 0)
+const waitingCount = computed(() => waitlistTotal.value)
 const expiringCount = computed(() => redlineItems.value.length || 0)
 const hardCount = computed(() => hardScheduleItems.value.length || 0)
 
 const completedTasksCount = computed(() => tasksStore.tasks.filter(t => t.completed === 1).length)
-const totalCases = computed(() => casesStore.cases?.length || 0)
+// 原来是 casesStore.cases.length，那是第 1 页（perPage 50）的长度。
+// 案件数超过 50 的所，早报/周报和导出的 PNG 里"总案件"永远显示 04，
+// 而同一张卡片上的等待数、完成数都是精确值——错的那个反而最显眼。
+//
+// 第二版改成 casesStore.total，修掉了 04，却引入一个更难看的问题：
+// casesStore.total 是后端 count_sql 的结果，而那条 SQL 是**按 this.filter 现拼的**
+// （src/stores/cases.ts:137-164），CaseListView 又会就地改这个 filter
+// （:836 ?track=、:885 search、:983 setFilter），且从不重置。
+// 于是「看板点轨道柱 → 案件列表（已筛选）→ 回首页」这条路一走，
+// 早报/周报的总案件显示的是**筛选后的条数**；caseNameMap 也只剩筛选出来的那一页，
+// resolveCaseName() 把大多数任务卡片降级成"重点在办案件"。
+// 一份能导出 PNG 的报告印着错的所内案件总数。
+//
+// 现在首页自己拉一次不带任何筛选的 case_stats（后端就是一条
+// `SELECT COUNT(*) FROM cases`，commands/cases.rs:292），与共享 store 的 filter
+// 彻底脱钩。失败时回落到 store 的值并让横幅说话，不假装是 0。
+const casesTotal = ref(null)
+const casesTotalError = ref('')
+async function loadCasesTotal() {
+  try {
+    const result = await casyContext.cases.stats()
+    if (result.ok && result.data && typeof result.data.total === 'number') {
+      casesTotal.value = result.data.total
+      casesTotalError.value = ''
+    } else casesTotalError.value = result.error || '案件总数读取失败'
+  } catch (error) {
+    casesTotalError.value = String(error) || '案件总数读取失败'
+  }
+}
+const totalCases = computed(() => (
+  casesTotal.value != null ? casesTotal.value : (casesStore.total || casesStore.cases?.length || 0)
+))
 
 // 动态智能建议（基于真实任务、绝限与日历数据聚合）
 const dynamicRecommendations = computed(() => {
   const recs = []
-  const urgentTasks = tasksStore.pendingTasks.filter(t => t.dueDate && (t.dueDate <= today || t.priority === 'urgent_important'))
+  const urgentTasks = todayCommitments.value.filter(c => c.overdue || c.task.priority === 'urgent_important')
   if (urgentTasks.length > 0) {
-    const t = urgentTasks[0]
+    const c = urgentTasks[0]
+    const t = c.task
     recs.push({
       id: `rec-urgent-${t.id}`,
-      text: `检测到任务<strong>「${t.taskName}」</strong>（${resolveCaseName(t) || '重点专案'}）需要处理，建议优先安排推进。`,
+      text: `检测到任务<strong>「${t.taskName}」</strong>（${c.caseName || '重点专案'}）需要处理，建议优先安排推进。`,
       actionLabel: '前往办理',
       targetTask: t,
     })
   }
 
-  const waitingOverdue = tasksStore.waitingTasks.filter(t => t.followUpDate && t.followUpDate <= today)
+  const waitingOverdue = tasksStore.waitingTasks.filter(t => t.followUpDate && t.followUpDate <= today.value)
   if (waitingOverdue.length > 0) {
     const w = waitingOverdue[0]
     recs.push({
@@ -418,7 +655,7 @@ const dynamicRecommendations = computed(() => {
     const h = hardScheduleItems.value[0]
     recs.push({
       id: `rec-hearing-${h.id}`,
-      text: `排期提醒：<strong>「${h.title}」</strong>（${h.time} · ${h.court}），建议核对出庭卷宗。`,
+      text: `排期提醒：<strong>「${h.title}」</strong>（${h.time}${h.caseName ? ` · ${h.caseName}` : ''}），建议核对出庭卷宗。`,
       actionLabel: '查看日历',
       targetTask: null,
     })
@@ -443,28 +680,105 @@ const safeRecommendations = computed(() =>
 )
 
 // AI 自我进化反馈记录
+/**
+ * 采纳/忽略一条智能建议。
+ *
+ * 原来是先跳转再记录：record_decision 失败时用户已经被带到新页面，
+ * 那条错误 toast 落在完全不相干的视图上，而且建议其实没被记下来。
+ * 改成先落库再跳转——一次本地 SQLite 写入，代价可以忽略，
+ * 换来"失败就停在原地并且说清楚"。
+ */
 async function handleRecAction(rec, decision) {
+  let decisionRes
+  try {
+    decisionRes = await casyContext.ai.recordDecision({
+      entityType: 'recommendation',
+      entityId: rec.id,
+      decisionType: 'recommend_today',
+      decision: decision,
+    })
+  } catch (e) {
+    // recordDecision 正常走 tauriCallSafe 不抛；抛的是 casyContext.ai 解析失败
+    // （插件 Proxy 返回 undefined → TypeError）。修前整段没有任何 try：
+    // 异常直接变成 unhandled rejection，"采纳/忽略"两个按钮点了毫无反应，
+    // 也没有 toast——而它们是首页智能建议唯一的出口。
+    return ElMessage.error(e instanceof Error && e.message ? e.message : '记录决策失败')
+  }
+  // 后端记录失败时不再虚假提示已采纳/已忽略，也不跳转
+  if (!decisionRes.ok) return ElMessage.error(decisionRes.error || '记录决策失败')
+
   if (decision === 'accept') {
     if (rec.targetTask) {
       openNextActionMatter(rec.targetTask)
     } else if (rec.id.includes('hearing')) {
-      router.push('/calendar')
+      go({ path: '/calendar', query: { date: today.value } })
     } else {
-      router.push('/knowledge')
+      go('/knowledge')
     }
   }
-  const decisionRes = await casyContext.ai.recordDecision({
-    entityType: 'recommendation',
-    entityId: rec.id,
-    decisionType: 'recommend_today',
-    decision: decision,
-  })
-  // 后端记录失败时不再虚假提示已采纳/已忽略
-  if (!decisionRes.ok) return ElMessage.error(decisionRes.error || '记录决策失败')
   ElMessage.success(decision === 'accept' ? '已采纳建议' : '已忽略该建议')
 }
-onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], async () => {
-  await Promise.all([tasksStore.loadTasks(), casesStore.loadDashboard(), casesStore.loadCases(), inboxStore.loadItems(), calendarStore.loadEvents(new Date().getFullYear(), new Date().getMonth() + 1)])
+// 首页不展示任何收件箱数据，因此不再拉 inbox store：
+// 之前每次进首页（以及每次 inbox 变更事件）都会白发一次 list_inbox_items，
+// 结果没有任何地方读，失败也被 store 吞掉——纯粹的 IPC + SQLite 浪费。
+// 收件箱的入口在 /inbox，那里自己会加载。
+
+/** 整页手动刷新。原来只有任务失败时那一处 alert 里有"重试"，
+ *  注释里写的"上面的刷新入口"其实不存在（Refresh 图标 import 了却从没用过）——
+ *  用户在任何加载失败之外都没有办法主动重拉首页。 */
+const refreshing = ref(false)
+async function refreshHome() {
+  if (refreshing.value) return
+  refreshing.value = true
+  try {
+    await Promise.all([
+      tasksStore.loadTasks(),
+      casesStore.loadDashboard(),
+      casesStore.loadCases(),
+      calendarStore.loadEvents(new Date().getFullYear(), new Date().getMonth() + 1),
+      loadDeadlineWarnings(),
+      loadBrief(),
+      // 修前漏了 loadCasesTotal：刷新按钮永远不动"总案件"，
+      // 而这一格正是被 CaseListView 筛选污染的那一个。
+      loadCasesTotal(),
+    ])
+    // 修前只查三项（tasks / calendar / brief）。期限预警失败、案件列表失败、
+    // 周报失败、案件总数失败时，这一句仍然弹绿色的"首页已刷新"，
+    // 而同一块屏幕上还挂着一条 DegradedBanner —— toast 和横幅自相矛盾。
+    // 现在把首页真正渲染的每一路都算进去，有一个没成就不说成功。
+    const failed = [
+      tasksStore.listError && '任务',
+      calendarStore.eventsError && '日历',
+      briefError && '今日早报',
+      deadlineWarningError && '期限预警',
+      casesTotalError && '案件总数',
+      casesStore.listError && '案件列表',
+      weeklyBriefError && '本周复盘',
+    ].filter(Boolean)
+    if (failed.length === 0) ElMessage.success('首页已刷新')
+    else ElMessage.warning(`首页已刷新，但${failed.join('、')}未能更新`)
+  } finally {
+    refreshing.value = false
+  }
+}
+
+onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar'], async () => {
+  await Promise.all([
+    tasksStore.loadTasks(),
+    casesStore.loadDashboard(),
+    casesStore.loadCases(),
+    calendarStore.loadEvents(new Date().getFullYear(), new Date().getMonth() + 1),
+    // 期限预警必须一起刷新：它原先只在 onMounted 跑一次，于是勾掉一个待办之后
+    // 页面上其他砖块 80ms 内就变了，这块风险计数还停在挂载时的快照——
+    // 同一块屏幕上两个数字互相矛盾。
+    loadDeadlineWarnings(),
+    loadCasesTotal(),
+  ])
+  // 早报的**正文**仍按日期失效（不每勾一次就重新生成一份 LLM 报告），
+  // 但数据变过就要把 briefStale 点亮：模态框上的指标是实时的，
+  // 不标记的话用户会看到同一份报告里两个互相矛盾的数字。
+  if (brief.value?.periodStart !== today.value) await loadBrief()
+  else if (brief.value) briefStale.value = true
 }))
 </script>
 
@@ -478,6 +792,17 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
       </div>
 
       <div class="header-actions-group ui-row">
+        <!-- 手动刷新：加载失败之外，用户也该有办法主动重拉首页 -->
+        <button
+          class="btn-report-trigger sub ui-row"
+          title="重新加载首页数据"
+          :disabled="refreshing"
+          @click="refreshHome"
+        >
+          <el-icon :size="16" :class="{ 'is-spinning': refreshing }"><Refresh /></el-icon>
+          <span>{{ refreshing ? '刷新中' : '刷新' }}</span>
+        </button>
+
         <!-- 今日早报按钮 -->
         <button
           class="btn-report-trigger ui-row"
@@ -502,7 +827,7 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
         <button
           class="btn-report-trigger sub ui-row"
           title="前往排期日历"
-          @click="router.push('/calendar')"
+          @click="go('/calendar')"
         >
           <el-icon :size="16"><Calendar /></el-icon>
           <span>{{ t('home.calendar_shortcut') }}</span>
@@ -521,29 +846,73 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
       @retry="loadBrief"
     />
 
+    <!-- 期限预警读失败必须说出来：这个计数为 0 的含义是"今天没有紧急法定期限"，
+         而读失败时它同样是 0、同样不上高亮——用户读到的是"我没风险"，
+         事实是"没查成"。这是全页面最不能静默的一块砖。 -->
+    <DegradedBanner
+      v-if="deadlineWarningError"
+      title="期限预警读取失败"
+      :reason="deadlineWarningError"
+      feature="home-deadline-warnings"
+      :dismissible="false"
+      :retryable="true"
+      alternative="上面的计数可能是 0，请前往「日历 · 预测」视图核对真实期限"
+      @retry="loadDeadlineWarnings"
+    />
+
+    <!-- 案件总数读失败必须说出来。修前 casesStore.listError / statsError
+         在首页**一处都没读**：list_cases 一失败，casesStore.total 停在 0，
+         早报里印着"总案件 0"——而这个 0 的含义是"没查成"，不是"没有案件"。
+         早报/周报都能导出 PNG，一个假的 0 会跟着报告一起发出去。 -->
+    <DegradedBanner
+      v-if="casesTotalError"
+      title="案件总数读取失败"
+      :reason="casesTotalError"
+      feature="home-cases-total"
+      :dismissible="false"
+      :retryable="true"
+      alternative="报告中的「总案件」可能不准确，请以案件列表页为准"
+      @retry="loadCasesTotal"
+    />
+
+    <DegradedBanner
+      v-if="weeklyBriefError"
+      title="本周复盘读取失败"
+      :reason="weeklyBriefError"
+      feature="home-weekly-brief"
+      :dismissible="false"
+      :retryable="true"
+      alternative="周报弹窗打开后可能为空，可重试"
+      @retry="loadWeekly"
+    />
+
     <nav class="today-summary ui-grid" aria-label="今日事项概览">
-      <button class="summary-item ui-row" @click="router.push('/calendar')">
+      <button class="summary-item ui-row" @click="go('/calendar')">
         <span class="summary-icon"><el-icon><Calendar /></el-icon></span>
         <span class="summary-copy"><span class="summary-label">今日日程</span><span class="summary-hint">查看时间安排</span></span>
-        <strong class="summary-value">{{ hardCount }}</strong>
+        <strong class="summary-value">{{ booting ? '—' : hardCount }}</strong>
         <el-icon class="summary-arrow"><ArrowRight /></el-icon>
       </button>
-      <button class="summary-item ui-row" :class="{ 'has-urgent': expiringCount > 0 }" @click="router.push({ name: 'tasks', query: { tab: 'all', metric: 'dueOrOverdue' } })">
+      <button class="summary-item ui-row" :class="{ 'has-urgent': expiringCount > 0 }" @click="go({ name: 'tasks', query: { tab: 'all', metric: 'dueOrOverdue' } })">
         <span class="summary-icon"><el-icon><Finished /></el-icon></span>
         <span class="summary-copy"><span class="summary-label">到期与逾期</span><span class="summary-hint">优先处理截止事项</span></span>
-        <strong class="summary-value">{{ expiringCount }}</strong>
+        <strong class="summary-value">{{ booting ? '—' : expiringCount }}</strong>
         <el-icon class="summary-arrow"><ArrowRight /></el-icon>
       </button>
-      <button class="summary-item ui-row" @click="router.push({ name: 'tasks', query: { tab: 'waiting' } })">
+      <button class="summary-item ui-row" @click="go({ name: 'tasks', query: { tab: 'waiting' } })">
         <span class="summary-icon"><el-icon><Waiting /></el-icon></span>
         <span class="summary-copy"><span class="summary-label">等待跟进</span><span class="summary-hint">核实回复与进展</span></span>
-        <strong class="summary-value">{{ waitingCount }}</strong>
+        <strong class="summary-value">{{ booting ? '—' : waitingCount }}</strong>
         <el-icon class="summary-arrow"><ArrowRight /></el-icon>
       </button>
-      <button class="summary-item ui-row" :class="{ 'has-urgent': urgentDeadlineCount > 0 }" @click="router.push({ path: '/calendar', query: { view: 'forecast' } })">
+      <button
+        class="summary-item ui-row"
+        :class="{ 'has-urgent': criticalDeadlineCount > 0 }"
+        @click="go({ path: '/calendar', query: { view: 'forecast' } })"
+      >
         <span class="summary-icon"><el-icon><AlarmClock /></el-icon></span>
-        <span class="summary-copy"><span class="summary-label">期限预警</span><span class="summary-hint">R1/R2 法定期限</span></span>
-        <strong class="summary-value">{{ urgentDeadlineCount }}</strong>
+        <span class="summary-copy"><span class="summary-label">期限预警</span><span class="summary-hint">{{ criticalDeadlineCount ? '有期限今天到期或已逾期' : 'R1–R4 法定期限' }}</span></span>
+        <strong class="summary-value">{{ booting ? '—' : urgentDeadlineCount }}</strong>
         <el-icon class="summary-arrow"><ArrowRight /></el-icon>
       </button>
     </nav>
@@ -562,43 +931,54 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
             <span class="count-badge">{{ t('home.hard_schedule_count', { count: hardScheduleItems.length }) }}</span>
           </div>
 
-          <div v-if="hardScheduleItems.length" class="hard-schedule-card-list ui-col">
-            <div
-              v-for="item in hardScheduleItems"
-              :key="item.id"
-              class="hard-schedule-row group ui-row"
-            >
-              <div class="time-col ui-col">
-                <span class="time-text">{{ item.time }}</span>
-                <span class="time-sub" :class="{ 'text-risk': item.risk }">
-                  {{ item.timeRemaining || item.court }}
-                </span>
-              </div>
-
-              <div class="info-col ui-col">
-                <div class="title-line ui-row">
-                  <span v-if="item.risk" class="dot-indicator risk"></span>
-                  <span v-else class="dot-indicator safe"></span>
-                  <strong class="matter-title">{{ item.title }}</strong>
+          <UiDataState
+            :loading="booting || calendarStore.loading"
+            :error="calendarStore.eventsError"
+            :count="hardScheduleItems.length"
+            empty-title="今日暂无日程"
+            empty-description="这里只列今天的庭审、任务和法定期限；更远的排期去日历看"
+            action-text="查看日历"
+            @retry="refreshHome"
+            @create="go('/calendar')"
+          >
+            <div class="hard-schedule-card-list ui-col">
+              <div
+                v-for="item in hardScheduleItems"
+                :key="item.id"
+                class="hard-schedule-row group ui-row"
+              >
+                <div class="time-col ui-col">
+                  <span class="time-text">{{ item.time }}</span>
+                  <span class="time-sub" :class="{ 'text-risk': item.risk }">
+                    {{ item.risk ? '紧急期限' : item.caseName || '今日排期' }}
+                  </span>
                 </div>
-                <div class="meta-line ui-row">
-                  <span class="track-tag">{{ item.track }}</span>
-                  <span v-if="item.court || item.judge" class="judge-text">{{ [item.court, item.judge].filter(Boolean).join(' · ') }}</span>
-                </div>
-              </div>
 
-              <div class="action-col">
-                <button
-                  class="btn-icon-jump"
-                  title="查看详情"
-                  @click="router.push('/calendar')"
-                >
-                  <el-icon><ArrowRight /></el-icon>
-                </button>
+                <div class="info-col ui-col">
+                  <div class="title-line ui-row">
+                    <span v-if="item.risk" class="dot-indicator risk"></span>
+                    <span v-else class="dot-indicator safe"></span>
+                    <strong class="matter-title">{{ item.title }}</strong>
+                  </div>
+                  <div class="meta-line ui-row">
+                    <span class="track-tag">{{ item.track }}</span>
+                    <span v-if="item.caseName" class="judge-text">{{ item.caseName }}</span>
+                  </div>
+                </div>
+
+                <div class="action-col">
+                  <button
+                    class="btn-icon-jump"
+                    title="查看详情"
+                    :aria-label="`在日历中查看 ${item.title}`"
+                    @click="go({ path: '/calendar', query: { date: item.date } })"
+                  >
+                    <el-icon><ArrowRight /></el-icon>
+                  </button>
+                </div>
               </div>
             </div>
-          </div>
-          <p v-if="!hardScheduleItems.length" class="section-empty ui-row ui-row--between ui-row--wrap"><EmptyState type="custom" :icon="Calendar" compact title="今日暂无日程" action-text="查看日历" @action="router.push('/calendar')" /></p>
+          </UiDataState>
         </section>
 
         <!-- 2. Today's Commitments (今日承诺 / 待办事项) -->
@@ -608,37 +988,61 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
               <el-icon class="icon-primary"><Finished /></el-icon>
               <h2 class="sec-heading">{{ t('home.today_commitments') }}</h2>
             </div>
-            <span class="count-badge">{{ t('home.commitments_unresolved', { count: todayCommitments.filter(c => !c.completed).length }) }}</span>
+            <span class="count-badge">{{ t('home.commitments_unresolved', { count: todayCommitments.length }) }}</span>
           </div>
 
-          <div v-if="todayCommitments.length" class="commitments-list ui-col">
-            <div
-              v-for="c in todayCommitments"
-              :key="c.id"
-              class="commitment-item ui-row"
-              :class="{ 'is-completed': c.completed, 'is-overdue': c.overdue && !c.completed }"
-            >
-              <input
-                type="checkbox"
-                class="custom-chk"
-                :checked="c.completed"
-                :aria-label="`完成任务：${c.title}`"
-                :disabled="pendingCompletions.has(c.id)"
-                @click.stop="toggleCommitment(c)"
-              />
-              <div class="commitment-info ui-col">
-                <div class="commitment-title-row ui-row">
-                  <button type="button" class="c-title task-open" @click="openNextActionMatter(c.task)">{{ c.title }}</button>
-                  <span v-if="c.overdue && !c.completed" class="badge-overdue">已逾期</span>
+          <!-- 任务列表加载失败必须说出来。store 的 loadTasks 原来把 result.ok=false
+               整个吞掉，于是这里的所有区块（今日承诺 / 等待跟进 / 紧急到期）
+               会和"真的没有任务"渲染成同一副样子——后端一抖，用户读到的
+               是"我今天没事做"，而不是"任务没加载出来"。
+               不自动重试：observeChanges 会在下一次 task 事件时再拉，
+               而用户也可以直接用上面的刷新入口。 -->
+          <UiDataState
+            :loading="booting || tasksStore.loading"
+            :error="tasksStore.listError"
+            :count="todayCommitments.length"
+            empty-title="今日承诺事项已清空"
+            empty-description="今天没有到期的任务；把别的事情排进来，或去任务列表看看全部安排"
+            action-text="查看全部任务"
+            @retry="refreshHome"
+            @create="go({ name: 'tasks', query: { tab: 'all' } })"
+          >
+            <div class="commitments-list ui-col">
+              <div
+                v-for="c in todayCommitments"
+                :key="c.id"
+                class="commitment-item ui-row"
+                :class="{ 'is-overdue': c.overdue }"
+              >
+                <!-- :checked 必须显式绑到任务真实状态上。
+                     修前这个 input 没有任何 checked 绑定：浏览器点一下就自己翻了
+                     DOM 的 checked 属性，而 Vue 的 patcher 在两个 vnode 里都找不到
+                     checked 时**根本不会去碰它**。于是 toggleTask 失败时，
+                     ElMessage.error 三秒后消失，勾却永远留在一个还没完成的任务旁。
+                     更糟的是这一行的 :key 是 c.id，todayCommitments 之后按
+                     todayIndex 重排时 Vue 会搬动同一个 DOM 节点——
+                     那个假勾就跟着跑到**另一个任务**头上。 -->
+                <input
+                  type="checkbox"
+                  class="custom-chk"
+                  :checked="isCommitmentDone(c)"
+                  :aria-label="`完成任务：${c.title}`"
+                  :disabled="pendingCompletions.has(c.id)"
+                  @click.stop="toggleCommitment(c, $event)"
+                />
+                <div class="commitment-info ui-col">
+                  <div class="commitment-title-row ui-row">
+                    <button type="button" class="c-title task-open" @click="openNextActionMatter(c.task)">{{ c.title }}</button>
+                    <span v-if="c.overdue" class="badge-overdue">已逾期</span>
+                  </div>
+                  <span v-if="c.caseName" class="c-case">{{ c.caseName }}</span>
                 </div>
-                <span v-if="c.caseName" class="c-case">{{ c.caseName }}</span>
+                <span class="c-category-chip" :class="c.category.toLowerCase()">
+                  {{ c.category }}
+                </span>
               </div>
-              <span class="c-category-chip" :class="c.category.toLowerCase()">
-                {{ c.category }}
-              </span>
             </div>
-          </div>
-          <p v-if="!todayCommitments.length" class="section-empty ui-row ui-row--between ui-row--wrap">今日承诺事项已清空<button class="ui-row" @click="router.push({ name: 'tasks', query: { tab: 'all' } })">查看全部任务 <el-icon><ArrowRight /></el-icon></button></p>
+          </UiDataState>
         </section>
 
         <!-- 3. Waitlist (等待跟进 / 外部回执) -->
@@ -648,35 +1052,66 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
               <el-icon class="icon-discovery"><Waiting /></el-icon>
               <h2 class="sec-heading">{{ t('home.waitlist') }}</h2>
             </div>
-            <span class="count-badge">{{ t('home.waitlist_count', { count: waitlistItems.length }) }}</span>
+            <span class="count-badge">{{ t('home.waitlist_count', { count: waitlistTotal }) }}</span>
           </div>
 
-          <div class="waitlist-grid ui-grid">
-            <button type="button"
-              v-for="w in waitlistItems"
-              :key="w.id"
-              class="waitlist-card ui-col"
-              @click="router.push({ name: 'tasks', query: { edit: w.id } })"
-            >
-              <div class="wl-left-accent"></div>
-              <div class="wl-content ui-col">
-                <div class="wl-head ui-row ui-row--top ui-row--between">
-                  <strong class="wl-title">{{ w.title }}</strong>
-                  <span class="wl-elapsed" :class="{ 'text-risk': w.overdue }">{{ w.elapsedText }}</span>
+          <UiDataState
+            :loading="booting || tasksStore.loading"
+            :error="tasksStore.listError"
+            :count="waitlistItems.length"
+            empty-title="暂无等待跟进事项"
+            empty-description="在任务列表里把事项标记为「等待」，对方反馈到期后会自动回到这里"
+            action-text="前往任务列表"
+            @retry="refreshHome"
+            @create="go({ name: 'tasks', query: { tab: 'waiting' } })"
+          >
+            <div class="waitlist-grid ui-grid">
+              <button type="button"
+                v-for="w in waitlistItems"
+                :key="w.id"
+                class="waitlist-card ui-col"
+                @click="go({ name: 'tasks', query: { edit: w.id } })"
+              >
+                <div class="wl-left-accent"></div>
+                <div class="wl-content ui-col">
+                  <div class="wl-head ui-row ui-row--top ui-row--between">
+                    <strong class="wl-title">{{ w.title }}</strong>
+                    <span class="wl-elapsed" :class="{ 'text-risk': w.overdue }">{{ w.elapsedText }}</span>
+                  </div>
+                  <div class="wl-foot ui-row ui-row--between">
+                    <span>{{ w.submittedText }}</span>
+                    <span>{{ w.expectedText }}</span>
+                  </div>
                 </div>
-                <div class="wl-foot ui-row ui-row--between">
-                  <span>{{ w.submittedText }}</span>
-                  <span>{{ w.expectedText }}</span>
-                </div>
-              </div>
-            </button>
-          </div>
-          <p v-if="!waitlistItems.length" class="section-empty ui-row ui-row--between ui-row--wrap"><EmptyState type="custom" compact hide-action title="暂无等待跟进事项" /></p>
+              </button>
+            </div>
+            <p v-if="waitlistTotal > waitlistItems.length" class="section-more">
+              还有 {{ waitlistTotal - waitlistItems.length }} 项在等待，去任务列表看全部
+            </p>
+          </UiDataState>
         </section>
       </div>
 
       <!-- ── 右侧 4 栏：重点聚焦、智能建议与精力容量 ── -->
       <div class="side-column-right ui-col">
+        <!-- 任务列表读失败时，右栏三块砖必须一起说"没读到"。
+             修前它们各自渲染空态：「暂无可立即执行的任务」、
+             「当前暂无紧急到期任务，各项诉讼事项平稳进行中」、
+             「0.0 / 9h · 0% 负荷 · 9.0h 弹性余量」。
+             用户读到的是一个**清闲、零风险的一天**，而事实是任务根本没读出来。
+             智能建议那句尤其糟：它主动断言"各项诉讼事项平稳进行中"。
+             左侧主区本来就有 tasksStore.listError 的 UiDataState，右栏却自说自话。 -->
+        <DegradedBanner
+          v-if="tasksStore.listError"
+          title="任务数据读取失败"
+          :reason="tasksStore.listError"
+          feature="home-right-column"
+          :dismissible="false"
+          :retryable="true"
+          alternative="右侧的下一步行动 / 智能建议 / 精力负荷都停在空值，不是真实状态"
+          @retry="refreshHome"
+        />
+
         <!-- 1. Focused Next Action 卡片 (高对比度深蓝) -->
         <div class="next-action-card ui-col">
           <div class="na-header ui-row ui-row--between">
@@ -733,7 +1168,14 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
             <span class="cap-metric-val">{{ committedHours }} / {{ totalCapacityHours }}h</span>
           </div>
 
-          <div class="cap-bar-track">
+          <div
+            class="cap-bar-track"
+            role="progressbar"
+            :aria-label="`今日任务预估负荷 ${capacityPercent}%`"
+            :aria-valuenow="capacityPercent"
+            aria-valuemin="0"
+            :aria-valuemax="Math.max(100, capacityPercent)"
+          >
             <div
               class="cap-bar-fill"
               :style="{ width: `${Math.min(100, capacityPercent)}%` }"
@@ -741,6 +1183,11 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
             ></div>
           </div>
           <p v-if="unestimatedCount" class="estimate-note">{{ unestimatedCount }} 项任务未填写预估时长</p>
+          <!-- 画像读失败时 work_hours 退化成 9–18 默认值，负荷百分比是拿这个默认值算的。
+               不说明的话，一个理直气壮显示着的"62% 负荷"可能整条推导链的第一环就是假的。 -->
+          <p v-if="profileStore.loadError" class="estimate-note estimate-note--warn">
+            律师画像读取失败，工时按默认 9:00–18:00 计算
+          </p>
 
           <div class="cap-foot-info ui-row ui-row--between">
             <span class="cap-free">{{ t('home.capacity_free') }}<strong>{{ freeSpaceHours }}</strong></span>
@@ -757,6 +1204,7 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
       :style-variant="settingsStore.daily_brief_style || 'gazette'"
       :content="briefContent"
       :loading="briefLoading"
+      :stale="briefStale"
       :next-action="displayNextAction"
       :redlines="redlineItems"
       :hearings="hardScheduleItems"
@@ -770,12 +1218,18 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
       @regenerate="regenerateBrief"
     />
 
-    <!-- ═══ 弹出式周报模态框 ═══ -->
+    <!-- ═══ 弹出式周报模态框 ═══
+         原来这里既没有 :content 也没有 @regenerate：模态框是个空壳，
+         页脚那个"重新生成"按钮 emits 的 regenerate 事件没有任何监听器，
+         点下去什么都不会发生。现在接上 get_latest_weekly_summary /
+         generate_weekly_summary_cmd（后端一直有，只是前端没接）。 -->
     <BriefingModal
       v-model:visible="showWeeklyModal"
       type="weekly"
       :style-variant="settingsStore.weekly_report_style || 'dossier'"
       :date-range="weeklyDateRange"
+      :content="weeklyBriefContent"
+      :loading="weeklyBriefLoading"
       :next-action="displayNextAction"
       :redlines="redlineItems"
       :hearings="hardScheduleItems"
@@ -786,6 +1240,7 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
         completedCount: completedTasksCount,
         totalCases: totalCases,
       }"
+      @regenerate="regenerateWeeklyBrief"
     />
   </div>
 </template>
@@ -819,10 +1274,18 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
 }
 
 .today-date { margin: 0; color: var(--c-text-secondary); font-size: 13px; }
-.today-summary { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; background: var(--c-bg-card); border: 1px solid var(--c-border); border-radius: var(--c-radius-xl); }
+/* 修前写 repeat(3, ...)，而这块 nav 里有**四**块 .summary-item
+   （今日日程 / 到期与逾期 / 等待跟进 / 期限预警）。第 4 块被 grid 挤到
+   隐式第二行，又同时命中下面 `.summary-item + .summary-item` 的左分割线规则
+   —— 于是它左边缘多一道旁边什么都没有的竖线，左下角还是方的，
+   和卡片的 --c-radius-xl 对不上。任何大于 540px 的宽度下都是这个观感。
+   （@container max-width:540px 那一档只修了单列的情形。） */
+.today-summary { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0; background: var(--c-bg-card); border: 1px solid var(--c-border); border-radius: var(--c-radius-xl); }
 .summary-item { gap: 12px; padding: 18px 20px; text-align: left; border: 0; background: transparent; color: var(--c-text); cursor: pointer; min-width: 0; border-radius: var(--c-radius-xl); transition: background var(--motion-fast); }
 .summary-item + .summary-item { border-left: 1px solid var(--c-border-light); border-top-left-radius: 0; border-bottom-left-radius: 0; }
 .summary-item:hover { background: var(--c-bg-subtle); }
+.summary-item:active { background: var(--c-bg-selected); }
+.summary-item:focus-visible { outline: 2px solid var(--c-primary); outline-offset: -2px; }
 .summary-icon { display: grid; place-items: center; width: 36px; height: 36px; border-radius: var(--c-radius-lg); background: var(--c-primary-light); color: var(--c-primary); font-size: 18px; flex-shrink: 0; }
 .summary-copy { gap: 3px; }
 .summary-label { font-size: 13px; font-weight: 600; }
@@ -832,6 +1295,20 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
 .has-urgent .summary-icon { color: var(--c-danger); background: var(--c-danger-light); }
 .has-urgent .summary-value { color: var(--c-danger); }
 @container (max-width: 1000px) { .summary-item { padding: 16px 14px; gap: 10px; } .summary-hint, .summary-arrow { display: none; } }
+/* 两列中间档。改成 4 列之后必须有这一档：四块砖在 900px 左右的容器里会被压到
+   每格 200px 以下，28px 的数字加 36px 的图标就开始换行。
+   两列下 `.summary-item + .summary-item` 那道左分割线要重画——
+   第 3、4 块换到第二行，该要的是**上边线**而不是左边线，
+   且第 3 块回到卡片左下角，圆角必须还给它。 */
+@container (max-width: 900px) {
+  .today-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .summary-item:nth-child(3) {
+    border-left: 0;
+    border-top: 1px solid var(--c-border-light);
+    border-bottom-left-radius: var(--c-radius-xl);
+  }
+  .summary-item:nth-child(4) { border-top: 1px solid var(--c-border-light); }
+}
 @container (max-width: 540px) {
   .today-summary { grid-template-columns: minmax(0, 1fr); }
   .summary-item { padding: 12px 16px; }
@@ -853,9 +1330,15 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
   font-weight: 600;
   cursor: pointer;
   box-shadow: var(--shadow-sm);
-  transition: all var(--motion-fast);
+  transition:
+    border-color var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out),
+    background var(--motion-fast) var(--ease-out),
+    box-shadow var(--motion-fast) var(--ease-out);
 }
 
+.btn-report-trigger:active { background: var(--c-bg-selected); }
+.btn-report-trigger:focus-visible { outline: 2px solid var(--c-primary); outline-offset: 2px; }
 .btn-report-trigger:hover {
   border-color: var(--c-primary);
   color: var(--c-primary);
@@ -882,7 +1365,6 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
 .main-column-left { gap: 24px; }
 
 .section-block { gap: 12px; }
-
 .icon-primary { color: var(--c-primary); font-size: 18px; }
 .icon-discovery { color: var(--status-discovery); font-size: 18px; }
 
@@ -1001,9 +1483,13 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
   cursor: pointer;
   padding: 6px;
   border-radius: 4px;
-  transition: all var(--motion-fast);
+  transition:
+    background var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out);
 }
 
+.btn-icon-jump:active { background: var(--c-bg-selected); }
+.btn-icon-jump:focus-visible { outline: 2px solid var(--c-primary); outline-offset: 2px; border-radius: 4px; }
 .btn-icon-jump:hover {
   background: var(--c-bg-subtle);
   color: var(--c-primary);
@@ -1026,18 +1512,13 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
   border-bottom: 1px solid var(--c-border-light);
   border-radius: 0;
   box-shadow: none;
-  transition: all var(--motion-fast);
+  transition: background var(--motion-fast) var(--ease-out);
 }
 
 .commitment-item:last-child { border-bottom: 0; }
 .commitment-item:hover { background: var(--c-bg-subtle); }
 
 .commitment-item.is-overdue { box-shadow: inset 2px 0 0 var(--status-risk); }
-
-.commitment-item.is-completed .c-title {
-  text-decoration: line-through;
-  color: var(--slate-gray-light);
-}
 
 .custom-chk {
   width: 16px;
@@ -1155,10 +1636,18 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
 /* ── 右栏 (4 栏) ── */
 .side-column-right { gap: 20px; }
 
-/* 1. Next Action Card (深蓝高对比度) */
+/* 1. Next Action Card (深蓝高对比度)
+
+   修前这块卡片在三套暗色主题里是"看不见的字"：卡片底色写死 var(--c-primary)，
+   而 docket-dark 的 --c-primary 是 #8aafff（浅蓝）、solarized-dark 是 #2AA6D6、
+   dark 是 #6487D4 —— .na-title / .na-desc 却各自写死 color: #ffffff。
+   实测对比度：docket-dark 2.17:1、solarized-dark 2.79:1、dark 3.52:1，
+   全部低于 WCAG AA 的 4.5:1。同一张卡片上的 color: var(--c-primary-contrast)
+   反而是对的（8.39 / 6.13 / 5.04），只是子元素把它覆盖掉了。
+   现在整块卡片统一只认 --c-primary-contrast，8 套主题逐个有值。 */
 .next-action-card {
   background: var(--c-primary);
-  color: var(--c-primary-contrast, #ffffff);
+  color: var(--c-primary-contrast);
   border-radius: var(--c-radius-xl);
   padding: 20px;
   box-shadow: var(--shadow-md);
@@ -1176,7 +1665,10 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
 .na-code {
   font-family: var(--font-mono);
   font-size: 10.5px;
-  background: rgba(255, 255, 255, 0.15);
+  /* 修前 rgba(255,255,255,.15)：暗色主题下这块代码牌该翻成"墨色罩在浅蓝底上"，
+     白罩子只会把底色洗得更浅、和近黑的正文糊在一起。用对比色混出 15% 透明层，
+     两套方向都自动对。 */
+  background: color-mix(in srgb, var(--c-primary-contrast) 15%, transparent);
   padding: 1px 6px;
   border-radius: 4px;
 }
@@ -1186,7 +1678,7 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
   font-weight: 700;
   margin: 0;
   line-height: 1.4;
-  color: #ffffff;
+  color: var(--c-primary-contrast);
 }
 
 .na-desc {
@@ -1194,7 +1686,7 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
   line-height: 1.5;
   opacity: 0.85;
   margin: 0;
-  color: #ffffff;
+  color: var(--c-primary-contrast);
 }
 
 .na-actions {
@@ -1208,21 +1700,31 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
   justify-content: center;
   gap: 6px;
   padding: 8px 14px;
-  background: #ffffff;
+  /* 修前 background:#ffffff + color:var(--c-primary)：暗色主题下白底压 #8aafff
+     只有 2.17:1。改成"底色用对比色、文字用主色"，8 套主题都自动成立。 */
+  background: var(--c-primary-contrast);
   color: var(--c-primary);
   border: none;
   border-radius: var(--c-radius-md);
   font-size: 12px;
   font-weight: 700;
   cursor: pointer;
-  transition: all var(--motion-fast);
+  transition:
+    opacity var(--motion-fast) var(--ease-out),
+    transform var(--motion-fast) var(--ease-out),
+    box-shadow var(--motion-fast) var(--ease-out);
   box-shadow: var(--shadow-sm);
 }
 
 .btn-na-open:hover {
-  background: #f1f5f9;
+  /* 不用换背景色：透明度压在"对比色"上，浅色主题变灰、暗色主题变亮，方向都对 */
+  opacity: 0.88;
   transform: translateY(-1px);
 }
+
+.btn-na-open:active { opacity: 1; transform: translateY(0); }
+
+.btn-na-open:focus-visible { outline: 2px solid var(--c-primary-contrast); outline-offset: 2px; }
 
 /* 2. Smart Recommendations */
 .smart-recs-card {
@@ -1287,9 +1789,14 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
   border: 1px solid var(--c-border);
   background: var(--c-bg-card);
   cursor: pointer;
-  transition: all var(--motion-fast);
+  transition:
+    border-color var(--motion-fast) var(--ease-out),
+    background var(--motion-fast) var(--ease-out),
+    color var(--motion-fast) var(--ease-out);
 }
 
+.btn-rec-action:active { background: var(--c-bg-selected); }
+.btn-rec-action:focus-visible { outline: 2px solid var(--c-primary); outline-offset: 2px; }
 .btn-rec-action.accept {
   color: var(--c-primary);
   border-color: var(--c-primary);
@@ -1389,4 +1896,15 @@ onUnmounted(observeChanges(casyContext, ['task', 'case', 'calendar', 'inbox'], a
 .cap-free strong {
   color: var(--c-text);
 }
+
+/* ── 顶部刷新按钮 ── */
+.is-spinning { animation: home-spin 0.9s linear infinite; }
+@keyframes home-spin { to { transform: rotate(360deg); } }
+.btn-report-trigger:disabled { opacity: 0.6; cursor: progress; }
+
+/* ── 等待跟进："还有 N 项" 提示 ── */
+.section-more { margin: 10px 2px 0; font-size: 12px; color: var(--c-text-secondary); }
+
+/* 画像读失败时按默认工时计算的告警，比"未填写预估"更值得注意 */
+.estimate-note--warn { color: var(--c-warning); }
 </style>

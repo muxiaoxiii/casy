@@ -2,7 +2,8 @@
 import { ref, onMounted, computed } from 'vue'
 import { useFormBaseline } from '../../../composables/useFormBaseline'
 import { casyContext } from '../../../core/plugin/context'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
+import { confirmAction } from '../../../shared/composables/useConfirmAction'
 import { Plus, Lock, Edit, Delete, Top, Bottom } from '../../../shared/icons'
 import EmptyState from '../../../shared/components/EmptyState.vue'
 
@@ -14,13 +15,27 @@ const showEditor = ref(false)
 const isNewTemplate = ref(false)
 
 // 文件命名设置
+// 键名必须是 camelCase：FolderNamingSettingsInput 带 rename_all="camelCase"，
+// 而 Rust 字段本身是 snake_case，所以线上名字是 folderNamingDateFormat 这种。
+// 原来照字段名写成了 folder_naming_date_format，serde 一个都匹配不上，
+// 三个 Option 全是 None → 保存循环逐个跳过 → 命令返回 Ok(())，
+// 界面照样弹"命名设置已保存"，而库里一个字都没改；读回来也永远是 undefined，
+// 输入框里显示的只是硬编码的默认值。整个"文件命名规则"表单是个死控件。
 const namingSettings = ref({
-  folder_naming_date_format: 'YYYY-MM-DD',
-  folder_naming_case_no_format: '{case_no}_{short_id}',
-  folder_naming_file_format: '{date}_{category}_{case_no}_{hash}.{ext}',
+  folderNamingDateFormat: 'YYYY-MM-DD',
+  folderNamingCaseNoFormat: '{case_no}_{short_id}',
+  folderNamingFileFormat: '{date}_{category}_{case_no}_{hash}.{ext}',
 })
 const namingSaving = ref(false)
 const templateSaving = ref(false)
+const loadError = ref('')
+// 读失败必须单独占一个状态。修前 loadNamingSettings() 失败时什么都不说：
+// 三个输入框里显示的是 ref 里的硬编码默认值（YYYY-MM-DD / {case_no}_{short_id} /
+// {date}_{category}_{case_no}_{hash}.{ext}），用户改一个字段点保存，
+// saveFolderNamingSettings 就把另外两个**默认值**一起写进库——
+// 真实配置是 YYYY/MM/DD 的话，它被静默改成 YYYY-MM-DD，且没有任何提示。
+// 与 DocumentEngineSettings 的 ocrLoadError 同一个坑、同一套解法。
+const namingLoadError = ref('')
 const namingDraft = useFormBaseline('文件命名设置', () => namingSettings.value, () => namingSaving.value)
 const templateDraft = useFormBaseline('文件夹模板', () => showEditor.value ? editingTemplate.value : null, () => templateSaving.value)
 async function closeTemplate() { if (await templateDraft.canLeave()) { showEditor.value = false; templateDraft.markSaved() } }
@@ -35,23 +50,48 @@ const caseTypeOptions = [
 
 async function loadTemplates() {
   loading.value = true
-  const result = await casyContext.settings.folderTemplates()
-  loading.value = false
-  if (result.ok) {
-    templates.value = result.data || []
+  loadError.value = ''
+  try {
+    const result = await casyContext.settings.folderTemplates()
+    if (result.ok) {
+      templates.value = result.data || []
+    } else {
+    // 失败不能静默：自定义模板列表空着时，页面看起来就是"你没有自定义模板"，
+    // 而用户的模板还在库里。loading 也从来没被模板读过，所以连转圈都没有。
+      templates.value = []
+      loadError.value = result.error || '模板加载失败'
+    }
+  } catch (error) {
+    templates.value = []
+    loadError.value = String(error) || '模板加载失败'
+  } finally {
+    loading.value = false
   }
 }
 
 async function loadNamingSettings() {
-  const snapshot = JSON.stringify(namingSettings.value)
-  const result = await casyContext.settings.folderNamingSettings()
-  if (result.ok && result.data && JSON.stringify(namingSettings.value) === snapshot) {
-    namingSettings.value = {
-      folder_naming_date_format: result.data.folder_naming_date_format || 'YYYY-MM-DD',
-      folder_naming_case_no_format: result.data.folder_naming_case_no_format || '{case_no}_{short_id}',
-      folder_naming_file_format: result.data.folder_naming_file_format || '{date}_{category}_{case_no}_{hash}.{ext}',
+  // casyContext.settings 解析成 undefined 时（插件 Proxy 的 get 落到
+  // Reflect.get -> undefined，不抛错），读 .folderNamingSettings 就是一次同步
+  // TypeError -> rejected promise 没人接。两个 loader 都在 onMounted 的
+  // Promise.all 里被调用，那个数组自身也没有兜底，整页加载路径一起死。
+  try {
+    const snapshot = JSON.stringify(namingSettings.value)
+    const result = await casyContext.settings.folderNamingSettings()
+    if (result.ok && result.data && JSON.stringify(namingSettings.value) === snapshot) {
+      namingSettings.value = {
+        folderNamingDateFormat: result.data.folderNamingDateFormat || 'YYYY-MM-DD',
+        folderNamingCaseNoFormat: result.data.folderNamingCaseNoFormat || '{case_no}_{short_id}',
+        folderNamingFileFormat: result.data.folderNamingFileFormat || '{date}_{category}_{case_no}_{hash}.{ext}',
+      }
+      namingLoadError.value = ''
+      namingDraft.markSaved()
+    } else if (!result.ok) {
+      namingLoadError.value = result.error || '命名设置读取失败'
     }
-    namingDraft.markSaved()
+    // result.ok 但 data 为空：不报错也不覆盖（用户可能已经在输入框里打字，
+    // snapshot 比较就是为这个存在的）。
+  } catch (error) {
+    namingLoadError.value = String(error) || '命名设置读取失败'
   }
 }
 
@@ -125,7 +165,13 @@ async function saveTemplate() {
   }
   templateSaving.value = true
   try {
-  const result = await casyContext.settings.saveFolderTemplate(JSON.parse(JSON.stringify(editingTemplate.value)))
+  // 新建时必须把 id 送成 null，不能送 ''。后端是 `data.id.unwrap_or_else(|| 生成 UUID)`，
+  // Some("") 会让 unwrap_or_else 不执行，行以空主键落库；第二个新模板再保存就命中
+  // ON CONFLICT(id) DO UPDATE，把第一个模板静默覆盖掉——用户建两个模板，
+  // 库里只剩一个，而且两个模板的 :key 还撞在一起。
+  const payload = JSON.parse(JSON.stringify(editingTemplate.value))
+  if (isNewTemplate.value) payload.id = null
+  const result = await casyContext.settings.saveFolderTemplate(payload)
   if (result.ok) {
     ElMessage.success(isNewTemplate.value ? '模板已创建' : '模板已保存')
     showEditor.value = false
@@ -142,13 +188,10 @@ async function deleteTemplate(tpl) {
     ElMessage.warning('不能删除内置模板')
     return
   }
-  try {
-    await ElMessageBox.confirm(
-      `确定删除模板「${tpl.name}」？`,
-      '删除确认',
-      { type: 'warning' }
-    )
-  } catch { /* 用户取消：属预期 */ return }
+  // 注释写着"用户取消：属预期"，但裸 catch 把确认框没能打开也一并吞了。
+  if (!await confirmAction(`确定删除模板「${tpl.name}」？`, '删除确认', {
+    type: 'warning', failureHint: '删除确认未能打开，请重试',
+  })) return
   const result = await casyContext.settings.deleteFolderTemplate(tpl.id)
   if (result.ok) {
     ElMessage.success('模板已删除')
@@ -163,6 +206,11 @@ async function deleteTemplate(tpl) {
 
 async function saveNamingSettings() {
   if (namingSaving.value) return
+  if (namingLoadError.value) {
+    // 读失败时表单里是默认值，保存等于拿默认值覆盖真实配置
+    ElMessage.error('命名设置尚未读取成功，不能保存')
+    return
+  }
   const snapshot = { ...namingSettings.value }
   namingSaving.value = true
   try {
@@ -185,7 +233,12 @@ const customTemplates = computed(() => templates.value.filter(t => !t.isBuiltin)
 
     <el-row :gutter="20">
       <!-- 模板列表 -->
-      <el-col :span="10">
+      <!-- 修前只有 :span="10" / :span="14"。设置页在窄窗（<768px）下左栏只剩
+           约 190px：模板名 + "N 目录" tag + 两个图标按钮挤在一行，
+           而右栏约 270px 里躺着 .dir-row（150px 定宽输入 + flex 输入 + 3 个按钮）
+           —— 必然横向溢出，整块设置页出现滚动条。
+           与 DocumentGenView 同一套断点。 -->
+      <el-col :xs="24" :sm="24" :md="10">
         <div class="template-list">
           <div class="list-header ui-row ui-row--between">
             <span>模板列表</span>
@@ -194,14 +247,31 @@ const customTemplates = computed(() => templates.value.filter(t => !t.isBuiltin)
             </el-button>
           </div>
 
-          <div class="list-section">
+          <el-alert
+            v-if="loadError"
+            :title="loadError"
+            type="error"
+            :closable="false"
+            show-icon
+            class="list-error"
+          >
+            <el-button size="small" text type="primary" @click="loadTemplates">重新加载</el-button>
+          </el-alert>
+
+          <div v-loading="loading" class="list-section">
             <div class="section-label">内置模板</div>
             <div
               v-for="tpl in builtinTemplates"
               :key="tpl.id"
               class="template-item ui-row"
               :class="{ active: selectedTemplate?.id === tpl.id }"
+              role="button"
+              tabindex="0"
+              :aria-label="`选择模板 ${tpl.name}`"
+              :aria-pressed="selectedTemplate?.id === tpl.id"
               @click="selectTemplate(tpl)"
+              @keydown.enter.prevent="selectTemplate(tpl)"
+              @keydown.space.prevent="selectTemplate(tpl)"
             >
               <el-icon><Lock /></el-icon>
               <span class="tpl-name">{{ tpl.name }}</span>
@@ -216,7 +286,13 @@ const customTemplates = computed(() => templates.value.filter(t => !t.isBuiltin)
               :key="tpl.id"
               class="template-item ui-row"
               :class="{ active: selectedTemplate?.id === tpl.id }"
+              role="button"
+              tabindex="0"
+              :aria-label="`选择模板 ${tpl.name}`"
+              :aria-pressed="selectedTemplate?.id === tpl.id"
               @click="selectTemplate(tpl)"
+              @keydown.enter.prevent="selectTemplate(tpl)"
+              @keydown.space.prevent="selectTemplate(tpl)"
             >
               <span class="tpl-name">{{ tpl.name }}</span>
               <el-tag size="small" type="success">{{ tpl.directories?.length || 0 }} 目录</el-tag>
@@ -234,7 +310,7 @@ const customTemplates = computed(() => templates.value.filter(t => !t.isBuiltin)
       </el-col>
 
       <!-- 预览 / 编辑 -->
-      <el-col :span="14">
+      <el-col :xs="24" :sm="24" :md="14">
         <!-- 编辑器 -->
         <div v-if="showEditor && editingTemplate" class="template-editor" :inert="templateSaving || undefined">
           <div class="editor-header ui-row ui-row--between">
@@ -354,18 +430,29 @@ const customTemplates = computed(() => templates.value.filter(t => !t.isBuiltin)
     <h3>文件命名规则</h3>
     <p class="desc">配置文件归档时的命名格式。支持变量: {date}, {category}, {case_no}, {hash}, {ext}</p>
 
+    <el-alert
+      v-if="namingLoadError"
+      :title="namingLoadError"
+      type="error"
+      :closable="false"
+      show-icon
+      class="list-error"
+    >
+      <el-button size="small" text type="primary" @click="loadNamingSettings">重新读取</el-button>
+    </el-alert>
+
     <el-form label-width="100px" size="small" class="naming-form">
       <el-form-item label="日期格式">
-        <el-input v-model="namingSettings.folder_naming_date_format" placeholder="YYYY-MM-DD" />
+        <el-input v-model="namingSettings.folderNamingDateFormat" placeholder="YYYY-MM-DD" />
       </el-form-item>
       <el-form-item label="案号格式">
-        <el-input v-model="namingSettings.folder_naming_case_no_format" placeholder="{case_no}_{short_id}" />
+        <el-input v-model="namingSettings.folderNamingCaseNoFormat" placeholder="{case_no}_{short_id}" />
       </el-form-item>
       <el-form-item label="文件名格式">
-        <el-input v-model="namingSettings.folder_naming_file_format" placeholder="{date}_{category}_{case_no}_{hash}.{ext}" />
+        <el-input v-model="namingSettings.folderNamingFileFormat" placeholder="{date}_{category}_{case_no}_{hash}.{ext}" />
       </el-form-item>
       <el-form-item>
-        <el-button type="primary" :loading="namingSaving" @click="saveNamingSettings">
+        <el-button type="primary" :loading="namingSaving" :disabled="!!namingLoadError" @click="saveNamingSettings">
           保存命名设置
         </el-button>
       </el-form-item>
@@ -390,6 +477,9 @@ const customTemplates = computed(() => templates.value.filter(t => !t.isBuiltin)
   margin: 0 0 16px;
 }
 
+.list-error {
+  margin: 0 0 12px;
+}
 .template-list {
   border: 1px solid var(--c-border);
   border-radius: 8px;
@@ -403,28 +493,46 @@ const customTemplates = computed(() => templates.value.filter(t => !t.isBuiltin)
   font-size: 14px;
 }
 
+/* 修前 background: #fafafa + border-top: 1px solid #ebeef5。
+   列表底色是 var(--c-bg-card)，三套暗色主题下这一条是横贯列表的纯白带，
+   #ebeef5 则是一道亮灰发丝线。 */
 .section-label {
   padding: 6px 12px;
   font-size: 12px;
-  color: var(--gray-400);
-  background: #fafafa;
-  border-top: 1px solid #ebeef5;
+  color: var(--c-text-secondary);
+  background: var(--c-bg-subtle);
+  border-top: 1px solid var(--c-border);
 }
 
+/* 修前 border-top: 1px solid #f0f0f0、active 背景 #ecf5ff。
+   #ecf5ff 是三套暗色主题里的一块近白底板：选中一行模板时，
+   整行亮得盖过 --c-text，条目名直接读不出来。 */
 .template-item {
   gap: 8px;
   padding: 8px 12px;
   cursor: pointer;
-  transition: background var(--motion-fast);
-  border-top: 1px solid #f0f0f0;
+  transition:
+    background var(--motion-fast) var(--ease-out),
+    border-color var(--motion-fast) var(--ease-out);
+  border-top: 1px solid var(--c-border-light);
 }
 
 .template-item:hover {
-  background: var(--gray-50);
+  background: var(--c-bg-hover);
 }
 
 .template-item.active {
-  background: #ecf5ff;
+  background: var(--c-primary-light);
+}
+
+/* <button> 化之后的焦点环：暗色主题下浏览器默认 outline 几乎看不见 */
+.template-item:focus-visible {
+  outline: 2px solid var(--c-primary);
+  outline-offset: -2px;
+}
+
+.template-item:active {
+  background: var(--c-primary-soft);
 }
 
 .tpl-name {
@@ -470,14 +578,16 @@ const customTemplates = computed(() => templates.value.filter(t => !t.isBuiltin)
   align-items: center;
   gap: 10px;
   padding: 6px 10px;
-  background: #f9f9f9;
+  background: var(--c-bg-subtle);
   border-radius: 4px;
   font-size: 13px;
 }
 
 .dir-id {
-  color: var(--gray-400);
-  font-family: monospace;
+  color: var(--c-text-secondary);
+  /* 修前 font-family: monospace：绕过了全站统一的 --font-mono，
+     中文字形在 monospace 回退链上会掉进系统默认字体 */
+  font-family: var(--font-mono);
   min-width: 24px;
 }
 
@@ -503,9 +613,12 @@ const customTemplates = computed(() => templates.value.filter(t => !t.isBuiltin)
   font-weight: 600;
 }
 
+/* 修前三个控件一条直线：定宽 150px 的名称输入 + flex 描述输入 + 3 个按钮。
+   右栏在窄窗下只有约 270px，必溢出。 */
 .dir-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
   margin-bottom: 6px;
 }
@@ -516,6 +629,12 @@ const customTemplates = computed(() => templates.value.filter(t => !t.isBuiltin)
 
 .dir-desc-input {
   flex: 1;
+  min-width: 140px;
+}
+
+@media (max-width: 768px) {
+  .dir-name-input { width: 100%; }
+  .dir-desc-input { flex: none; width: 100%; }
 }
 
 .dir-btns {

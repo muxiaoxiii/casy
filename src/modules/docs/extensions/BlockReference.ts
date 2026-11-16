@@ -31,32 +31,50 @@ const BlockReferenceNodeView = {
     const blockData = ref<{ item?: Record<string, unknown>; block: Record<string, unknown> | null } | null>(null)
     const loading = ref(true)
     const error = ref<string | null>(null)
+    /** 加载序号：knowledgeId 连点/连改时，慢响应不许覆盖新响应 */
+    let loadSeq = 0
 
     async function loadBlock() {
       const { knowledgeId, blockId } = props.node.attrs
+      const seq = ++loadSeq
+      loading.value = true
+      // 上一轮的失败原因必须清掉。原来不清：`v-else-if="error"` 永远抢先，
+      // 于是一个曾经读不到的引用，在换成一个能读到的 knowledgeId 之后
+      // 依旧显示旧的"加载失败"，正文永远回不来。
+      error.value = null
+      blockData.value = null
+
       if (!knowledgeId) {
         loading.value = false
+        // 没有 knowledgeId 时原来只是把 loading 置 false 就返回，
+        // 于是三个 v-if / v-else-if 全不成立——节点渲染成一个空盒子。
+        error.value = '引用目标缺失'
         return
       }
 
       try {
-        loading.value = true
         const result = await casyContext.knowledge.getWithBlocks(knowledgeId)
-        if (result.ok && result.data?.blocks) {
-          const block = blockId
-            ? result.data.blocks.find(b => b.id === blockId)
-            : result.data.blocks[0] // 默认引用第一个块
-          blockData.value = {
-            item: result.data.item,
-            block: block || null
-          }
-        } else {
-          error.value = '知识不存在'
+        if (seq !== loadSeq) return
+        if (!result.ok) {
+          // 不要把 IPC 故障说成"知识不存在"——那是在把故障伪装成事实。
+          error.value = result.error || '知识读取失败'
+          return
+        }
+        const blocks = result.data?.blocks
+        if (!Array.isArray(blocks)) {
+          error.value = '知识数据不完整'
+          return
+        }
+        const block = blockId ? blocks.find(b => b.id === blockId) : blocks[0] // 默认引用第一个块
+        blockData.value = {
+          item: result.data?.item,
+          block: block || null
         }
       } catch (e) {
-        error.value = '加载失败'
+        if (seq !== loadSeq) return
+        error.value = e instanceof Error && e.message ? e.message : '加载失败'
       } finally {
-        loading.value = false
+        if (seq === loadSeq) loading.value = false
       }
     }
 

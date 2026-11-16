@@ -9,27 +9,49 @@ const emit = defineEmits(['imported', 'navigate'])
 const sources = ref([])
 const loading = ref(false)
 const loadError = ref('')
-const importingId = ref('')
+// 在飞的沉淀任务集合：原来只存单个 fileId，第二次沉淀会把第一次的转圈收掉，
+// 那一行看着空闲、其实还在跑，用户再点就重复提交。
+const importingIds = ref(new Set())
 const query = ref('')
+let loadSeq = 0
 const filtered = computed(() => {
   const q = query.value.trim().toLowerCase()
   return sources.value.filter(item => !q || `${item.fileName} ${item.caseName}`.toLowerCase().includes(q))
 })
 
 async function load() {
+  const request = ++loadSeq
   loading.value = true
-  const result = await casyContext.knowledge.documentSources()
-  loadError.value = result.ok ? '' : (result.error || '无法加载文档资料')
-  sources.value = result.ok && Array.isArray(result.data) ? result.data : []
-  loading.value = false
+  // 修前 loading 只有成功路径上的 false：抛错时遮罩和刷新按钮的转圈永不清除，
+  // 空态永远不出现。
+  try {
+    const result = await casyContext.knowledge.documentSources()
+    if (request !== loadSeq) return
+    loadError.value = result.ok ? '' : (result.error || '无法加载文档资料')
+    sources.value = result.ok && Array.isArray(result.data) ? result.data : []
+  } catch (e) {
+    if (request !== loadSeq) return
+    loadError.value = e instanceof Error ? e.message : '无法加载文档资料'
+    sources.value = []
+  } finally { if (request === loadSeq) loading.value = false }
 }
 
 async function importSource(source) {
   if (source.importedKnowledgeId) return emit('navigate', source.importedKnowledgeId)
-  importingId.value = source.fileId
-  const result = await casyContext.knowledge.importPageIndex(source.fileId)
-  importingId.value = ''
+  if (importingIds.value.has(source.fileId)) return
+  importingIds.value = new Set([...importingIds.value, source.fileId])
+  // 修前没有 try/finally：抛错时该 fileId 永留在 importingIds 里 → 这一行的
+  // 按钮一直转圈，而且上面的重复提交守卫也永久生效，用户再也无法重试。
+  let result
+  try { result = await casyContext.knowledge.importPageIndex(source.fileId) }
+  catch (e) {
+    importingIds.value = new Set([...importingIds.value].filter(id => id !== source.fileId))
+    return ElMessage.error(e instanceof Error ? e.message : '沉淀失败')
+  }
+  importingIds.value = new Set([...importingIds.value].filter(id => id !== source.fileId))
   if (!result.ok) return ElMessage.error(result.error || '沉淀失败')
+  // 后端对结构节点有 LIMIT 500 的硬顶，达到上限时其余节点被静默丢弃，必须说明
+  if ((result.data?.childCount || 0) >= 500) ElMessage.warning('结构节点较多，仅沉淀了前 500 个，请缩小卷宗范围或分次处理')
   ElMessage.success(result.data?.reused ? '已打开既有知识树' : `已沉淀全文和 ${result.data?.childCount || 0} 个结构节点`)
   await load()
   emit('imported', result.data?.knowledgeId)
@@ -48,7 +70,7 @@ defineExpose({ reload: load })
       <div v-for="source in filtered" :key="source.fileId" class="source-item">
         <div class="source-icon"><Document /></div>
         <div class="source-main"><strong>{{ source.fileName }}</strong><span><FolderOpened /> {{ source.caseName }}</span><small>{{ source.totalPages }} {{ source.searchablePdfPath ? '页' : '段' }} · {{ source.markdownPath ? 'Markdown 已就绪' : '正文已就绪' }}</small></div>
-        <el-button size="small" :type="source.importedKnowledgeId ? 'success' : 'primary'" :plain="!!source.importedKnowledgeId" :loading="importingId === source.fileId" @click="importSource(source)">{{ source.importedKnowledgeId ? '打开' : '沉淀' }}</el-button>
+        <el-button size="small" :type="source.importedKnowledgeId ? 'success' : 'primary'" :plain="!!source.importedKnowledgeId" :loading="importingIds.has(source.fileId)" @click="importSource(source)">{{ source.importedKnowledgeId ? '打开' : '沉淀' }}</el-button>
       </div>
       <EmptyState v-if="!loading && !loadError && !filtered.length" :type="query.trim() ? 'search' : 'custom'" compact
         :title="query.trim() ? '' : '暂无已处理的文档'"

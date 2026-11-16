@@ -15,6 +15,7 @@ const practiceAreaText = computed(() => {
 })
 
 onMounted(() => {
+  // loaded 只在读取成功时置位（见 store），所以失败后 remount 会再试一次
   if (!profileStore.loaded) profileStore.load()
 })
 </script>
@@ -29,6 +30,17 @@ onMounted(() => {
           <el-tag v-else type="info" size="small">未填写</el-tag>
         </div>
       </template>
+
+      <el-alert
+        v-if="profileStore.loadError"
+        :title="profileStore.loadError"
+        type="error"
+        :closable="false"
+        show-icon
+        class="profile-error"
+      >
+        <el-button size="small" text type="primary" @click="profileStore.load()">重新读取</el-button>
+      </el-alert>
 
       <el-form label-width="100px" size="default" class="profile-form">
         <el-form-item label="姓名">
@@ -69,6 +81,9 @@ onMounted(() => {
   margin-bottom: 16px;
 }
 
+.profile-error {
+  margin-bottom: 16px;
+}
 .profile-form {
   max-width: 560px;
 }

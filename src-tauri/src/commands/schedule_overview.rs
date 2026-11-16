@@ -39,7 +39,11 @@ fn date_part(value: &str) -> String {
 }
 
 fn time_part(value: &str) -> Option<String> {
-    if value.len() >= 16 {
+    // 不能按字节切片：索引 11/16 若不是字符边界就会 panic，而这是在
+    // spawn_blocking 里跑的，一个非法 hearing_date 能带走整个总览查询。
+    // 与 calendar.rs:34 的 date_part 保持同一种保守写法。
+    let bytes = value.as_bytes();
+    if bytes.len() >= 16 && value.is_char_boundary(11) && value.is_char_boundary(16) {
         Some(value[11..16].to_string())
     } else {
         None
@@ -88,8 +92,11 @@ pub fn schedule_overview(
     let stage_filter = active_filter(stages);
 
     let mut items: Vec<ScheduleOverviewItem> = Vec::new();
-    // 独立日程若由任务生成（task_id 非空），记录 (task_id, 事件日期)，
-    // 后续任务按同一天去重，避免"时间块"和"任务截止"重复出现。
+    // 独立日程（阶段 "event"）先单独收集、先过筛，再由"活下来的日程"反推
+    // (task_id, 日期) 去重键。原先是在读日程时就去重、读任务时才筛，
+    // 于是筛掉的日程仍会把同一天的任务一起吃掉：按"任务"筛选时任务消失、
+    // 按案件/法庭筛选时只要时间块的案件或法庭与任务不一致，任务也会消失。
+    let mut event_items: Vec<(ScheduleOverviewItem, Option<(String, String)>)> = Vec::new();
     let mut event_task_keys: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
 
     // 1) 庭审
@@ -183,12 +190,8 @@ pub fn schedule_overview(
         let date = row.get::<_, String>(2)?;
         let start_time = non_empty(row.get(3)?);
         let task_id: Option<String> = row.get(10)?;
-        if let Some(task_id) = task_id {
-            if !task_id.is_empty() {
-                event_task_keys.insert((task_id, date.clone()));
-            }
-        }
-        Ok(ScheduleOverviewItem {
+        let dedupe_key = task_id.filter(|value| !value.is_empty()).map(|task_id| (task_id, date.clone()));
+        Ok((ScheduleOverviewItem {
             id: format!("event:{entity_id}"),
             entity_type: "event".into(),
             entity_id,
@@ -207,10 +210,39 @@ pub fn schedule_overview(
             source: "calendar_events".into(),
             legal_basis: None,
             days_left: days_left_for(&date),
-        })
+        }, dedupe_key))
     })? {
-        items.push(row?);
+        event_items.push(row?);
     }
+
+    // 3.5) 先筛独立日程，再由"活下来的日程"决定任务去重键。
+    // 顺序很关键：去重是为了避免同一条事实出现两次，前提是两条都真的会展示。
+    // 先筛再去重，时间块被筛掉时任务还在；先去重再筛，任务会被一条
+    // 用户根本没看到的记录悄悄吃掉。
+    event_items.retain(|(item, _)| {
+        if let Some(ids) = &case_filter {
+            if !item.case_id.as_deref().is_some_and(|id| ids.contains(&id)) {
+                return false;
+            }
+        }
+        if let Some(courts) = &court_filter {
+            if !item.court.as_deref().is_some_and(|court| courts.contains(&court)) {
+                return false;
+            }
+        }
+        if let Some(stages) = &stage_filter {
+            if !stages.contains(&item.stage.as_str()) {
+                return false;
+            }
+        }
+        true
+    });
+    for (_, key) in &event_items {
+        if let Some(key) = key {
+            event_task_keys.insert(key.clone());
+        }
+    }
+    items.extend(event_items.into_iter().map(|(item, _)| item));
 
     // 4) 任务到期
     let mut stmt = conn.prepare(

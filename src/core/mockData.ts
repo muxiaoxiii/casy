@@ -22,9 +22,9 @@ const emptyCase: Case = { id: '', track: 'other', caseName: '', clientName: '', 
 const mockCases: Case[] = [
   { ...emptyCase, id: 'c1', caseName: '隆基244号无效案', caseNo: '(2024)国知局第244号', clientName: '隆基绿能', opponentName: '晶科能源', track: 'patent_invalidation', caseStatus: '进行中', caseRoute: '专利无效', court: '国知局', attorneys: '张律师、李律师', caseGoal: '使权利要求1-4全部无效', caseProgress: '65' },
   { ...emptyCase, id: 'c2', caseName: '华为商标侵权案', caseNo: '(2024)粤01民初1234号', clientName: '华为技术', opponentName: '某科技公司', track: 'civil_tort', caseStatus: '进行中', caseRoute: '民事诉讼', court: '广州知识产权法院', attorneys: '王律师', caseGoal: '获得损害赔偿', caseProgress: '40' },
-  { ...emptyCase, id: 'c3', caseName: '宁德时代专利无效', caseNo: '(2024)国知局第567号', clientName: '宁德时代', opponentName: '比亚迪', track: 'patent_invalidation', caseStatus: '等待中', caseRoute: '专利无效', court: '国知局', attorneys: '张律师、赵律师', caseGoal: '扫清客户产品侵权风险', caseProgress: '30' },
-  { ...emptyCase, id: 'c4', caseName: '腾讯行政诉讼', caseNo: '(2024)京73行初89号', clientName: '腾讯科技', opponentName: '国知局', track: 'admin_litigation', caseStatus: '等待中', caseRoute: '行政诉讼', court: '北京知识产权法院', attorneys: '李律师', caseGoal: '撤销无效决定', caseProgress: '15' },
-  { ...emptyCase, id: 'c5', caseName: '小米外观设计无效', caseNo: '(2023)国知局第890号', clientName: '小米科技', opponentName: 'OPPO', track: 'patent_invalidation', caseStatus: '已结案', caseRoute: '专利无效', court: '国知局', attorneys: '王律师', caseGoal: '维持无效决定', caseProgress: '100' },
+  { ...emptyCase, id: 'c3', caseName: '宁德时代专利无效', caseNo: '(2024)国知局第567号', clientName: '宁德时代', opponentName: '比亚迪', track: 'patent_invalidation', caseStatus: '进行中', caseRoute: '专利无效', court: '国知局', attorneys: '张律师、赵律师', caseGoal: '扫清客户产品侵权风险', caseProgress: '30' },
+  { ...emptyCase, id: 'c4', caseName: '腾讯行政诉讼', caseNo: '(2024)京73行初89号', clientName: '腾讯科技', opponentName: '国知局', track: 'admin_litigation', caseStatus: '进行中', caseRoute: '行政诉讼', court: '北京知识产权法院', attorneys: '李律师', caseGoal: '撤销无效决定', caseProgress: '15' },
+  { ...emptyCase, id: 'c5', caseName: '小米外观设计无效', caseNo: '(2023)国知局第890号', clientName: '小米科技', opponentName: 'OPPO', track: 'patent_invalidation', caseStatus: '已完结', caseRoute: '专利无效', court: '国知局', attorneys: '王律师', caseGoal: '维持无效决定', caseProgress: '100' },
   { ...emptyCase, id: 'c6', caseName: '百度专利侵权', caseNo: '(2024)京01民初567号', clientName: '百度在线', opponentName: '字节跳动', track: 'civil_tort', caseStatus: '进行中', caseRoute: '民事诉讼', court: '北京互联网法院', attorneys: '张律师', caseGoal: '停止侵权并获得赔偿', caseProgress: '55' },
 ]
 
@@ -91,17 +91,21 @@ const emptyInboxItem: InboxItemDto = {
   aiSuggestedCaseId: null, status: 'pending', userCategory: '', linkedCaseId: null,
   filedTo: null, filedAs: null, knowledgeMark: 0,
   createdAt: '', processedAt: null,
+  // V2：浏览器 mock 里没有持久资产，两个字段都给 null。
+  // 下游用 `assetId ? 预览 : 说明没有资产` 分支，null 会走到"没有可预览的图片"提示，
+  // 这正是旧库/旧文本行的真实状态。
+  captureKind: null, assetId: null,
 }
 const mockInbox: InboxItemDto[] = [
   { ...emptyInboxItem, id: 'i1', title: '客户来电：补充技术资料', contentText: '客户说明下周可以补齐对比文件和产品照片，需要安排跟进。', sourceType: 'note', sourcePath: '/mock/i1', linkedCaseId: 'c1', createdAt: '2026-09-01T09:00:00' },
   { ...emptyInboxItem, id: 'i2', title: '法院邮件：提交材料提醒', contentText: '请在截止日前提交授权委托书原件及证据目录。', sourceType: 'email', sourcePath: '/mock/i2', linkedCaseId: 'c2', createdAt: '2026-09-01T10:00:00' },
-  { ...emptyInboxItem, id: 'i3', title: '检索报告初稿', contentText: '代理师发送了第一轮检索结果，等待律师确认检索式。', sourceType: 'wechat', sourcePath: '/mock/i3', linkedCaseId: 'c3', createdAt: '2026-09-01T11:00:00' },
+  { ...emptyInboxItem, id: 'i3', title: '检索报告初稿', contentText: '代理师发送了第一轮检索结果，等待律师确认检索式。', sourceType: 'note', sourcePath: '/mock/i3', linkedCaseId: 'c3', createdAt: '2026-09-01T11:00:00' },
 ]
 
 // Stateful, contract-shaped fixtures for connected workspace preview. Never used in Tauri.
 const mockCalendarRows: CalendarEventRow[] = [
-  { id: 'preview-session-1', title: '核对隆基口审证据清单', eventDate: todayLocalISO(), startTime: '09:00', endTime: '10:30', allDay: false, caseId: 'c1', taskId: 't1', color: null, location: '资料室', notes: null },
-  { id: 'preview-session-2', title: '证据讨论', eventDate: todayLocalISO(), startTime: '10:00', endTime: '11:00', allDay: false, caseId: 'c1', taskId: null, color: null, location: '会议室', notes: null },
+  { id: 'preview-session-1', title: '核对隆基口审证据清单', eventDate: todayLocalISO(), startTime: '09:00', endTime: '10:30', allDay: false, caseId: 'c1', taskId: 't1', color: null, location: '资料室', notes: null, eventType: 'hearing', reminderDate: null },
+  { id: 'preview-session-2', title: '证据讨论', eventDate: todayLocalISO(), startTime: '10:00', endTime: '11:00', allDay: false, caseId: 'c1', taskId: null, color: null, location: '会议室', notes: null, eventType: 'objective', reminderDate: null },
 ]
 const mockDrafts: Draft[] = [{ id: 'preview-draft-1', title: '口审代理意见 · 工作稿', content: '<h1>口审代理意见</h1><p>逐项核对技术特征与证据来源，梳理争议焦点。</p>', caseId: 'c1', templatePath: null, status: 'draft', version: 1, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }]
 mockKnowledge[0].linkedCaseId = 'c1'
@@ -253,8 +257,8 @@ function handleMockCommand(command: string, args: Record<string, unknown>): unkn
     case 'case_stats':
       return {
         total: mockCases.length,
-        active: mockCases.filter(c => c.caseStatus !== '已结案').length,
-        closed: mockCases.filter(c => c.caseStatus === '已结案').length,
+        active: mockCases.filter(c => c.caseStatus !== '已完结').length,
+        closed: mockCases.filter(c => c.caseStatus === '已完结').length,
         byTrack: [...new Set(mockCases.map(c => c.track))].map(track => [track, mockCases.filter(c => c.track === track).length]),
         byClient: [...new Set(mockCases.map(c => c.clientName))].map(client => [client, mockCases.filter(c => c.clientName === client).length]),
       }

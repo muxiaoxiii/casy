@@ -66,7 +66,7 @@ onBeforeUnmount(()=>{ disposed=true;revision++;if(timer)clearTimeout(timer);rele
         </div>
       </details>
     </div>
-    <p v-if="error" class="typeset-error" role="alert">{{ error }} <button @click="schedule">重试</button></p>
+    <p v-if="error" class="typeset-error" role="alert">{{ error }} <button type="button" @click="schedule">重试</button></p>
     <p v-if="stale && result" class="typeset-notice">以下为上次排版，更新完成后可定位正文。</p>
     <p v-if="result?.warnings.length" class="typeset-notice">{{ result.warnings.join('；') }}</p>
     <div ref="scroller" class="typeset-pages" :aria-busy="busy">
@@ -90,6 +90,10 @@ onBeforeUnmount(()=>{ disposed=true;revision++;if(timer)clearTimeout(timer);rele
 details{width:100%}summary{cursor:pointer}.layout-options{display:flex;flex-wrap:wrap;gap:10px;padding-top:10px}.layout-options label{gap:6px}.layout-options input[type=number]{width:55px;padding:3px;background:var(--c-bg-card);color:var(--c-text);border:1px solid var(--c-border)}
 .typeset-pages{overflow:auto;padding:20px;flex:1;min-height:0;overflow-anchor:none;}
 .typeset-page{position:relative;margin:0 0 30px;background:white;box-shadow:0 2px 10px #0002;width:100%;}.typeset-page.stale{opacity:.55}.typeset-page img{display:block;width:100%;height:100%}.typeset-page figcaption{position:absolute;bottom:-22px;left:0;right:0;text-align:center;color:var(--c-text-secondary);font-size:11px}
-.typeset-anchor{position:absolute;transform:translateY(-25%);width:22px;height:22px;border:0;border-radius:4px;color:#607080;background:#edf2f7;cursor:pointer;opacity:.4;padding:0}.typeset-anchor:hover,.typeset-anchor:focus-visible,.typeset-anchor.active{opacity:1;background:#dbeafe;color:#155ab6}.typeset-anchor:disabled{pointer-events:none}
+.typeset-anchor{position:absolute;transform:translateY(-25%);width:22px;height:22px;border:0;border-radius:4px;color:#607080;background:#edf2f7;cursor:pointer;opacity:.4;padding:0;
+  /* 这几个色值是故意的：锚点永远压在白色纸面上（.typeset-page 自己就是 background:white），
+     所以不跟主题走。#607080/#edf2f7 约 4.5:1、悬停态 #155ab6/#dbeafe 约 6:1，都过 AA。
+     修前没有 transition：8 个锚点的显隐是硬跳的。 */
+  transition:opacity var(--motion-fast) var(--ease-out, ease-out),background var(--motion-fast) var(--ease-out, ease-out),color var(--motion-fast) var(--ease-out, ease-out)}.typeset-anchor:hover,.typeset-anchor:focus-visible,.typeset-anchor.active{opacity:1;background:#dbeafe;color:#155ab6}.typeset-anchor:disabled{pointer-events:none}
 .typeset-error,.typeset-notice{font-size:12px;padding:8px 14px;margin:0;line-height:1.6}.typeset-error{color:var(--c-danger,#b42318)}
 </style>

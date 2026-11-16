@@ -5,11 +5,34 @@
  * - params 类型按各 service 实际传参手写核定；核心写命令禁止退回宽 JSON 参数
  * - 不在本表中的命令无法通过 tauriBridge 调用，避免新命令绕过契约
  */
+/** 案卷管理插件（dossier）M0 的 IPC 契约字面量类型。
+ *  与 Rust 侧 src-tauri/src/dossier/ 的同名枚举一一对应，避免前端硬编码漂移。 */
+export type DossierRootKind = 'registered' | 'managed' | 'intake' | 'protected' | 'remote'
+export type DossierProtectionPolicy = 'readonly' | 'append_only' | 'managed' | 'custom'
+export type DossierOnlineState = 'unknown' | 'online' | 'offline' | 'unmounted' | 'degraded'
+export type DossierResolution =
+  | 'unclassified'
+  | 'case_stage'
+  | 'existing_document'
+  | 'existing_collection'
+  | 'new_document'
+  | 'duplicate'
+export interface DossierScanOptionsInput {
+  mode: 'quick' | 'full'
+  excludedDirs?: string[] | null
+  subPath?: string | null
+}
+
 import type {
   ProcessingCenter,
   AiChatResult,
   AiConfig,
   AppNotification,
+  CaptureAssetInfo,
+  CaptureClipboardResult,
+  CaptureOutcome,
+  CaptureScreenResult,
+  ReadCaptureAssetResult,
   CasePersonDto,
   ContextRef,
   DeadlineRuleAuditDto,
@@ -72,6 +95,19 @@ import type {
   GraphEdgeDto,
   GraphNodeDto,
   ImportResult,
+  ExportResult,
+  ExportTarget,
+  EntityAssetLinkDto,
+  InboxExportReceipt,
+  StickyNoteSummary,
+  StickyNoteDetail,
+  StickyUpdateResult,
+  StickyWindowState,
+  StickyDeliveryReceipt,
+  StickyDeliveryTarget,
+  AnnotationOutcome,
+  ShelfItem,
+  CaptureTextRecognition,
   InboxItemDto,
   InboxProgress,
   KnowledgeBlockDto,
@@ -215,7 +251,7 @@ export type CommandMap = {
   scan_unregistered_files: Cmd<{ caseId: string }, Array<{ fileName: string; path: string; sizeBytes: number }>>
   register_existing_files: Cmd<{ caseId: string; paths: string[] }, number>
   get_workspace_sync_status: Cmd<{}, { checkedAt: string; registered: number; queued: number; mirrored: number; renamed: number; missing: number; errors: string[] }>
-  list_workspace_sources: Cmd<{ caseIds: string[] }, { fileId: string; caseId: string; fileName: string; filePath: string; jobId: string | null; status: string | null; totalPages: number | null; error: string | null; missing: boolean }[]>
+  list_workspace_sources: Cmd<{ caseIds: string[] }, { fileId: string; caseId: string; fileName: string; filePath: string; jobId: string | null; status: string | null; totalPages: number | null; error: string | null; missing: boolean; latestJobStatus: string | null; latestJobError: string | null }[]>
   rollback_document_storage: Cmd<{ fileId: string; jobId: string }, string>
   get_document_storage_state: Cmd<{ fileId: string }, { jobId: string; externalImages: boolean; canOptimize: boolean; canRollback: boolean }>
   optimize_document_storage: Cmd<{ fileId: string; jobId: string }, string>
@@ -311,6 +347,7 @@ export type CommandMap = {
   create_backup: Cmd<{}, import('./bindings').BackupFile>
   list_backups: Cmd<{}, import('./bindings').BackupFile[]>
   restore_backup: Cmd<{ filename: string }, boolean>
+  verify_backup_integrity: Cmd<{ filename: string }, boolean>
   export_full_backup: Cmd<{ destination: string; password: string }, boolean>
   import_full_backup: Cmd<{ source: string; password: string }, boolean>
   save_editor_recovery: Cmd<{ sessionId: string; draft: Record<string, unknown> | null }, void>
@@ -452,7 +489,9 @@ export type CommandMap = {
 
   search_knowledge: Cmd<{ query: string }, SearchKnowledgeDto[]>
   list_knowledge: Cmd<{
-    filter?: { category?: string | null; caseId?: string | null; lawName?: string | null } | null
+    // search 后端 KnowledgeFilter 一直接收（commands/knowledge.rs:10），
+    // 旧契约漏了它：调用方是纯 JS SFC，vue-tsc 看不见，只能靠运行时兜。
+    filter?: { category?: string | null; caseId?: string | null; lawName?: string | null; search?: string | null } | null
   }, KnowledgeItemDto[]>
   global_search: Cmd<{ query: string }, import('./bindings').GlobalSearchResult[]>
   list_knowledge_blocks: Cmd<{ parentId: string }, KnowledgeBlockDto[]>
@@ -491,8 +530,20 @@ export type CommandMap = {
     sourcePath?: string | null
   }, string>
   // status 由 schema CHECK 约束枚举，bindings 侧为 string——此处收窄为手写联合
-  list_inbox_items: Cmd<{ status?: string; limit?: number; offset?: number }, (Omit<InboxItemDto, 'status'> & { status: InboxStatus })[]>
+  list_inbox_items: Cmd<{
+    status?: string
+    limit?: number
+    offset?: number
+    /** 稳定 (created_at,id) 键集游标，形如 "<created_at>|<id>"；与 offset 二选一 */
+    cursor?: string | null
+    /** screenshot / clipboard_image / imported_file / image / 任一 source_type */
+    captureKind?: string | null
+    query?: string | null
+    sort?: 'newest' | 'oldest' | null
+  }, (Omit<InboxItemDto, 'status'> & { status: InboxStatus })[]>
   count_inbox_items: Cmd<{ status?: string }, number>
+  /** 来源/捕获种类的全库计数：不能只筛前 100 条就宣称全库没有 */
+  count_inbox_facets: Cmd<{ query?: string | null }, Record<string, number>>
   process_inbox_item: Cmd<{ id: string }, ProcessedInboxResult>
   file_inbox_item: Cmd<{ itemId: string; caseId: string; category: string }, void>
   dismiss_inbox_item: Cmd<{ id: string }, void>
@@ -507,6 +558,70 @@ export type CommandMap = {
     intent?: IpcJsonObject | null
   }, IpcJsonObject>
   reject_inbox_recommendation: Cmd<{ inboxItemId: string; action: string; reason?: string | null; intent?: IpcJsonObject | null }, void>
+  // ── 多目标非终结「另存」（V2 §5.3）──
+  // 与 confirm_inbox_action 的分工：那是「完成整理」，终态、一条收件项一张收据；
+  // 这里是非终态的另存，一条收件项可以有很多张回执，且**不写** inbox_items.status。
+  export_inbox_item: Cmd<{
+    operationId: string
+    inboxItemId: string
+    target: ExportTarget
+  }, ExportResult>
+  list_inbox_exports: Cmd<{ inboxItemId: string }, InboxExportReceipt[]>
+  list_entity_asset_links: Cmd<{ entityType: string; entityId: string }, EntityAssetLinkDto[]>
+  // ── 桌面便签（V2 §6）──
+  // update_sticky_note 的 expectedRevision 是 CAS 键：后端按
+  // `WHERE id=? AND revision=? AND deleted_at IS NULL` 更新，0 行 = 不存在/
+  // 已删除/版本冲突。status='conflict' 时 currentNote 会带上服务端当前版本，
+  // 界面必须让用户选，不许拿它自动重试覆盖。
+  list_sticky_notes: Cmd<{ query?: string | null; includeDeleted?: boolean }, StickyNoteSummary[]>
+  create_sticky_note: Cmd<{ operationId: string; title?: string | null; body?: string | null }, StickyNoteDetail>
+  get_sticky_note: Cmd<{ id: string }, StickyNoteDetail>
+  update_sticky_note: Cmd<{
+    id: string
+    expectedRevision: number
+    title?: string | null
+    bodyMarkdown?: string | null
+    color?: string | null
+    assetIds?: string[] | null
+  }, StickyUpdateResult>
+  // 窗口几何单独一条命令，不 revision——拖动只动 sticky_windows 那张表。
+  set_sticky_window_state: Cmd<{
+    noteId: string
+    x?: number | null
+    y?: number | null
+    width?: number | null
+    height?: number | null
+    displayId?: string | null
+    isOpen?: boolean | null
+    alwaysOnTop?: boolean | null
+  }, StickyWindowState>
+  list_open_sticky_windows: Cmd<{}, StickyWindowState[]>
+  archive_sticky_note: Cmd<{ id: string; expectedRevision: number }, StickyUpdateResult>
+  open_sticky_window: Cmd<{ id: string }, string>
+  close_sticky_window: Cmd<{ id: string }, void>
+  deliver_sticky_note: Cmd<{
+    operationId: string
+    noteId: string
+    target: StickyDeliveryTarget
+  }, StickyDeliveryReceipt>
+  list_sticky_deliveries: Cmd<{ noteId: string }, StickyDeliveryReceipt[]>
+  // ── 标注 / 贴屏 / 暂存架 / 本机 OCR（V2 §7）──
+  // save_capture_annotation 的 png 是真 PNG 字节。后端另存新资产并记
+  // original_asset_id，**不覆盖**原图。同一个 operationId 重试回到同一资产。
+  save_capture_annotation: Cmd<{
+    operationId: string
+    originalAssetId: string
+    png: number[]
+  }, AnnotationOutcome>
+  // open_pin_window 的 label 由后端按 pin-<asset id> 拼；前端只传资产 ID。
+  open_pin_window: Cmd<{ assetId: string; alwaysOnTop?: boolean | null }, string>
+  add_to_capture_shelf: Cmd<{ assetId: string }, ShelfItem[]>
+  remove_from_capture_shelf: Cmd<{ assetId: string }, ShelfItem[]>
+  list_capture_shelf: Cmd<{}, ShelfItem[]>
+  open_capture_shelf_window: Cmd<{}, string>
+  // engine 必填：'local' 本机（不联网）/ 'api' 外部 provider（联网，
+  // 返回的 endpoint 要先给用户看过再执行）。没有默认值。
+  recognize_capture_text: Cmd<{ assetId: string; engine: string }, CaptureTextRecognition>
   transcribe_voice_note: Cmd<{ voiceNoteId: string }, string>
   start_inbox_batch: Cmd<{}, void>
   pause_inbox_batch: Cmd<{}, void>
@@ -529,6 +644,11 @@ export type CommandMap = {
   get_calendar_sync_status: Cmd<{}, CalendarSyncStatus>
   get_today_brief: Cmd<{}, SmartSummaryRow>
   generate_daily_brief_cmd: Cmd<{}, IpcJsonObject>
+  // 周报：后端 ai::reports 早就有 generate/get_latest_weekly_summary，但前端从来没接。
+  // 首页"本周规划 / 周末复盘"按钮打开的是一个永远没有正文、且"重新生成"按钮
+  //  emits 到虚空里的模态框——缺的就是这两条契约。
+  get_latest_weekly_summary: Cmd<{}, SmartSummaryRow>
+  generate_weekly_summary_cmd: Cmd<{}, IpcJsonObject>
 
   // ── 文书引擎 ──
   list_docsy_templates: Cmd<{}, TemplateListResponse>
@@ -696,6 +816,20 @@ export type CommandMap = {
   trigger_feishu_push: Cmd<{}, string>
   start_clipboard_monitor: Cmd<{}, void>
   capture_screenshot: Cmd<{}, string>
+
+  // ── 统一捕获资产（V2 规格 §5.1）──
+  // 与上面三个老命令并存：`capture_screenshot` 是兼容包装（内部生成 operationId），
+  // 这几个是新协议的门面。取消是 `status:'cancelled'` 的正常结果，不是错误。
+  capture_screen: Cmd<{ operationId: string; mode?: 'region' | 'window' | null }, CaptureScreenResult>
+  capture_clipboard_item: Cmd<{
+    operationId: string
+    preferred?: 'auto' | 'text' | 'image' | null
+  }, CaptureClipboardResult>
+  import_capture_file: Cmd<{ operationId: string; sourcePath: string }, CaptureOutcome>
+  get_capture_asset_info: Cmd<{ assetId: string }, CaptureAssetInfo>
+  // 前端只给 asset ID；后端按库里的相对路径解析，绝不把任意路径交给 WebView。
+  read_capture_asset: Cmd<{ assetId: string; variant?: 'original' | null }, ReadCaptureAssetResult>
+
   capture_clipboard: Cmd<{}, string>
   save_voice_note: Cmd<{ audioBase64: string; mimeType: string; durationSeconds: number }, string>
   delete_case: Cmd<{ id: string; origin?: string | null; proposalToken?: string | null }, void>
@@ -718,4 +852,449 @@ export type CommandMap = {
   }, CaseImportReport>
   excel_import_subtable: Cmd<{ filePath: string; sheetName: string; config: SubtableImportConfig }, SubtableImportReport>
   feishu_import_bitable_subtable: Cmd<{ appToken: string; tableId: string; config: SubtableImportConfig }, SubtableImportReport>
+
+  // ── 案卷管理插件（dossier）· M0：只读资料库 + 根登记，无文件写入口 ──
+  // 根与扫描（设计文档 §13）：注册根需确认；扫描只读。
+  register_dossier_root: Cmd<{
+    uri: string
+    kind: DossierRootKind
+    protectionPolicy: DossierProtectionPolicy
+  }, import('./bindings').DossierRoot>
+  list_dossier_roots: Cmd<{}, import('./bindings').DossierRoot[]>
+  set_dossier_root_online_state: Cmd<{
+    rootId: string
+    onlineState: DossierOnlineState
+  }, import('./bindings').DossierRoot>
+  // 写许可检查（只读）：对 protected / readonly 根返回 allowed=false + 明确原因。
+  check_dossier_root_writable: Cmd<{ rootId: string }, import('./bindings').DossierRootWriteAccess>
+  import_dossier_manifest: Cmd<{
+    rootId: string
+    jsonlPath: string
+    afterRelativePath?: string | null
+  }, import('./bindings').DossierImportReport>
+  scan_dossier_root: Cmd<
+    { rootId: string; options: DossierScanOptionsInput },
+    import('./bindings').DossierScanReport
+  >
+  // 材料查询（只读）
+  list_dossier_intake: Cmd<
+    { resolution?: DossierResolution | null; limit?: number | null },
+    import('./bindings').DossierIntakeItem[]
+  >
+  triage_dossier_intake: Cmd<
+    { rootId?: string | null; limit?: number | null },
+    import('./bindings').DossierTriageReport
+  >
+  // 逻辑裁决（不移动文件、不改物理路径）
+  resolve_dossier_intake: Cmd<{
+    intakeId: string
+    resolution: DossierResolution
+    resolvedBy?: string | null
+    candidateIndex?: number | null
+  }, import('./bindings').DossierIntakeItem>
+  defer_dossier_intake: Cmd<{ intakeId: string }, import('./bindings').DossierIntakeItem>
+  get_dossier_library: Cmd<{}, import('./bindings').DossierLibraryView[]>
+  get_dossier_file_detail: Cmd<{ fileId: string }, Record<string, unknown>>
+  list_dossier_collections: Cmd<{}, Record<string, unknown>[]>
+  list_dossier_collection_links: Cmd<{}, Record<string, unknown>[]>
+  list_dossier_scan_modes: Cmd<{}, string[]>
+  // ── 案卷管理插件（dossier）· M1.2：命名策略与术语表（只读渲染 + 术语核定） ──
+  list_dossier_naming_policies: Cmd<{}, import('./bindings').DossierNamingPolicy[]>
+  list_dossier_glossary: Cmd<
+    { policyId: string; unconfirmedOnly?: boolean | null },
+    import('./bindings').DossierGlossaryTerm[]
+  >
+  upsert_dossier_glossary_term: Cmd<
+    {
+      policyId: string
+      sourceTerm: string
+      targetTerm: string
+      domain?: string | null
+      notes?: string | null
+    },
+    string
+  >
+  confirm_dossier_glossary_term: Cmd<
+    { termId: string; confirmedBy: string },
+    import('./bindings').DossierGlossaryTerm
+  >
+  unconfirm_dossier_glossary_term: Cmd<{ termId: string }, null>
+  preview_dossier_names: Cmd<
+    { policyId: string; fileIds: string[] },
+    import('./bindings').DossierNamePreview[]
+  >
+  // ── M1.3：视图规格与投影（投影是查询，不生成第二套物理目录树） ──
+  project_dossier: Cmd<
+    import('./bindings').DossierProjectionQuery,
+    import('./bindings').DossierProjection
+  >
+  list_dossier_saved_views: Cmd<{}, import('./bindings').DossierSavedView[]>
+  save_dossier_saved_view: Cmd<
+    {
+      viewId?: string | null
+      name: string
+      query: import('./bindings').DossierProjectionQuery
+      exportable?: boolean
+    },
+    import('./bindings').DossierSavedView
+  >
+  delete_dossier_saved_view: Cmd<{ viewId: string }, null>
+  project_dossier_saved_view: Cmd<
+    { viewId: string },
+    import('./bindings').DossierProjection
+  >
+  // ── M1.4：导出引擎（目标位置硬检查 + 冲突即停 + §11 状态机 + 覆盖证明） ──
+  list_dossier_export_dimensions: Cmd<{}, Record<string, unknown>>
+  list_dossier_export_specs: Cmd<{}, import('./bindings').DossierExportSpec[]>
+  save_dossier_export_spec: Cmd<
+    { specId?: string | null; input: import('./bindings').DossierExportSpecInput },
+    import('./bindings').DossierExportSpec
+  >
+  delete_dossier_export_spec: Cmd<{ specId: string }, null>
+  plan_dossier_export: Cmd<
+    { specId: string; actor?: string | null },
+    import('./bindings').DossierExportPlan
+  >
+  run_dossier_export: Cmd<{ exportId: string }, import('./bindings').DossierExportRun>
+  list_dossier_exports: Cmd<
+    { specId?: string | null },
+    import('./bindings').DossierExport[]
+  >
+  get_dossier_export_coverage: Cmd<
+    { exportId: string },
+    import('./bindings').DossierExportCoverage
+  >
+  recover_dossier_exports: Cmd<{}, import('./bindings').DossierExportRecovery[]>
+  rollback_dossier_export: Cmd<{ exportId: string }, number>
+  list_dossier_disclosure_events: Cmd<
+    { query: import('./bindings').DossierDisclosureQuery },
+    import('./bindings').DossierDisclosureEvent[]
+  >
+  get_dossier_disclosure_event: Cmd<
+    { eventId: string },
+    import('./bindings').DossierDisclosureEvent
+  >
+  list_dossier_disclosures_for_file: Cmd<
+    { fileId: string },
+    import('./bindings').DossierDisclosureEvent[]
+  >
+  list_dossier_disclosure_dimensions: Cmd<{}, Record<string, unknown>>
+  get_dossier_collection_views: Cmd<
+    { mirrorThreshold?: number | null },
+    import('./bindings').DossierCollectionViews
+  >
+  set_dossier_collection_link_status: Cmd<
+    { input: import('./bindings').DossierCollectionLinkInput; actor?: string | null },
+    null
+  >
+  list_dossier_revisions: Cmd<
+    { query: import('./bindings').DossierRevisionQuery },
+    import('./bindings').DossierRevision[]
+  >
+  get_dossier_revision: Cmd<
+    { revisionId: string },
+    import('./bindings').DossierRevision
+  >
+  get_dossier_head_revision: Cmd<
+    { fileId: string },
+    import('./bindings').DossierRevision | null
+  >
+  list_dossier_reverts: Cmd<{ fileId: string }, import('./bindings').DossierRevision[]>
+  get_dossier_revision_chain: Cmd<
+    { fileId: string },
+    import('./bindings').DossierRevisionChain
+  >
+  check_in_dossier_revision: Cmd<
+    { input: import('./bindings').DossierCheckInInput; actor?: string | null },
+    import('./bindings').DossierRevision
+  >
+  save_dossier_revision_in_place: Cmd<
+    { input: import('./bindings').DossierInPlaceSaveInput; actor?: string | null },
+    import('./bindings').DossierRevision
+  >
+  patch_dossier_revision_metadata: Cmd<
+    {
+      revisionId: string
+      patch: import('./bindings').DossierMetadataPatch
+      actor?: string | null
+    },
+    import('./bindings').DossierRevision
+  >
+  revert_dossier_revision: Cmd<
+    { input: import('./bindings').DossierRevertInput; actor?: string | null },
+    import('./bindings').DossierRevision
+  >
+  set_dossier_revision_protection: Cmd<
+    { revisionId: string; protection: string; reason: string; actor?: string | null },
+    import('./bindings').DossierRevision
+  >
+  delete_dossier_revision: Cmd<{ revisionId: string }, null>
+  check_dossier_file_renamable: Cmd<{ fileId: string }, null>
+  list_dossier_revision_dimensions: Cmd<{}, Record<string, unknown>>
+
+  // ── M2.4 锁 ──
+  list_dossier_locks: Cmd<
+    { query: import('./bindings').DossierLockQuery },
+    import('./bindings').DossierLock[]
+  >
+  get_dossier_lock_status: Cmd<
+    { fileId: string },
+    import('./bindings').DossierLockStatus
+  >
+  get_dossier_lock_policy: Cmd<
+    { fileId: string },
+    import('./bindings').DossierLockPolicy
+  >
+  acquire_dossier_lock: Cmd<
+    { input: import('./bindings').DossierAcquireLockInput },
+    import('./bindings').DossierLock
+  >
+  release_dossier_lock: Cmd<
+    { lockId: string; holder: string },
+    import('./bindings').DossierLock
+  >
+  force_release_dossier_lock: Cmd<
+    { lockId: string; actor: string; reason: string; operationId: string },
+    import('./bindings').DossierLock
+  >
+  force_release_dossier_locks_by_holder: Cmd<
+    { holder: string; actor: string; reason: string; operationId: string },
+    import('./bindings').DossierForceUnlockReport
+  >
+  force_release_dossier_locks_by_root: Cmd<
+    { rootId: string; actor: string; reason: string; operationId: string },
+    import('./bindings').DossierForceUnlockReport
+  >
+  list_dossier_expiring_locks: Cmd<
+    { withinSeconds: number },
+    import('./bindings').DossierLock[]
+  >
+
+  // ── M2.5 保留 ──
+  list_dossier_retention_policies: Cmd<{}, import('./bindings').DossierRetentionPolicy[]>
+  save_dossier_retention_policy: Cmd<
+    {
+      policyId?: string | null
+      input: import('./bindings').DossierRetentionPolicyInput
+      actor: string
+    },
+    import('./bindings').DossierRetentionPolicy
+  >
+  list_dossier_retention_pins: Cmd<
+    { targetType?: string | null; includeReleased: boolean },
+    import('./bindings').DossierRetentionPin[]
+  >
+  pin_dossier_object: Cmd<
+    { targetType: string; targetId: string; reason: string; actor: string },
+    import('./bindings').DossierRetentionPin
+  >
+  release_dossier_pin: Cmd<
+    { pinId: string; reason: string; actor: string },
+    import('./bindings').DossierRetentionPin
+  >
+  list_dossier_retention_holds: Cmd<
+    { includeReleased: boolean },
+    import('./bindings').DossierRetentionHold[]
+  >
+  create_dossier_retention_hold: Cmd<
+    {
+      name: string
+      scopeQueryJson?: string | null
+      reason: string
+      actor: string
+    },
+    import('./bindings').DossierRetentionHold
+  >
+  release_dossier_retention_hold: Cmd<
+    { holdId: string; actor: string },
+    import('./bindings').DossierRetentionHold
+  >
+  preview_dossier_destruction: Cmd<
+    { policyId: string },
+    import('./bindings').DestructionPlan
+  >
+  generate_dossier_destruction_operation: Cmd<
+    { policyId: string; actor: string },
+    import('./bindings').DestructionPlan
+  >
+  load_dossier_destruction_plan: Cmd<
+    { operationId: string },
+    import('./bindings').DestructionPlan
+  >
+  approve_dossier_destruction_operation: Cmd<
+    { operationId: string; approver: string },
+    import('./bindings').DestructionPlan
+  >
+  run_dossier_destruction_operation: Cmd<
+    { operationId: string; actor: string },
+    import('./bindings').DestructionRunReport
+  >
+  purge_dossier_archived_blob: Cmd<
+    { blobSha256: string; rootId: string; actor: string; operationId: string },
+    string
+  >
+  list_dossier_retention_dimensions: Cmd<{}, Record<string, unknown>>
+
+  // ── M2.6 变更摘要 ──
+  diff_dossier_files: Cmd<
+    { mode: string; baselinePath: string; targetPath: string },
+    import('./bindings').DiffResult
+  >
+
+  // ── M3.1–M3.3 远程同步 ──
+  pair_dossier_remote_root: Cmd<{ rootId: string; remoteRootId: string }, null>
+  refresh_dossier_remote_state: Cmd<
+    { rootId: string; options: import('./bindings').ObserveOptions },
+    import('./bindings').RemoteRefreshReport
+  >
+  list_dossier_remote_state: Cmd<
+    { rootId: string; state?: string | null },
+    import('./bindings').DossierRemoteStateRow[]
+  >
+  plan_dossier_sync: Cmd<
+    { rootId: string; actor: string; direction: string },
+    import('./bindings').DossierSyncPlan
+  >
+  run_dossier_sync: Cmd<
+    { jobId: string; actor: string },
+    import('./bindings').DossierSyncRunReport
+  >
+  list_dossier_sync_jobs: Cmd<
+    { rootId: string },
+    import('./bindings').DossierSyncJob[]
+  >
+  list_dossier_quarantine: Cmd<
+    { rootId: string },
+    import('./bindings').QuarantinedRemote[]
+  >
+  restore_dossier_quarantined: Cmd<
+    { rootId: string; path: string; actor: string },
+    import('./bindings').QuarantinedRemote
+  >
+  reclaim_dossier_quarantined: Cmd<
+    { rootId: string; paths: string[]; actor: string; operationId: string },
+    number
+  >
+  recover_dossier_sync: Cmd<
+    { rootId: string },
+    import('./bindings').SyncRecoveryReport
+  >
+  get_dossier_auto_sync: Cmd<
+    { rootId: string },
+    import('./bindings').AutoSyncState
+  >
+  pause_dossier_auto_sync: Cmd<
+    { rootId: string; reason: string },
+    import('./bindings').AutoSyncState
+  >
+  resume_dossier_auto_sync: Cmd<
+    { rootId: string; reason: string },
+    import('./bindings').AutoSyncState
+  >
+  list_dossier_sync_dimensions: Cmd<{}, Record<string, unknown>>
+  capture_dossier_structure_snapshot: Cmd<
+    { rootId: string; actor: string; note?: string | null },
+    import('./bindings').StructureSnapshot
+  >
+  list_dossier_structure_snapshots: Cmd<
+    { rootId: string },
+    import('./bindings').StructureSnapshot[]
+  >
+  load_dossier_snapshot_entries: Cmd<
+    { snapshotId: string },
+    import('./bindings').SnapshotEntry[]
+  >
+  diff_dossier_structure_snapshots: Cmd<
+    { fromSnapshotId?: string | null; toSnapshotId: string },
+    import('./bindings').SnapshotDiff
+  >
+  list_dossier_archive_copies: Cmd<
+    { rootId: string },
+    import('./bindings').ArchiveCopy[]
+  >
+  create_dossier_archive_copies: Cmd<
+    { rootId: string; archiveRoot: string; sources: [string, string][]; actor: string },
+    import('./bindings').ArchiveCopyReport
+  >
+  logically_delete_dossier_archive_copy: Cmd<
+    { rootId: string; location: string; actor: string; reason: string },
+    null
+  >
+  reclaim_dossier_archive_copy: Cmd<
+    { rootId: string; location: string; actor: string; operationId: string },
+    string
+  >
+  list_dossier_snapshot_dimensions: Cmd<{}, Record<string, unknown>>
+
+  // ── 任务 09：文件夹拖入预整理、压缩包透视、三级归属、标准案卷核心骨架 ──
+  // 只读扫描：不写任何东西，只回答「这些东西该怎么分、哪里有警告」。
+  scan_dossier_dropped_tree: Cmd<
+    { sourceRoot: string; excludedDirs: string[] },
+    import('./bindings').SkeletonPlanPreview
+  >
+  // 算一份阶段一执行计划。纯读：不建目录、不复制、不写库。
+  plan_dossier_skeleton: Cmd<
+    {
+      sourceRoot: string
+      skeletonRoot: string
+      actor: string
+      excludedDirs: string[]
+    },
+    import('./bindings').SkeletonPlanPreview
+  >
+  // 建批次并执行。计划先行，一个字节都不写之前先把计划落库。
+  create_dossier_skeleton_build: Cmd<
+    {
+      sourceRoot: string
+      skeletonRoot: string
+      actor: string
+      excludedDirs: string[]
+    },
+    import('./bindings').SkeletonBuildReport
+  >
+  // 唯一的物理写入口。中断后可重入。
+  run_dossier_skeleton_build: Cmd<
+    { buildId: string },
+    import('./bindings').SkeletonBuildReport
+  >
+  list_dossier_skeleton_builds: Cmd<{}, import('./bindings').SkeletonBuild[]>
+  load_dossier_skeleton_build: Cmd<
+    { buildId: string },
+    import('./bindings').SkeletonBuild | null
+  >
+  // 阶段二的一切派生都以 .dossier-skeleton.json 为唯一数据源。
+  read_dossier_skeleton_manifest: Cmd<
+    { skeletonRoot: string },
+    import('./bindings').SkeletonManifest
+  >
+  // 虚拟投影：只算不写，不生成第二套物理目录树。
+  project_dossier_skeleton: Cmd<
+    { skeletonRoot: string; projection: string },
+    import('./bindings').SkeletonProjection
+  >
+  // 实体派生：目标必须在骨架根与所有已登记根之外。
+  materialize_dossier_derivation: Cmd<
+    { buildId: string; projection: string; targetRoot: string; actor: string },
+    import('./bindings').DerivationResult
+  >
+  // 两档护栏。界面在用户按下按钮之前就要告诉他这个按钮走哪档。
+  dossier_adoption_guardrail: Cmd<
+    {
+      levels: string[]
+      caseCount: number
+      hasInformationPreservationWarning: boolean
+    },
+    import('./bindings').GuardrailDecision
+  >
+  list_dossier_guardrail_matrix: Cmd<{}, import('./bindings').GuardrailDecision[]>
+  list_dossier_skeleton_dimensions: Cmd<{}, Record<string, unknown>>
+  /**
+   * 第三类 AI 初筛。只取首页/关键片段；结果连同原文依据写
+   * dossier_field_observations（source_type='ai'）。
+   * **不落盘到骨架**——落盘要人工确认，这是另一个动作。
+   */
+  screen_dossier_doubtful: Cmd<
+    import('./bindings').DoubtfulScreenRequest,
+    import('./bindings').DoubtfulScreenResult
+  >
 }

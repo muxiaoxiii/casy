@@ -15,7 +15,7 @@ import { casyContext } from '../../../core/plugin/context'
 import { useLocalDay } from '../../../shared/useLocalDay'
 import { AlarmClock, ArrowRight, Calendar, Check, Clock, Collection, Delete, Edit, Folder, Hide, Lock, More, Refresh, RefreshLeft, Star, Timer } from '../../../shared/icons'
 import {
-  isOverdue, formatDate, getWaitingDays,
+  isOverdue, formatDate, getWaitingDays, daysUntil,
   getTaskTypeLabel, getTaskTypeColor,
 } from '../utils/taskDisplay'
 
@@ -48,6 +48,8 @@ export interface RowTask {
 }
 
 const recurrenceSkips = ref<string[]>([])
+/** 跳过日期读取失败的原因——不能静默变成"没有跳过记录" */
+const recurrenceSkipsError = ref('')
 
 const props = defineProps<{
   task: RowTask
@@ -59,8 +61,6 @@ const props = defineProps<{
   /** A1-4 子任务 */
   hasChildren?: boolean
   expanded?: boolean
-  /** 序时参考：今日重点星标（仅 today 透视启用） */
-  focusable?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -74,7 +74,6 @@ const emit = defineEmits<{
   (e: 'reviewed', task: RowTask): void
   (e: 'follow-up', task: RowTask): void
   (e: 'toggle-expand', task: RowTask): void
-  (e: 'toggle-focus', task: RowTask): void
   /** W2：推迟到某日（父级弹出日期选择） */
   (e: 'defer', task: RowTask): void
   /** 计划到指定日期（与"稍后"预设同一机制：snooze custom） */
@@ -89,18 +88,27 @@ const emit = defineEmits<{
 
 const done = computed(() => props.task.completed === 1)
 const dueText = computed(() => props.task.dueDate || props.task.deadline || '')
-const overdue = computed(() => { todayStr.value; return !done.value && isOverdue(dueText.value) })
+
+// ⚠️ useLocalDay() 必须在使用它的 computed 之前声明。
+// 原实现把 `const todayStr = useLocalDay()` 放在文件第 139 行，而 overdue /
+// deadlineDaysLeft / waitingDays 都在上面读 todayStr.value。之所以没炸，
+// 纯粹因为 computed 是惰性的、模板求值发生在 setup 返回之后——这是运气不是设计。
+// 任何提前求值（例如将来加一个 immediate watch、或把这几个 computed 传给
+// 同步使用的工具函数）都会抛 TDZ ReferenceError。
+const todayStr = useLocalDay()
+
+const overdue = computed(() => !done.value && isOverdue(dueText.value))
 
 /** 期限通道分级（bunny 10 第 4 步）：已完成 R4，3 日内 R1，7 日内 R2，其余 R3 */
-const deadlineDaysLeft = computed(() => {
-  if (!dueText.value || done.value) return null
-  const due = new Date(`${dueText.value.slice(0, 10)}T00:00:00`)
-  const today = new Date(`${todayStr.value}T00:00:00`)
-  return Math.round((due.getTime() - today.getTime()) / 86400000)
-})
+const deadlineDaysLeft = computed(() => (done.value ? null : daysUntil(dueText.value)))
 const deadlineLevel = computed<'R1' | 'R2' | 'R3' | 'R4' | null>(() => {
   if (!dueText.value) return null
   if (done.value) return 'R4'
+  // daysUntil 对无效日期返回 null（见 shared/utils/date.ts）。
+  // 原实现是 `new Date(\`${dueText.slice(0,10)}T00:00:00\`)` 后直接相减，
+  // 遇到 '2026/09/25' 这类历史脏数据得到 Invalid Date → NaN，
+  // 而 NaN <= 3 / NaN <= 7 全是 false，于是落到 'R3'，
+  // DeadlineChip 就把字面量 "R3 · NaN 天"画在卡片上。
   const days = deadlineDaysLeft.value
   if (days === null) return null
   if (days <= 3) return 'R1'
@@ -108,17 +116,50 @@ const deadlineLevel = computed<'R1' | 'R2' | 'R3' | 'R4' | null>(() => {
   return 'R3'
 })
 const waitingDays = computed(() =>
-  (todayStr.value, props.task.taskType === 'waiting' ? getWaitingDays(props.task) : 0)
+  (props.task.taskType === 'waiting' ? getWaitingDays(props.task) : 0)
 )
 
-const focused = computed(() => props.task.isFocus === 1)
-
 /** T3：重复规则的可读标签（与编辑表单的选项一致） */
-/** T3：已记录的跳过日期（仅重复任务有意义） */
-watch(() => props.task?.id, id => {
-  if (!id) { recurrenceSkips.value = []; return }
+
+// 跳过记录的读取序号：父级 loadTasks() 会整体替换 tasks 数组，
+// 可能连着触发多次 watch，慢响应不能覆盖新响应。
+let skipReadSeq = 0
+
+/**
+ * T3：已记录的跳过日期（仅重复任务有意义）。
+ *
+ * **watch 的是 task 对象本身，不只是 task.id。** 原实现 watch `props.task?.id`，
+ * 而"跳过下一次重复"/"恢复重复"之后父级 `loadTasks()` 只换数组内容、
+ * `:key="task.id"` 不变 → 组件实例复用、props.task.id 不变 → watch 不触发 →
+ * 菜单里的跳过日期一直是旧的，要等这一行卸载重挂才刷新。
+ */
+watch(() => props.task, task => {
+  const id = task?.id
+  if (!id) { recurrenceSkips.value = []; recurrenceSkipsError.value = ''; return }
+  const seq = ++skipReadSeq
+  // 立刻清空：父级 TasksView 没有给 TaskRow 加 :key，实例会跨 id 复用，
+  // 不清的话新 id 的菜单里会短暂挂着上一条任务的跳过日期，点下去
+  // 就是"用新 id + 旧日期"去调 unskip-recurrence。
+  recurrenceSkips.value = []
+  recurrenceSkipsError.value = ''
   void casyContext.tasks.recurrenceSkips(id).then(result => {
-    if (result.ok && Array.isArray(result.data)) recurrenceSkips.value = result.data
+    if (seq !== skipReadSeq) return
+    // 原实现只判 result.ok && Array.isArray，没有 else 也没有 .catch：
+    // 浏览器/mock 模式下 list_recurrence_skips 没有 mock 实现，
+    // tauriCallSafe 返回 {ok:false}，整个失败被静默吞掉，
+    // 用户看到的是"恢复某日的重复"菜单项永远不出现，且没有任何地方说明原因。
+    if (result.ok && Array.isArray(result.data)) {
+      recurrenceSkips.value = result.data
+    } else {
+      recurrenceSkips.value = []
+      recurrenceSkipsError.value = result.error || '跳过记录读取失败'
+      console.warn('读取重复跳过记录失败', id, result.error)
+    }
+  }).catch(error => {
+    if (seq !== skipReadSeq) return
+    recurrenceSkips.value = []
+    recurrenceSkipsError.value = String(error)
+    console.warn('读取重复跳过记录失败', id, error)
   })
 }, { immediate: true })
 
@@ -136,7 +177,6 @@ const recurrenceLabel = computed(() => {
 })
 
 /** W2：推迟中（deferUntil 晚于今天，本地日期字符串比较即可） */
-const todayStr = useLocalDay()
 const deferActive = computed(
   () => !!props.task.deferUntil && props.task.deferUntil > todayStr.value
 )
@@ -146,6 +186,19 @@ function caseName(id: string | null | undefined): string {
 }
 function areaName(id: string | null | undefined): string {
   return id && props.resolveAreaName ? props.resolveAreaName(id) : ''
+}
+
+/**
+ * 行主体的回车 / 空格。
+ *
+ * `isComposing` 期间这两个键是输入法在确认候选字，不是"打开这一行"。
+ * 本组件今天行内没有可编辑节点，所以这是个潜伏缺陷；但 `.task-content`
+ * 一旦加进输入框（行内改名之类），立刻就会变成"选完字行被打开了"。
+ * 与 AreasDialog / TasksView 的子步骤框同一口径。
+ */
+function onRowEnter(event: KeyboardEvent) {
+  if (event.isComposing) return
+  emit('open', props.task)
 }
 </script>
 
@@ -160,22 +213,17 @@ function areaName(id: string | null | undefined): string {
     }"
   >
     <!-- 子任务展开钮（Things3 惯例：有子项时显示） -->
-    <span
+    <button
       v-if="hasChildren"
+      type="button"
       class="twistie"
       :class="{ open: expanded }"
+      :aria-expanded="expanded"
+      aria-label="展开子任务"
+      title="展开子任务"
       @click.stop="emit('toggle-expand', task)"
-    >▸</span>
+    >▸</button>
     <span v-else class="twistie-spacer" />
-
-    <!-- 今日重点星标 -->
-    <span
-      v-if="focusable"
-      class="focus-star"
-      :class="{ on: focused }"
-      :title="focused ? '取消重点' : '设为今日重点'"
-      @click.stop="emit('toggle-focus', task)"
-    >★</span>
 
     <!-- 完成圆圈：Things3 式填充动画 -->
     <button type="button" role="checkbox" :aria-checked="done" :aria-label="task.taskName" class="task-check" :class="{ done }" @click="emit('toggle', task)">
@@ -183,17 +231,20 @@ function areaName(id: string | null | undefined): string {
     </button>
 
     <!-- 任务内容 -->
-    <div class="task-content" role="button" tabindex="0" :aria-label="'编辑任务：' + task.taskName" @keydown.enter.prevent="emit('open', task)" @keydown.space.prevent="emit('open', task)" @click="emit('open', task)">
+    <!-- 不能带 role="button"：这一层里住着一个真的 <button>（催办），
+         按钮套按钮-role 会让读屏软件把整行念成一个按钮、而它的子项也是按钮。
+         保留 tabindex + aria-label，键盘照样到得了。回车/空格加 isComposing 守卫——
+         合成期间回车是确认候选字，不是"打开"。 -->
+    <div class="task-content" tabindex="0" :aria-label="'编辑任务：' + task.taskName" @keydown.enter.prevent="onRowEnter" @keydown.space.prevent="onRowEnter" @click="emit('open', task)">
       <div class="task-title ui-row">
         <span class="task-name-text" :class="{ struck: done }">{{ task.taskName }}</span>
-        <el-tag
+        <span
           v-if="task.taskType && task.taskType !== 'action'"
-          :color="getTaskTypeColor(task.taskType)"
-          size="small"
-          effect="dark"
+          class="type-tag"
+          :class="`is-${getTaskTypeColor(task.taskType)}`"
         >
           {{ getTaskTypeLabel(task.taskType) }}
-        </el-tag>
+        </span>
       </div>
 
       <div class="task-meta">
@@ -213,8 +264,8 @@ function areaName(id: string | null | undefined): string {
           {{ recurrenceLabel }}
         </span>
 
-        <span v-if="task.flagged === 1" class="meta-item flagged ui-row">
-          <el-icon color="#F59E0B"><Star /></el-icon>
+        <span v-if="task.flagged === 1" class="meta-item flagged ui-row" title="已旗标">
+          <el-icon><Star /></el-icon>
         </span>
 
         <span
@@ -271,7 +322,7 @@ function areaName(id: string | null | undefined): string {
     <!-- 操作区：Review 透视显示回顾闭环，其余为语义菜单 -->
     <div class="task-actions">
       <template v-if="perspective === 'review'">
-        <span v-if="task.nextReviewDate" class="review-info">下次回顾 {{ task.nextReviewDate }}</span>
+        <span v-if="task.nextReviewDate" class="review-info">下次回顾 {{ formatDate(task.nextReviewDate) }}</span>
         <el-button size="small" type="primary" plain class="review-btn" @click="emit('reviewed', task)">
           已回顾
         </el-button>
@@ -307,7 +358,11 @@ function areaName(id: string | null | undefined): string {
               divided
               @click="emit('unskip-recurrence', task, skipped)"
             >
-              恢复 {{ skipped }} 的重复
+              恢复 {{ formatDate(skipped) }} 的重复
+            </el-dropdown-item>
+            <!-- 跳过记录读不到时说明原因，而不是让上面的菜单项凭空消失 -->
+            <el-dropdown-item v-if="recurrenceSkipsError" disabled>
+              <span style="color: var(--el-color-warning)">{{ recurrenceSkipsError }}</span>
             </el-dropdown-item>
             <el-dropdown-item
               v-if="perspective === 'inbox'"
@@ -361,33 +416,26 @@ function areaName(id: string | null | undefined): string {
 </template>
 
 <style scoped>
-/* ── 子任务展开钮 ── */
+/* ── 子任务展开钮 ──
+   原来是裸 <span> + @click：键盘到不了，全局 focus-visible 环也不吃它
+   （workspace.css 那条选择器只覆盖 button/a/input/[tabindex]）。 */
 .twistie {
   width: 14px;
   flex-shrink: 0;
   text-align: center;
   font-size: 11px;
   color: var(--c-text-secondary);
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font-family: inherit;
   cursor: pointer;
-  transition: transform var(--motion-fast) var(--ease-out);
+  transition: transform var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out);
   user-select: none;
 }
 .twistie.open { transform: rotate(90deg); }
 .twistie:hover { color: var(--c-text); }
 .twistie-spacer { width: 14px; flex-shrink: 0; }
-
-.focus-star {
-  width: 16px;
-  flex-shrink: 0;
-  text-align: center;
-  font-size: 13px;
-  line-height: 1;
-  color: var(--gray-300);
-  cursor: pointer;
-  transition: transform var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out);
-}
-.focus-star:hover { transform: scale(1.25); }
-.focus-star.on { color: var(--c-warning); }
 
 /* ── 行容器 ── */
 .task-card {
@@ -423,7 +471,7 @@ function areaName(id: string | null | undefined): string {
   box-sizing: border-box;
   position: relative;
   overflow: hidden;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+  box-shadow: var(--shadow-sm);
   transition:
     border-color var(--motion-fast) var(--ease-out),
     background-color var(--motion-fast) var(--ease-out),
@@ -458,11 +506,14 @@ function areaName(id: string | null | undefined): string {
   position: relative;
   z-index: 1;
   font-size: 11px;
-  color: #ffffff;
+  /* 对勾画在 --c-success 的填充上：写死 #ffffff 在三个暗色主题下是
+     1.8~3.2:1（docket-dark #83d3ae / solarized-dark #A2B62D / dark #5E9E80），
+     整行唯一的"已完成"记号几乎看不见。 */
+  color: var(--c-success-contrast);
   opacity: 0;
   transform: scale(0.4) rotate(-30deg);
   transition:
-    opacity var(--motion-fast) ease-out,
+    opacity var(--motion-fast) var(--ease-out),
     transform var(--motion-base) var(--ease-spring);
 }
 .task-check:hover {
@@ -482,7 +533,35 @@ function areaName(id: string | null | undefined): string {
 }
 
 /* ── 内容区 ── */
-.task-content { flex: 1; min-width: 0; cursor: pointer; }
+/* `.task-content` 是这一行的主点击目标（cursor:pointer + @click），但自己没有任何
+    hover 反馈——唯一的暗示来自父级 TasksView 的 `:deep(.task-card:hover)`，
+   换个宿主（案件详情、GlobalSearch 结果）就把这个控件变成一块没有反应的板。
+   这里补一层自己的背景过渡，不抢 `.task-card` 的边框/阴影那条。 */
+.task-content {
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+  border-radius: var(--c-radius);
+  padding: 2px 4px;
+  margin: -2px -4px;
+  transition: background var(--motion-fast) var(--ease-out);
+}
+.task-content:hover { background: var(--c-bg-hover); }
+
+/* 任务类型徽标：`--c-*-light` 底 + `--c-*` 字。原来是 el-tag + effect="dark"
+   + EP palette 的 hex，白字压 #E6A23C 只有 2.2:1，且那四个 hex 不属于任何主题。 */
+.type-tag {
+  flex-shrink: 0;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 18px;
+  background: var(--c-bg-subtle);
+  color: var(--c-text-secondary);
+}
+.type-tag.is-warning { background: var(--c-warning-light); color: var(--c-warning); }
+.type-tag.is-info { background: var(--c-info-light); color: var(--c-info); }
+.type-tag.is-secondary { background: var(--c-bg-subtle); color: var(--c-text-secondary); }
 
 .task-title {
   font-size: 14px;
@@ -504,7 +583,7 @@ function areaName(id: string | null | undefined): string {
 }
 .task-name-text.struck {
   background-size: 100% 1px;
-  color: var(--c-text-secondary, var(--c-text-secondary));
+  color: var(--c-text-secondary);
 }
 
 .task-meta {
@@ -515,27 +594,35 @@ function areaName(id: string | null | undefined): string {
   color: var(--c-text-secondary);
 }
 .meta-item { gap: 3px; }
-.meta-item.case { color: var(--c-primary, #409EFF); }
-.meta-item.area { color: var(--c-success, #67C23A); }
-.meta-item.deadline.overdue { color: var(--c-danger, #F56C6C); }
-.meta-item.waiting { color: var(--c-warning, #E6A23C); }
-.meta-item.flagged { color: #F59E0B; }
-.meta-item.estimated { color: var(--gray-500); }
+/* 下面这些 `var(--c-x, #EPhex)` 的回退值永远不可能生效——8 套主题每一个都定义了
+   这些 token。留着只会让人以为缺 token 时会落到 EP 的亮色 palette 上，
+   而真缺的时候 silent 降级比报错更糟。 */
+.meta-item.case { color: var(--c-primary); }
+.meta-item.area { color: var(--c-success); }
+.meta-item.deadline.overdue { color: var(--c-danger); }
+.meta-item.waiting { color: var(--c-warning); }
+.meta-item.flagged { color: var(--c-warning); }
+.meta-item.estimated { color: var(--c-text-secondary); }
 .meta-item.blocked { color: var(--c-text-secondary); }
 
-.waiting-days { color: var(--c-danger, #F56C6C); white-space: nowrap; }
-.waiting-warning { color: #F59E0B; font-weight: 500; }
-.follow-up-btn { margin-left: 8px; font-size: 11px; padding: 2px 6px; }
+.waiting-days { color: var(--c-danger); white-space: nowrap; }
+/* #F59E0B 是 Element Plus 的 amber，8 套主题里没有一个等于它；而上一行
+   `.meta-item.waiting` 用的是 --c-warning，于是"等了 3 天以上"的等待任务
+   会在同一行里并排显示两种不同的黄。 */
+.waiting-warning { color: var(--c-warning); font-weight: 500; }
+.follow-up-btn { margin-left: 8px; font-size: 11px; padding: 2px 6px; transition: color var(--motion-fast) var(--ease-out), background var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out); }
 .meta-item.context {
   color: var(--c-text-secondary);
   background: var(--c-bg-subtle);
   padding: 1px 5px;
   border-radius: 3px;
 }
-.meta-item.deferred { color: var(--gray-500); }
+.meta-item.deferred { color: var(--c-text-secondary); }
+/* #5b7a9e 是第 9 种"主题"里才有的蓝：8 套主题一个都不等于它，暗色卡片上只有 3.8:1。
+   语义上这就是 info（"被推迟了"是提示而不是危险），用 --c-info。 */
 .meta-item.deferred.active {
-  color: #5b7a9e;
-  background: color-mix(in srgb, #5b7a9e 12%, transparent);
+  color: var(--c-info);
+  background: var(--c-info-light);
   padding: 1px 6px;
   border-radius: 4px;
 }
@@ -544,11 +631,11 @@ function areaName(id: string | null | undefined): string {
   margin-right: 8px;
   font-size: 12px;
   padding: 4px 10px;
-  --el-button-border-color: #5b7a9e;
-  --el-button-text-color: #5b7a9e;
-  --el-button-hover-border-color: #5b7a9e;
-  --el-button-hover-text-color: #ffffff;
-  --el-button-hover-bg-color: #5b7a9e;
+  --el-button-border-color: var(--c-info);
+  --el-button-text-color: var(--c-info);
+  --el-button-hover-border-color: var(--c-info);
+  --el-button-hover-text-color: var(--c-info-contrast);
+  --el-button-hover-bg-color: var(--c-info);
 }
 
 /* ── 操作区 ── */
@@ -556,7 +643,7 @@ function areaName(id: string | null | undefined): string {
 
 .review-info {
   font-size: 11px;
-  color: var(--c-text-secondary, var(--c-text-secondary));
+  color: var(--c-text-secondary);
   margin-right: 8px;
   white-space: nowrap;
 }
@@ -567,7 +654,7 @@ function areaName(id: string | null | undefined): string {
   --el-button-border-color: var(--c-info);
   --el-button-text-color: var(--c-info);
   --el-button-hover-border-color: var(--c-info);
-  --el-button-hover-text-color: #ffffff;
+  --el-button-hover-text-color: var(--c-info-contrast);
   --el-button-hover-bg-color: var(--c-info);
 }
 </style>

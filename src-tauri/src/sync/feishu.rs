@@ -41,12 +41,27 @@ const KEYCHAIN_SERVICE: &str = "com.casy.feishu";
 const KEY_APP_ID: &str = "app_id";
 const KEY_APP_SECRET: &str = "app_secret";
 
-/// 保存飞书凭证（Keychain 与本地数据库双重保障）
+/// 保存飞书凭证。
+///
+/// app_secret 走 `secure_settings_secret`：SQLite 里只留 `keychain:v1:<account>`
+/// 引用，明文只进系统钥匙串。
+///
+/// app_id 不是机密，仍按原样明文存放（前端要回显它）。
+///
+/// 这里原来是"双重保障"——keychain 写一份，再把**明文** secret 写进 settings 表。
+/// 后果不只是难看：
+///   * `feishu_app_secret` 已是 `settings_secret_type` 登记的凭据键，于是
+///     `get_settings` 会回 `feishu_app_secret_needs_migration = true` 且永远为真；
+///   * 备份把整个加密库推到 WebDAV，明文 secret 跟着走一遍"云同步"，
+///     而产品对外承诺的是密钥在系统钥匙串；
+///   * 与 smtp_pass / caldav_pass / webdav_password / ocr.api_key 的写法不一致，
+///     后来人容易照着这条路径再加新的明文凭据。
 pub fn save_feishu_credentials(app_id: &str, app_secret: &str) -> Result<()> {
     let clean_id = app_id.trim();
     let clean_secret = app_secret.trim();
 
-    // 1. 尝试写入 OS Keychain
+    // 1. 继续写入 OS Keychain：老版本只认这两个 keyring 条目，
+    //    load_feishu_credentials 也优先从这里读，删掉会让升级用户掉登录录。
     if let Ok(entry_id) = keyring::Entry::new(KEYCHAIN_SERVICE, KEY_APP_ID) {
         let _ = entry_id.set_password(clean_id);
     }
@@ -54,12 +69,11 @@ pub fn save_feishu_credentials(app_id: &str, app_secret: &str) -> Result<()> {
         let _ = entry_secret.set_password(clean_secret);
     }
 
-    // 2. 双重持久化到本地加密 SQLite 设置
-    if let Ok(conn) = crate::db::open_db() {
-        let _ = crate::db::set_setting(&conn, "feishu_app_id", clean_id);
-        let _ = crate::db::set_setting(&conn, "feishu_app_secret", clean_secret);
-    }
-
+    // 2. 持久化到本地加密 SQLite 设置（secret 只存引用）
+    let conn = crate::db::open_db()?;
+    let stored_secret = crate::credentials::secure_settings_secret("feishu_app_secret", clean_secret)?;
+    crate::db::set_setting(&conn, "feishu_app_id", clean_id)?;
+    crate::db::set_setting(&conn, "feishu_app_secret", &stored_secret)?;
     Ok(())
 }
 
@@ -82,7 +96,8 @@ pub fn load_feishu_credentials() -> Result<(String, String)> {
         return Ok((id, secret));
     }
 
-    // 2. 降级从 SQLite settings 读取
+    // 2. 降级从 SQLite settings 读取。resolve_settings_secret 会解出
+    //    `keychain:v1:` 引用；老版本留下的明文值也照原样可用（legacy 分支）。
     if let Ok(conn) = crate::db::open_db() {
         let id_from_db = crate::db::get_setting(&conn, "feishu_app_id")
             .ok()
@@ -90,7 +105,7 @@ pub fn load_feishu_credentials() -> Result<(String, String)> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
-        let secret_from_db = crate::db::get_setting(&conn, "feishu_app_secret")
+        let secret_from_db = crate::credentials::resolve_settings_secret(&conn, "feishu_app_secret")
             .ok()
             .flatten()
             .map(|s| s.trim().to_string())
@@ -320,6 +335,18 @@ async fn call_feishu_api(
             anyhow::bail!("飞书 API 错误 ({}): {}", status, resp_body);
         }
 
+        // 飞书的业务错误码是**HTTP 200 + body.code != 0**：字段被改名/删除、
+        // 权限不足、单元格取值校验失败，全都是这个形状。原来只有读取类助手
+        // 各自检查 code，两条写入路径（更新记录、创建记录）直接 `Ok(_) =>`
+        // 当成成功——于是 sync_map 被标成 'synced'、attempts 归零、界面弹
+        // "推送完成"，而数据一个字节都没进多维表格，再也不会被重试。
+        // 收在这里，所有调用方一起生效。
+        let code = resp_body["code"].as_i64().unwrap_or(0);
+        if code != 0 {
+            let msg = resp_body["msg"].as_str().unwrap_or("未知错误");
+            anyhow::bail!("飞书 API 业务错误 [{}]: {}", code, msg);
+        }
+
         return Ok(resp_body);
     }
     anyhow::bail!("飞书 API 调用超过最大重试次数")
@@ -516,26 +543,155 @@ pub async fn list_bitable_records(
     })
 }
 
+/// 一页响应里与分页有关的部分。
+///
+/// 抽成结构体是为了让翻页决策不依赖 HTTP：`list_bitable_records` 给的是
+/// `BitableRecordsPage`，两个同步路径给的是原始 `body`，两者都能归一到这里。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PageCursor {
+    pub has_more: bool,
+    pub page_token: Option<String>,
+}
+
+impl PageCursor {
+    /// 从原始响应体读游标（两个同步路径用）。
+    pub(crate) fn from_body(body: &serde_json::Value) -> Self {
+        Self {
+            has_more: body["data"]["has_more"].as_bool().unwrap_or(false),
+            page_token: body["data"]["page_token"].as_str().map(|s| s.to_owned()),
+        }
+    }
+}
+
+/// 翻页决策：本页之后还有没有下一页，有的话用哪个令牌。
+///
+/// - `Ok(None)`：`has_more = false`，正常拉完，可以收工。
+/// - `Ok(Some(token))`：用这个令牌拉下一页。
+/// - `Err(...)`：**分页不完整**。调用方必须当失败处理，绝不能静默收工——
+///   残缺的拉取算成成功，界面会显示"上次拉取：刚刚"而数据只搬了一半。
+///
+/// 三种不完整的情况：
+/// 1. `has_more = true` 却没有 `page_token`：下一轮 URL 不带这个参数，
+///    等于把第 1 页重新拉一遍，同一批记录被重复计入（sync_feishu_pull_inner
+///    里还会全部 "skipped"），直到翻页上限耗尽。
+/// 2. `page_token` 是空串：同上。
+/// 3. `page_token` 是刚刚用过的那一个：翻页原地打转，永远到不了最后一页。
+///    上游的令牌是单调推进的，重复只可能是响应被复用或串了页。
+pub(crate) fn next_page_token(cursor: &PageCursor, used_tokens: &[String]) -> Result<Option<String>> {
+    if !cursor.has_more {
+        return Ok(None);
+    }
+    let token = cursor
+        .page_token
+        .as_deref()
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("飞书响应标记 has_more=true 却没有 page_token，分页不完整")
+        })?;
+    if used_tokens.iter().any(|seen| seen == token) {
+        anyhow::bail!("飞书返回了重复的 page_token，分页在原地打转，已中止");
+    }
+    Ok(Some(token.to_owned()))
+}
+
+/// 翻页决策在**同步路径**上的落地。
+///
+/// 返回 `true` 表示可以继续拉下一页（并把新令牌写回 `page_token`）；
+/// 返回 `false` 表示到此为止。分页不完整时**必须写进 `errors`**——
+/// 同步路径的约定是"有失败就不刷新成功时间戳"（见 `record_pull_outcome`），
+/// 所以写进 errors 同时办成了两件事：用户看得到，时间戳不会撒谎。
+/// 静默 `break` 是这条路径上原来的写法，也是它把残缺拉取算成成功的原因。
+pub(crate) fn advance_sync_page(
+    body: &serde_json::Value,
+    page_token: &mut Option<String>,
+    used_tokens: &mut Vec<String>,
+    errors: &mut Vec<String>,
+) -> bool {
+    match next_page_token(&PageCursor::from_body(body), used_tokens) {
+        Ok(Some(token)) => {
+            used_tokens.push(token.clone());
+            *page_token = Some(token);
+            true
+        }
+        Ok(None) => false,
+        Err(error) => {
+            log::warn!("飞书分页不完整，停止翻页: {error}");
+            errors.push(format!("{error}"));
+            false
+        }
+    }
+}
+
+/// 同步翻页的硬上限。
+///
+/// 两个同步路径原来是裸 `loop {}`：上游只要一直给 `has_more=true` 就永远
+/// 停不下来。翻页决策本身已经会因缺令牌/重复令牌报错，这里再兜一层底——
+/// 空页也继续翻页之后，这一层就是唯一的终止保证了。
+const MAX_SYNC_PAGES: usize = 1000;
+
+/// 同步成功后刷新状态。**有任何失败就不刷新时间戳**。
+///
+/// 原来无条件写 `feishu_last_pull_at`，于是 50 条里挂 40 条也显示
+/// "上次拉取：刚刚 / 拉取记录数 10"，用户据此认为两边已经一致。
+/// 抽成函数是为了让这条不变量在两个同步路径上只有一份实现，也能被直接测。
+fn record_pull_outcome(conn: &Connection, report: &FeishuSyncReport) -> Result<()> {
+    update_sync_metadata(conn, "feishu_last_pull_count", &report.pulled.to_string())?;
+    if report.errors.is_empty() {
+        update_sync_metadata(conn, "feishu_last_pull_at", &report.synced_at)?;
+    }
+    Ok(())
+}
+
+/// 自动翻页拉完全部记录（最多 `max_pages` 页）。
+///
+/// **分页不完整时返回 `Err`，绝不返回残缺列表**：调用方拿到一个短列表
+/// 无法知道它少了多少，只会当成"这个表就这么点记录"。
+/// 空页不是终止条件——`has_more=true` 且带着有效令牌时继续翻页。
+async fn paginate<T, F, Fut>(max_pages: usize, mut fetch: F) -> Result<Vec<T>>
+where
+    F: FnMut(&str) -> Fut,
+    Fut: std::future::Future<Output = Result<(Vec<T>, PageCursor)>>,
+{
+    let mut all = Vec::new();
+    let mut page_token = String::new();
+    let mut used_tokens: Vec<String> = Vec::new();
+    for _ in 0..max_pages {
+        let (items, cursor) = fetch(&page_token).await?;
+        all.extend(items);
+        match next_page_token(&cursor, &used_tokens)? {
+            Some(token) => {
+                used_tokens.push(token.clone());
+                page_token = token;
+            }
+            None => break,
+        }
+    }
+    Ok(all)
+}
+
 /// 获取所有记录（自动分页，最多获取 max_pages 页）
 pub async fn list_all_bitable_records(
     app_token: &str,
     table_id: &str,
     max_pages: usize,
 ) -> Result<Vec<BitableRecordInfo>> {
-    let mut all_records = Vec::new();
-    let mut page_token = String::new();
-
-    for _ in 0..max_pages {
-        let page = list_bitable_records(app_token, table_id, &page_token).await?;
-        let has_more = page.has_more;
-        all_records.extend(page.items);
-        if !has_more {
-            break;
+    paginate(max_pages, |page_token: &str| {
+        // 令牌必须归 async 块所有：闭包的入参借自调用点，直接搬进 async move
+        // 会让返回的 future 带上借用的生命周期，与 `FnMut(&str) -> Fut` 的
+        // 单类型约束对不上。
+        let page_token = page_token.to_owned();
+        async move {
+            let page = list_bitable_records(app_token, table_id, &page_token).await?;
+            Ok((
+                page.items,
+                PageCursor {
+                    has_more: page.has_more,
+                    page_token: page.page_token,
+                },
+            ))
         }
-        page_token = page.page_token.unwrap_or_default();
-    }
-
-    Ok(all_records)
+    })
+    .await
 }
 
 /// 飞书字段类型码 → 类型名
@@ -911,8 +1067,9 @@ pub async fn sync_feishu_pull_inner(app_token: &str, table_id: &str) -> Result<F
 
     let conn = crate::db::open_db()?;
     let mut page_token: Option<String> = None;
+    let mut used_tokens: Vec<String> = Vec::new();
 
-    loop {
+    for page_index in 0..MAX_SYNC_PAGES {
         let token = auth.get_token().await?;
 
         // 构建请求 URL
@@ -937,10 +1094,10 @@ pub async fn sync_feishu_pull_inner(app_token: &str, table_id: &str) -> Result<F
             .cloned()
             .unwrap_or_default();
 
-        if items.is_empty() {
-            break;
-        }
-
+        // 空页不再是"停止翻页"的理由：has_more=true 却给空页时下面跟着令牌
+        // 继续走，只有 has_more=false 才是真的拉完了。原来无条件 break，
+        // 于是一次空页就把一次还没拉完的同步静默收尾、还刷上成功时间戳。
+        // items 为空时下面的 for 自然是空转，不需要额外的分支。
         for item in &items {
             match pull_one_record(&conn, item) {
                 Ok(action) => {
@@ -957,20 +1114,21 @@ pub async fn sync_feishu_pull_inner(app_token: &str, table_id: &str) -> Result<F
             }
         }
 
-        // 翻页
-        let has_more = body["data"]["has_more"].as_bool().unwrap_or(false);
-        if !has_more {
+        // 翻页。has_more=true 却没有 page_token（或令牌重复）时，advance_sync_page
+        // 会把"分页不完整"写进 report.errors——于是时间戳不会被刷新，
+        // 用户在界面上看得到这次同步没做完。静默 break 是原来的写法。
+        if !advance_sync_page(&body, &mut page_token, &mut used_tokens, &mut report.errors) {
             break;
         }
-        page_token = body["data"]["page_token"].as_str().map(|s| s.to_string());
 
         // 限流间隔
         tokio::time::sleep(Duration::from_millis(200)).await;
+        if page_index + 1 == MAX_SYNC_PAGES {
+            log::warn!("飞书拉取达到单次翻页上限 {MAX_SYNC_PAGES} 页，本次同步可能不完整");
+        }
     }
 
-    // 更新同步状态到 settings
-    update_sync_metadata(&conn, "feishu_last_pull_at", &report.synced_at)?;
-    update_sync_metadata(&conn, "feishu_last_pull_count", &report.pulled.to_string())?;
+    record_pull_outcome(&conn, &report)?;
 
     Ok(report)
 
@@ -997,11 +1155,15 @@ fn pull_one_record(conn: &Connection, item: &serde_json::Value) -> Result<String
     let record_id = item["record_id"].as_str().context("记录缺少 record_id")?;
     let fields = &item["fields"];
 
-    // 查 sync_map
+    // 查 sync_map。**必须带 local_table**：sync_map 的唯一键是
+    // (local_table, local_id, remote_source)，remote_id 本身不唯一。少了这个条件，
+    // 同一张飞书表先按本地表 cases 导入、再改成 tasks 导入第二次时，
+    // tasks 这一轮会解析到 cases 的映射，然后把用户的案件行改掉。
+    // 这条 pull 路径写死是 cases（下面就是 update_local_case / insert_case_from_feishu）。
     let existing: Option<(String, String, Option<String>)> = conn
         .query_row(
             "SELECT local_id, sync_status, remote_updated FROM sync_map
-             WHERE remote_id = ?1 AND remote_source = 'feishu'",
+             WHERE remote_id = ?1 AND remote_source = 'feishu' AND local_table = 'cases'",
             params![record_id],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
@@ -1019,7 +1181,7 @@ fn pull_one_record(conn: &Connection, item: &serde_json::Value) -> Result<String
 
         let locally_changed: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM cases c JOIN sync_map sm ON sm.local_id=c.id
-             WHERE sm.remote_id=?1 AND sm.remote_source='feishu'
+             WHERE sm.remote_id=?1 AND sm.remote_source='feishu' AND sm.local_table='cases'
              AND (c.updated_at >= COALESCE(sm.last_synced_at,'') OR sm.sync_status != 'synced'))",
             [record_id], |row| row.get(0),
         )?;
@@ -1030,7 +1192,7 @@ fn pull_one_record(conn: &Connection, item: &serde_json::Value) -> Result<String
 
         conn.execute(
             "UPDATE sync_map SET remote_updated = ?1, sync_status = 'synced',
-             last_synced_at = ?2 WHERE remote_id = ?3 AND remote_source = 'feishu'",
+             last_synced_at = ?2 WHERE remote_id = ?3 AND remote_source = 'feishu' AND local_table = 'cases'",
             params![new_remote_updated, now_local(), record_id],
         )?;
 
@@ -1299,10 +1461,18 @@ pub async fn sync_feishu_push_inner(app_token: &str, table_id: &str) -> Result<F
             .await
             {
                 Ok(body) => {
+                    // 创建成功但没有 record_id 时不能写空串：`remote_id = ''`
+                    // 是 Some("") 而不是 None，下一次推送会走 PUT
+                    // `.../records/` 这条路，永远失败；而 get_push_items 的
+                    // `updated_at > last_synced_at` 也不会再选中这一行。
+                    // 宁可报错走 attempts/backoff，让用户看到"创建失败"。
                     let new_remote_id = body["data"]["record"]["record_id"]
                         .as_str()
-                        .unwrap_or("")
-                        .to_string();
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("飞书创建响应缺少 record_id：{}", body)
+                        })?;
                     conn.execute(
                         "UPDATE sync_map SET remote_id = ?1, sync_status = 'synced',
                          last_synced_at = ?2, local_updated = ?3, attempts = 0,
@@ -1335,9 +1505,11 @@ pub async fn sync_feishu_push_inner(app_token: &str, table_id: &str) -> Result<F
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
-    // 更新同步状态
-    update_sync_metadata(&conn, "feishu_last_push_at", &report.synced_at)?;
-    update_sync_metadata(&conn, "feishu_last_push_count", &report.pushed.to_string())?;
+    // 更新同步状态。同样：有失败就不刷新，别让"推送完成"掩盖 40 条失败。
+    if report.errors.is_empty() {
+        update_sync_metadata(&conn, "feishu_last_push_at", &report.synced_at)?;
+        update_sync_metadata(&conn, "feishu_last_push_count", &report.pushed.to_string())?;
+    }
 
     Ok(report)
 
@@ -1544,7 +1716,7 @@ pub fn is_feishu_configured() -> bool {
 
 /// Only allow SQL identifiers that are real columns of a known local table.
 /// Prevents IPC-controlled `local_table`/`local_column` from becoming SQL injection.
-fn validate_sync_identifier(conn: &rusqlite::Connection, table: &str, column: Option<&str>) -> Result<()> {
+pub(crate) fn validate_sync_identifier(conn: &rusqlite::Connection, table: &str, column: Option<&str>) -> Result<()> {
     anyhow::ensure!(
         !table.is_empty()
             && table.len() <= 64
@@ -1615,8 +1787,9 @@ pub async fn sync_table_pull(
         validate_sync_identifier(&conn, local_table, Some(&mapping.local_column))?;
     }
     let mut page_token: Option<String> = None;
+    let mut used_tokens: Vec<String> = Vec::new();
 
-    loop {
+    for page_index in 0..MAX_SYNC_PAGES {
         let token = auth.get_token().await?;
 
         let mut url = format!(
@@ -1640,10 +1813,9 @@ pub async fn sync_table_pull(
             .cloned()
             .unwrap_or_default();
 
-        if items.is_empty() {
-            break;
-        }
-
+        // 空页不再是"停止翻页"的理由，理由同 sync_feishu_pull_inner：
+        // has_more=true 却给空页时下面跟着令牌继续走，只有 has_more=false
+        // 才收工。items 为空时下面的 for 自然是空转，不需要额外的分支。
         for item in &items {
             let record_id = item["record_id"].as_str().unwrap_or("").to_string();
             if record_id.is_empty() {
@@ -1680,8 +1852,8 @@ pub async fn sync_table_pull(
             // 查找已有映射
             let existing: Option<String> = conn
                 .query_row(
-                    "SELECT local_id FROM sync_map WHERE remote_id = ?1 AND remote_source = 'feishu'",
-                    params![record_id],
+                    "SELECT local_id FROM sync_map WHERE remote_id = ?1 AND remote_source = 'feishu' AND local_table = ?2",
+                    params![record_id, local_table],
                     |row| row.get(0),
                 )
                 .ok();
@@ -1690,8 +1862,8 @@ pub async fn sync_table_pull(
                 // 更新
                 let old_remote: Option<String> = conn
                     .query_row(
-                        "SELECT remote_updated FROM sync_map WHERE remote_id = ?1 AND remote_source = 'feishu'",
-                        params![record_id],
+                        "SELECT remote_updated FROM sync_map WHERE remote_id = ?1 AND remote_source = 'feishu' AND local_table = ?2",
+                        params![record_id, local_table],
                         |row| row.get(0),
                     )
                     .ok()
@@ -1731,8 +1903,8 @@ pub async fn sync_table_pull(
 
                 conn.execute(
                     "UPDATE sync_map SET remote_updated = ?1, sync_status = 'synced',
-                     last_synced_at = ?2 WHERE remote_id = ?3 AND remote_source = 'feishu'",
-                    params![last_modified, now_local(), record_id],
+                     last_synced_at = ?2 WHERE remote_id = ?3 AND remote_source = 'feishu' AND local_table = ?4",
+                    params![last_modified, now_local(), record_id, local_table],
                 )?;
 
                 report.pulled += 1;
@@ -1842,18 +2014,20 @@ pub async fn sync_table_pull(
             }
         }
 
-        // 翻页
-        let has_more = body["data"]["has_more"].as_bool().unwrap_or(false);
-        if !has_more {
+        // 翻页。与 sync_feishu_pull_inner 同一套判定：缺令牌/重复令牌都写进
+        // report.errors，于是成功时间戳不会被刷新——静默 break 会把残缺的
+        // 拉取显示成"上次拉取：刚刚"。
+        if !advance_sync_page(&body, &mut page_token, &mut used_tokens, &mut report.errors) {
             break;
         }
-        page_token = body["data"]["page_token"].as_str().map(|s| s.to_string());
 
         tokio::time::sleep(Duration::from_millis(200)).await;
+        if page_index + 1 == MAX_SYNC_PAGES {
+            log::warn!("飞书关联表拉取达到单次翻页上限 {MAX_SYNC_PAGES} 页，本次同步可能不完整");
+        }
     }
 
-    update_sync_metadata(&conn, "feishu_last_pull_at", &report.synced_at)?;
-    update_sync_metadata(&conn, "feishu_last_pull_count", &report.pulled.to_string())?;
+    record_pull_outcome(&conn, &report)?;
 
     Ok(report)
 
@@ -2021,10 +2195,18 @@ pub async fn sync_table_push(
             .await
             {
                 Ok(body) => {
+                    // 创建成功但没有 record_id 时不能写空串：`remote_id = ''`
+                    // 是 Some("") 而不是 None，下一次推送会走 PUT
+                    // `.../records/` 这条路，永远失败；而 get_push_items 的
+                    // `updated_at > last_synced_at` 也不会再选中这一行。
+                    // 宁可报错走 attempts/backoff，让用户看到"创建失败"。
                     let new_remote_id = body["data"]["record"]["record_id"]
                         .as_str()
-                        .unwrap_or("")
-                        .to_string();
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("飞书创建响应缺少 record_id：{}", body)
+                        })?;
                     conn.execute(
                         "UPDATE sync_map SET remote_id = ?1, sync_status = 'synced',
                          last_synced_at = ?2, local_updated = ?3, attempts = 0,
@@ -2056,8 +2238,10 @@ pub async fn sync_table_push(
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
-    update_sync_metadata(&conn, "feishu_last_push_at", &report.synced_at)?;
-    update_sync_metadata(&conn, "feishu_last_push_count", &report.pushed.to_string())?;
+    if report.errors.is_empty() {
+        update_sync_metadata(&conn, "feishu_last_push_at", &report.synced_at)?;
+        update_sync_metadata(&conn, "feishu_last_push_count", &report.pushed.to_string())?;
+    }
 
     Ok(report)
 
@@ -2421,5 +2605,439 @@ mod push_backoff_tests {
         let ids: Vec<&str> = items.iter().map(|i| i.map_id.as_str()).collect();
         assert_eq!(ids, vec!["m1", "m3", "m4"]);
         assert_eq!(items.iter().find(|i| i.map_id == "m4").unwrap().attempts, 5);
+    }
+}
+
+#[cfg(test)]
+mod credential_storage_tests {
+    use super::*;
+
+    fn isolated_profile() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        // 隔离资料库会让 secure_settings_secret 主动拒绝写系统凭据，
+        // 于是"保存失败"这条路是可复现的——正好用来钉住错误传播。
+        std::env::set_var("CASY_TEST_DATA_DIR", dir.path());
+        crate::db::enable_test_mode();
+        dir
+    }
+
+    fn settings_table(conn: &Connection) {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)",
+        )
+        .unwrap();
+    }
+
+    /// 凭据写不进去时必须报错。
+    /// 旧实现两条写入都是 `let _ =`，DB 不可用也返回 Ok，
+    /// 前端据此弹「飞书凭证已保存」——一个撒谎的成功提示。
+    #[test]
+    fn saving_credentials_reports_failure_instead_of_claiming_success() {
+        let _profile = isolated_profile();
+        assert!(
+            save_feishu_credentials("cli-app", "super-secret").is_err(),
+            "隔离资料库下写不了系统凭据，必须向上传播而不是假装成功"
+        );
+    }
+
+    /// 升级兼容：老版本在 settings 表里留的是明文 secret。改动之后
+    /// `load_feishu_credentials` 的降级分支改走 `resolve_settings_secret`，
+    /// 它的 legacy 分支必须原样返回明文，否则老用户保存一次配置后同步直接断。
+    #[test]
+    fn legacy_plaintext_rows_still_resolve_after_the_change() {
+        let _profile = isolated_profile();
+        // 用内存库，别走 db::open_db() 的连接池：ManagedConnection 还持着句柄时
+        // 再开一条连接就是 "database is locked"。
+        let conn = Connection::open_in_memory().unwrap();
+        settings_table(&conn);
+        conn.execute("INSERT INTO settings VALUES('feishu_app_secret','legacy-plaintext')", [])
+            .unwrap();
+        let resolved =
+            crate::credentials::resolve_settings_secret(&conn, "feishu_app_secret").unwrap();
+        assert_eq!(resolved.as_deref(), Some("legacy-plaintext"));
+    }
+
+    /// `keychain:v1:` 引用在隔离资料库下必须报错，而不能把引用串本身当成密码用——
+    /// 否则同步会拿着 "keychain:v1:settings-xxxx" 去请求 tenant_access_token。
+    #[test]
+    fn keychain_reference_in_an_isolated_profile_is_an_error_not_a_password() {
+        let _profile = isolated_profile();
+        let conn = Connection::open_in_memory().unwrap();
+        settings_table(&conn);
+        conn.execute(
+            "INSERT INTO settings VALUES('feishu_app_secret','keychain:v1:settings-abc')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            crate::credentials::resolve_settings_secret(&conn, "feishu_app_secret").is_err(),
+            "隔离资料库不能读系统凭据，必须显式失败"
+        );
+    }
+}
+
+#[cfg(test)]
+mod api_error_code_tests {
+    use super::*;
+
+    /// 只回一次响应的 fixture：状态码 + body 都可配。
+    async fn one_shot(status: u16, body: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                header.push(socket.read_u8().await.unwrap());
+            }
+            socket
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+        });
+        (url, handle)
+    }
+
+    async fn call(url: &str) -> Result<serde_json::Value> {
+        let client = Client::builder().build().unwrap();
+        let mut limiter = RateLimiter::new(100.0);
+        call_feishu_api(&client, &mut limiter, HttpMethod::Put, url, "token", None).await
+    }
+
+    /// 核心回归：飞书的业务错误是 **HTTP 200 + body.code != 0**（字段被改名/删除、
+    /// 权限不足、单元格取值校验失败）。原来 `call_feishu_api` 只看 HTTP 状态就
+    /// `return Ok(resp_body)`，于是两条写入路径（更新记录、创建记录）的
+    /// `Ok(_) =>` 分支把它当成成功：sync_map 被标成 'synced'、attempts 归零、
+    /// 界面弹"推送完成"，而数据一个字节都没进多维表格，再也不会被重试。
+    #[tokio::test]
+    async fn a_business_error_under_http_200_is_an_error_not_a_success() {
+        let (url, server) = one_shot(
+            200,
+            r#"{"code":1254045,"msg":"FieldNotFoundError","data":{}}"#,
+        )
+        .await;
+        let error = call(&url).await.unwrap_err().to_string();
+        assert!(error.contains("1254045"), "错误里要带飞书的业务码：{error}");
+        assert!(error.contains("FieldNotFoundError"), "错误里要带飞书的说明：{error}");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_clean_response_still_succeeds() {
+        let (url, server) = one_shot(200, r#"{"code":0,"msg":"success","data":{"ok":true}}"#).await;
+        let body = call(&url).await.unwrap();
+        assert_eq!(body["data"]["ok"], serde_json::json!(true));
+        server.await.unwrap();
+    }
+
+    /// 没有 code 字段的老样式响应不能被打成错误（向后兼容）。
+    #[tokio::test]
+    async fn a_response_without_a_code_field_is_not_an_error() {
+        let (url, server) = one_shot(200, r#"{"data":{"record":{"record_id":"rec1"}}}"#).await;
+        assert!(call(&url).await.is_ok());
+        server.await.unwrap();
+    }
+
+    /// HTTP 层错误仍然优先：不能因为 body 里没 code 就把 500 当成功。
+    #[tokio::test]
+    async fn an_http_error_is_still_an_error() {
+        let (url, server) = one_shot(500, r#"{"msg":"boom"}"#).await;
+        assert!(call(&url).await.is_err());
+        server.await.unwrap();
+    }
+}
+
+/// 翻页完整性（P1：残缺拉取被当成成功）
+///
+/// 这一族测试钉住的是同一件事：**分页没走完就不许收工**。修前的三个翻页点
+/// 都是"有 has_more 却没有 page_token 就静默 break"，于是残缺的拉取算成成功
+/// ——界面显示"上次拉取：刚刚"，而数据只搬过来了前几页。
+#[cfg(test)]
+mod pagination_integrity_tests {
+    use super::*;
+
+    fn cursor(has_more: bool, token: Option<&str>) -> PageCursor {
+        PageCursor {
+            has_more,
+            page_token: token.map(|t| t.to_owned()),
+        }
+    }
+
+    /// 一页响应体。`page_token` 传 None 表示这个键**不存在**，传 Some("")
+    /// 表示存在但为空串——两者都必须算"没有令牌"。
+    fn body(has_more: bool, token: Option<&str>, items: usize) -> serde_json::Value {
+        let mut data = serde_json::json!({ "has_more": has_more, "items": vec![serde_json::json!({}); items] });
+        if let Some(token) = token {
+            data["page_token"] = serde_json::json!(token);
+        }
+        serde_json::json!({ "code": 0, "data": data })
+    }
+
+    fn report_with(errors: Vec<String>) -> FeishuSyncReport {
+        FeishuSyncReport {
+            pulled: 7,
+            pushed: 0,
+            created: 0,
+            updated: 0,
+            skipped: 0,
+            errors,
+            synced_at: "2026-11-15 10:00:00".to_owned(),
+        }
+    }
+
+    fn settings_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL)",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn setting(conn: &Connection, key: &str) -> Option<String> {
+        conn.query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap()
+        .flatten()
+    }
+
+    // ── next_page_token：翻页决策本身 ─────────────────────────────────
+
+    #[test]
+    fn no_more_pages_is_a_clean_finish_not_an_error() {
+        // 有令牌也给 false 时也要收工，不能反过来被令牌牵着走
+        assert_eq!(next_page_token(&cursor(false, Some("t1")), &[]).unwrap(), None);
+        assert_eq!(next_page_token(&cursor(false, None), &[]).unwrap(), None);
+    }
+
+    #[test]
+    fn a_valid_token_advances_to_the_next_page() {
+        assert_eq!(
+            next_page_token(&cursor(true, Some("t1")), &[]).unwrap(),
+            Some("t1".to_owned())
+        );
+    }
+
+    /// 核心回归：has_more=true 却没有 page_token 时必须是错误。
+    /// 修前是静默 break——下一轮 URL 不带 page_token，等于把第 1 页重新拉一遍，
+    /// 同一批记录被重复计入（sync_feishu_pull_inner 里还会全部 "skipped"）。
+    #[test]
+    fn a_missing_page_token_is_a_pagination_error_not_a_silent_stop() {
+        for token in [None, Some("")] {
+            let error = next_page_token(&cursor(true, token), &[]).unwrap_err();
+            assert!(
+                error.to_string().contains("分页不完整"),
+                "错误必须说清分页没走完：{error}"
+            );
+        }
+    }
+
+    /// 重复令牌：拿到刚刚用过的那一个，翻页原地打转，永远到不了最后一页。
+    #[test]
+    fn a_repeated_page_token_is_a_pagination_error() {
+        let used = vec!["t1".to_owned(), "t2".to_owned()];
+        let error = next_page_token(&cursor(true, Some("t2")), &used).unwrap_err();
+        assert!(error.to_string().contains("重复"), "{error}");
+        // 没用过的令牌照常放行
+        assert_eq!(
+            next_page_token(&cursor(true, Some("t3")), &used).unwrap(),
+            Some("t3".to_owned())
+        );
+    }
+
+    // ── advance_sync_page：同步路径上的落地 ───────────────────────────
+
+    #[test]
+    fn a_clean_page_advances_the_token_without_touching_errors() {
+        let mut page_token = None;
+        let mut used = Vec::new();
+        let mut errors = Vec::new();
+        assert!(advance_sync_page(
+            &body(true, Some("t1"), 3),
+            &mut page_token,
+            &mut used,
+            &mut errors
+        ));
+        assert_eq!(page_token.as_deref(), Some("t1"));
+        assert_eq!(used, vec!["t1".to_owned()]);
+        assert!(errors.is_empty(), "正常翻页不能凭空造一条失败");
+    }
+
+    #[test]
+    fn the_last_page_stops_without_reporting_an_error() {
+        let mut page_token = Some("t1".to_owned());
+        let mut errors = Vec::new();
+        assert!(!advance_sync_page(
+            &body(false, None, 0),
+            &mut page_token,
+            &mut Vec::new(),
+            &mut errors
+        ));
+        assert!(errors.is_empty(), "拉完了不是失败：{errors:?}");
+    }
+
+    /// 核心回归：分页不完整时，同步路径必须把它写进 report.errors。
+    /// 写进去的同时成功时间戳就不会被刷新（见 record_pull_outcome 的测试）。
+    #[test]
+    fn an_incomplete_pagination_lands_in_report_errors() {
+        for token in [None, Some("")] {
+            let mut page_token = None;
+            let mut errors = Vec::new();
+            assert!(
+                !advance_sync_page(
+                    &body(true, token, 3),
+                    &mut page_token,
+                    &mut Vec::new(),
+                    &mut errors
+                ),
+                "分页不完整必须停止翻页"
+            );
+            assert_eq!(errors.len(), 1, "必须记下这一条失败：{errors:?}");
+            assert!(errors[0].contains("分页不完整"), "{:?}", errors);
+            assert!(page_token.is_none(), "没有令牌就不该往前挪");
+        }
+    }
+
+    #[test]
+    fn a_repeated_token_lands_in_report_errors() {
+        let mut page_token = Some("t1".to_owned());
+        let mut used = vec!["t1".to_owned()];
+        let mut errors = Vec::new();
+        assert!(!advance_sync_page(
+            &body(true, Some("t1"), 3),
+            &mut page_token,
+            &mut used,
+            &mut errors
+        ));
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("重复"), "{:?}", errors);
+    }
+
+    /// 空页 + has_more=true + 有效令牌：**继续翻页**，不当成拉完了。
+    /// 修前同步路径是 `if items.is_empty() { break }`，一次空页就静默收尾。
+    #[test]
+    fn an_empty_page_with_a_valid_token_keeps_paging() {
+        let mut page_token = None;
+        let mut errors = Vec::new();
+        assert!(advance_sync_page(
+            &body(true, Some("t1"), 0),
+            &mut page_token,
+            &mut Vec::new(),
+            &mut errors
+        ));
+        assert_eq!(page_token.as_deref(), Some("t1"));
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    // ── paginate：列表路径（必须 Err，不能返回残缺列表）───────────────
+
+    type ScriptedFut = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(Vec<String>, PageCursor)>> + Send>,
+    >;
+
+    /// 脚本化的取页器：按给定的游标序列依次返回。
+    ///
+    /// 交出装箱的 future 是为了与 `paginate` 的 `Fut` 泛型对齐——直接用
+    /// `async move` 块会让闭包的返回类型带上借用的生命周期。
+    fn scripted(pages: Vec<PageCursor>) -> impl FnMut(&str) -> ScriptedFut {
+        let mut index = 0usize;
+        move |_page_token: &str| {
+            let cursor = pages[index.min(pages.len() - 1)].clone();
+            index += 1;
+            Box::pin(async move { Ok((vec![format!("item-{index}")], cursor)) }) as ScriptedFut
+        }
+    }
+
+    #[tokio::test]
+    async fn paging_walks_every_page_and_passes_the_token_forward() {
+        let fetch = scripted(vec![
+            cursor(true, Some("t1")),
+            cursor(true, Some("t2")),
+            cursor(false, None),
+        ]);
+        let items = paginate(20, fetch).await.unwrap();
+        assert_eq!(items.len(), 3, "三页都要拿到");
+    }
+
+    /// 空页不是终止条件：has_more=true 且带着有效令牌时继续翻页成功。
+    #[tokio::test]
+    async fn an_empty_page_in_the_middle_still_finishes_the_walk() {
+        let fetch = scripted(vec![
+            cursor(true, Some("t1")),  // 空页
+            cursor(true, Some("t2")),  // 空页
+            cursor(false, None),       // 收尾
+        ]);
+        let items = paginate(20, fetch).await.unwrap();
+        assert_eq!(items.len(), 3, "空页也要翻过去，不能提前收工");
+    }
+
+    /// 核心回归：列表路径缺令牌时必须返回 Err，不能把残缺列表当成功交出去。
+    #[tokio::test]
+    async fn the_list_path_errors_instead_of_returning_a_truncated_list() {
+        for token in [None, Some("")] {
+            let fetch = scripted(vec![cursor(true, token), cursor(false, None)]);
+            let error = paginate(20, fetch).await.unwrap_err();
+            assert!(error.to_string().contains("分页不完整"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_list_path_errors_on_a_repeated_token() {
+        let fetch = scripted(vec![
+            cursor(true, Some("t1")),
+            cursor(true, Some("t1")), // 上游把同一个令牌又给了一遍
+            cursor(false, None),
+        ]);
+        let error = paginate(20, fetch).await.unwrap_err();
+        assert!(error.to_string().contains("重复"), "{error}");
+    }
+
+    /// max_pages 用尽时如实返回已经拿到的部分（调用方自己给了上限，
+    /// 这不是上游的分页不完整）。
+    #[tokio::test]
+    async fn exhausting_the_page_cap_returns_what_was_fetched() {
+        let fetch = scripted(vec![cursor(true, Some("t1")), cursor(true, Some("t2"))]);
+        let items = paginate(2, fetch).await.unwrap();
+        assert_eq!(items.len(), 2);
+    }
+
+    // ── record_pull_outcome：有失败就不刷新成功时间戳 ─────────────────
+
+    #[test]
+    fn a_clean_sync_stamps_the_success_time() {
+        let conn = settings_conn();
+        record_pull_outcome(&conn, &report_with(Vec::new())).unwrap();
+        assert_eq!(setting(&conn, "feishu_last_pull_at").as_deref(), Some("2026-11-15 10:00:00"));
+        assert_eq!(setting(&conn, "feishu_last_pull_count").as_deref(), Some("7"));
+    }
+
+    /// 核心回归：分页不完整（或任何失败）时时间戳必须是空的。
+    /// 否则界面显示"上次拉取：刚刚 / 拉取记录数 7"，用户据此认为两边已经一致。
+    #[test]
+    fn a_failed_sync_never_stamps_the_success_time() {
+        let conn = settings_conn();
+        record_pull_outcome(&conn, &report_with(vec!["飞书响应标记 has_more=true 却没有 page_token，分页不完整".to_owned()]))
+            .unwrap();
+        assert_eq!(
+            setting(&conn, "feishu_last_pull_at"),
+            None,
+            "有失败就不能刷新成功时间戳"
+        );
+        assert_eq!(
+            setting(&conn, "feishu_last_pull_count").as_deref(),
+            Some("7"),
+            "拉取条数仍然如实记下"
+        );
     }
 }

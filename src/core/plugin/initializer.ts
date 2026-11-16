@@ -1,7 +1,7 @@
 /**
  * 插件系统初始化器（真实实现）
  *
- * 启动时安装 9 个业务插件、注册 AI 提供商（从后端 get_ai_config 读取
+ * 启动时 10 个业务插件、注册 AI 提供商（从后端 get_ai_config 读取
  * 已配置的模式/模型，合并各提供商默认模型清单）。
  *
  * 设计哲学对齐：
@@ -20,8 +20,10 @@ import {
   InboxPlugin,
   ReminderPlugin,
   FilesPlugin,
+  DossierPlugin,
   SyncPlugin,
   SettingsPlugin,
+  ReportsPlugin,
 } from '../plugins'
 import { tauriCallSafe } from '../tauriBridge'
 
@@ -48,7 +50,7 @@ export async function initializePluginSystem(): Promise<void> {
   // 0. 业务服务（数据通路：ctx.cases / ctx.tasks / ...）
   await registerServices()
 
-  // 1. 业务插件（9 个）
+  // 1. 业务插件（12 个）
   const plugins = [
     new CasesPlugin(),
     new TasksPlugin(),
@@ -57,8 +59,10 @@ export async function initializePluginSystem(): Promise<void> {
     new InboxPlugin(),
     new ReminderPlugin(),
     new FilesPlugin(),
+    new DossierPlugin(),
     new SyncPlugin(),
     new SettingsPlugin(),
+    new ReportsPlugin(),
     new WorkspacePlugin(),
   ]
   for (const plugin of plugins) {

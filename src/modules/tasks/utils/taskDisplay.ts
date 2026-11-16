@@ -39,15 +39,25 @@ export function getTaskTypeLabel(type: string | null | undefined): string {
   return TASK_TYPE_LABELS[type ?? ''] ?? String(type ?? '')
 }
 
-const TASK_TYPE_COLORS: Record<string, string> = {
-  action: '#409EFF',
-  waiting: '#E6A23C',
-  delegated: '#909399',
-  someday: '#909399',
+/**
+ * 任务类型徽标的颜色**名字**（不是色值）。
+ *
+ * 原实现返回 Element Plus palette 的四个 hex，而 TaskRow 的 el-tag 带
+ * `effect="dark"`——EP 会把文字强制成白色，于是白字压 #E6A23C 只有 2.2:1、
+ * 压 #909399 只有 3.1:1。更要紧的是这四个 hex 在 8 套主题里一个都不存在，
+ * 暗色主题下整枚徽标是一块与周围无关的亮斑。
+ *
+ * 现在只返回语义名，由 TaskRow 的 scoped CSS 用 `--c-*-light` 底 + `--c-*` 字
+ * 拼出来（全仓通用的徽标拼法），对比度由各主题自己保证。
+ */
+const TASK_TYPE_TOKENS: Record<string, string> = {
+  waiting: 'warning',
+  delegated: 'info',
+  someday: 'secondary',
 }
 
 export function getTaskTypeColor(type: string | null | undefined): string {
-  return TASK_TYPE_COLORS[type ?? ''] ?? '#909399'
+  return TASK_TYPE_TOKENS[type ?? ''] ?? 'secondary'
 }
 
 /** 紧凑日期文案：今天/明天/中文短日期 */

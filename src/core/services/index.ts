@@ -16,8 +16,11 @@ import { TasksService } from './tasks'
 import { KnowledgeService } from './knowledge'
 import { CalendarService } from './calendar'
 import { InboxService } from './inbox'
+import { CaptureService } from './capture'
+import { StickyService } from './sticky'
 import { ReminderService } from './reminder'
 import { FilesService } from './files'
+import { DossierService } from './dossier'
 import { SyncService } from './sync'
 import { SettingsService } from './settings'
 import { AiService } from './ai'
@@ -42,8 +45,11 @@ export interface ServicesMap {
   knowledge: KnowledgeService
   calendar: CalendarService
   inbox: InboxService
+  capture: CaptureService
+  sticky: StickyService
   reminder: ReminderService
   files: FilesService
+  dossier: DossierService
   sync: SyncService
   ai: AiService
   docs: DocsService
@@ -67,8 +73,14 @@ export async function registerServices(): Promise<void> {
   casyContext.provide('knowledge', new KnowledgeService(casyContext), [])
   casyContext.provide('calendar', new CalendarService(casyContext), [])
   casyContext.provide('inbox', new InboxService(casyContext), ['cases', 'knowledge'])
+  casyContext.provide('capture', new CaptureService(casyContext), [])
+  // sticky 不 inject capture：附件只按 asset ID 交给 ctx.capture 读，
+  // 服务之间没有编译期依赖，测试里给半个桩也不会炸。
+  casyContext.provide('sticky', new StickyService(casyContext), [])
   casyContext.provide('reminder', new ReminderService(casyContext), ['cases', 'tasks', 'calendar'])
   casyContext.provide('files', new FilesService(casyContext), ['cases'])
+  // dossier 不依赖案件服务：项目级/待归类文件没有案件归属（case_id 可为空）。
+  casyContext.provide('dossier', new DossierService(casyContext), [])
   casyContext.provide('sync', new SyncService(casyContext), ['settings'])
   casyContext.provide('ai', new AiService(casyContext), [])
   casyContext.provide('docs', new DocsService(casyContext), [])
@@ -102,8 +114,11 @@ export {
   KnowledgeService,
   CalendarService,
   InboxService,
+  CaptureService,
+  StickyService,
   ReminderService,
   FilesService,
+  DossierService,
   SyncService,
   SettingsService,
   AiService,

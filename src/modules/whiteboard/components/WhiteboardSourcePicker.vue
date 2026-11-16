@@ -25,7 +25,12 @@ watch(()=>props.modelValue,open=>{if(open){scope.value='case';query.value='';voi
  <el-dialog :model-value="modelValue" title="选择引用来源" width="850px" class="whiteboard-source-dialog" append-to-body @update:model-value="emit('update:modelValue',$event)">
   <div class="source-search">
    <el-radio-group v-model="scope" aria-label="来源范围" @change="search()"><el-radio-button value="case">本案卷宗</el-radio-button><el-radio-button value="other">其他案件卷宗</el-radio-button><el-radio-button value="knowledge">知识库</el-radio-button></el-radio-group>
-   <el-input v-model="query" placeholder="搜索文件名、知识标题或正文" :prefix-icon="Search" clearable @keyup.enter="search()" @clear="search()"><template #append><el-button @click="search()">搜索</el-button></template></el-input>
+   <!-- 修前 @keyup.enter="search()" 没有 isComposing 守卫。Vue 3.5 的 runtime-dom
+     对键修饰符**没有**自动的 isComposing 保护（grep -rn isComposing node_modules/@vue/
+     零命中），而 Chromium/WebKit 里组合期 keyup.isComposing 仍为 true。
+     中文输入法下按 Enter 上词会顺手对半截拼音发起一次检索，
+     把用户正要挑的来源列表整个换掉。仓库里已有 13+ 处同一约定。 -->
+<el-input v-model="query" placeholder="搜索文件名、知识标题或正文" :prefix-icon="Search" clearable @keyup.enter="!$event.isComposing && search()" @clear="search()"><template #append><el-button @click="search()">搜索</el-button></template></el-input>
   </div>
   <el-alert v-if="error" :title="error" type="error" :closable="false" />
   <div class="source-browser" v-loading="loading">

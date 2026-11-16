@@ -61,6 +61,15 @@ pub(super) fn confirm(
             // 有案件才是期限；没有案件仍按任务落地（避免静默丢失用户输入）。
             let due = field("dueDate").or_else(|| field("remindAt"))
                 .ok_or_else(|| anyhow::anyhow!("请选择期限截止日"))?;
+            // 与 deadline_materialize / intake_proposals / calendar_events 保持一致：
+            // 截止日必须是 YYYY-MM-DD。此前这里不校验，一条格式不对的日期会让
+            // CalendarEvent::projection 抛 FromSqlConversionFailure，
+            // 整个 get_calendar_events 失败——用户看到的是"月历打不开"，
+            // 而错误信息里既没有记录 ID 也看不出是日期问题。
+            anyhow::ensure!(
+                due.len() == 10 && chrono::NaiveDate::parse_from_str(&due, "%Y-%m-%d").is_ok(),
+                "期限截止日格式应为 YYYY-MM-DD"
+            );
             let name = field("deadlineName").or_else(|| field("taskName")).or_else(|| field("name"))
                 .unwrap_or_else(|| content.clone());
             // 有案件才落 case_deadlines；没有案件仍按任务落地，避免静默丢失用户输入。

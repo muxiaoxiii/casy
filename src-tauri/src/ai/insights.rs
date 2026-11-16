@@ -191,17 +191,23 @@ fn parse_insights(response: &str) -> Vec<RawInsight> {
 }
 
 /// 生成隐性关联洞察：有界摘要 → AI → 落 ai_insights（pending，判重）
-/// 返回新落库条数；AI 未配置/调用失败/解析失败均静默降级
-pub fn generate_relation_insights(conn: &rusqlite::Connection) -> Result<usize> {
+/// 返回 (新落库条数, 是否降级)。
+///
+/// 第二个值必须往外传：原来三种"没干活"——AI 未配置、摘要为空、AI 调用失败——
+/// 全都返回 Ok(0)，命令再把它包成 {"inserted":0}，前端于是弹
+/// "分析完成，暂无新增洞察"。用户没配 AI 却被告知分析完成，
+/// 会以为库里真的没有隐性关联。有界摘要为空是正常空结果，
+/// 另外两种是降级，界面上必须说清楚。
+pub fn generate_relation_insights(conn: &rusqlite::Connection) -> Result<(usize, bool)> {
     let config = super::load_ai_config();
     if config.mode == "noop" {
         // AI 未配置：静默跳过（隐性关联本质是 AI 任务，不做规则版）
-        return Ok(0);
+        return Ok((0, true));
     }
 
     let summary = collect_bounded_summary(conn)?;
     if summary.trim().is_empty() {
-        return Ok(0);
+        return Ok((0, false));
     }
 
     let system_prompt = "你是专利律师工作中的关联分析助手。从给定的案件/决策/任务数据摘要中，\
@@ -238,7 +244,7 @@ pub fn generate_relation_insights(conn: &rusqlite::Connection) -> Result<usize> 
                 "failed",
                 Some(&e.to_string()),
             );
-            return Ok(0);
+            return Ok((0, true));
         }
     };
 
@@ -256,7 +262,8 @@ pub fn generate_relation_insights(conn: &rusqlite::Connection) -> Result<usize> 
             "completed",
             None,
         );
-        return Ok(0);
+        // AI 正常跑完但没产出：这是正常空结果，不是降级
+        return Ok((0, false));
     }
 
     // 判重：同 title+entity 且未被 rejected 的不重复插
@@ -325,7 +332,7 @@ pub fn generate_relation_insights(conn: &rusqlite::Connection) -> Result<usize> 
     );
 
     log::info!("关联洞察：落库 {} 条（待确认）", inserted);
-    Ok(inserted)
+    Ok((inserted, false))
 }
 
 // ============================================================

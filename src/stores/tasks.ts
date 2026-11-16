@@ -29,7 +29,7 @@ export interface CustomPerspective {
     completed?: boolean
     dateRange?: 'overdue' | 'today' | 'week' | 'month' | null
   }
-  sortBy?: 'dueDate' | 'priority' | 'createdAt' | 'todayIndex'
+  sortBy?: 'dueDate' | 'priority' | 'createdDate' | 'todayIndex' | 'createdAt'
   sortOrder?: 'asc' | 'desc'
   createdAt: string
 }
@@ -37,6 +37,15 @@ export interface CustomPerspective {
 export interface TasksState {
   tasks: GTDTask[]
   loading: boolean
+  /**
+   * 最近一次列表加载失败的原因；空串表示上一次加载成功。
+   *
+   * 原实现在 `result.ok` 为假时什么都不记，于是"加载失败"与"本来就没有任务"
+   * 对调用方完全同形。HomeView / CaseListView / AICompanionView 都直接渲染
+   * `tasks.length === 0` 的空态（"暂无任务"），后端一抖就显示成"你没有任务"。
+   * TasksView 有自己局部的 loadError 所以没被带坏——只有走 store 的路径会。
+   */
+  listError: string
   /** Monotonic load token so concurrent loadTasks cannot apply a stale list. */
   listRequest: number
   activePerspective: string
@@ -55,7 +64,11 @@ function taskSortValue(task: GTDTask, sortBy: NonNullable<CustomPerspective['sor
       return task.dueDate
     case 'priority':
       return task.priority
+    // 字段名是 createdDate（types/index.ts 的 Task）。这里同时收 'createdAt'：
+    // PerspectiveManager 早期把选项值写成 createdAt，已保存的透视里存的是旧值，
+    // 不认的话那些透视的排序会静默失效。
     case 'createdAt':
+    case 'createdDate':
       return task.createdDate
     case 'todayIndex':
       return task.todayIndex
@@ -69,6 +82,7 @@ export const useTasksStore = defineStore('tasks', {
   state: (): TasksState => ({
     tasks: [],
     loading: false,
+    listError: '',
     listRequest: 0,
     activePerspective: 'inbox',
     customPerspectives: [],
@@ -180,9 +194,16 @@ export const useTasksStore = defineStore('tasks', {
         taskType: this.filter.taskType || null,
       })
       // Ignore stale responses that finished after a newer load started.
+      // （提前 return 时不动 loading/listError：那一次加载的结果属于更新的请求，
+      //  由它自己收尾，否则旧请求会把新请求的 loading 关掉。）
       if (request !== this.listRequest) return
       if (result.ok && result.data) {
         this.tasks = result.data
+        this.listError = ''
+      } else {
+        // 失败必须留痕，而且**不能顺手清空 tasks**：用户此刻看到的是上一次
+        // 成功加载的列表，清了就变成"全没了"，比留着旧数据更容易误判。
+        this.listError = result.error || '任务列表加载失败'
       }
       this.loading = false
     },
@@ -360,63 +381,81 @@ export const useTasksStore = defineStore('tasks', {
 
     /**
      * 加载自定义透视（从 localStorage）
+     * @returns 失败原因；成功返回空串
      */
-    loadCustomPerspectives(): void {
+    loadCustomPerspectives(): string {
       try {
         const stored = localStorage.getItem('casy_custom_perspectives')
         if (stored) {
           this.customPerspectives = JSON.parse(stored)
         }
+        return ''
       } catch (e) {
+        // 解析失败不能让界面假装"没有自定义透视"——那是把损坏数据说成空数据。
+        const reason = e instanceof Error ? e.message : String(e)
         console.error('Failed to load custom perspectives:', e)
+        return reason
       }
     },
 
     /**
      * 保存自定义透视（到 localStorage）
+     * @returns 持久化失败的原因；成功返回空串
      */
-    saveCustomPerspective(perspective: Omit<CustomPerspective, 'id' | 'createdAt'>): CustomPerspective {
+    saveCustomPerspective(perspective: Omit<CustomPerspective, 'id' | 'createdAt'>): { perspective: CustomPerspective; persistError: string } {
       const newPerspective: CustomPerspective = {
         ...perspective,
         id: 'custom_' + Date.now() + '_' + Math.random().toString(36).substr(2, 9),
         createdAt: new Date().toISOString(),
       }
       this.customPerspectives.push(newPerspective)
-      this._persistPerspectives()
-      return newPerspective
+      const persistError = this._persistPerspectives()
+      return { perspective: newPerspective, persistError }
     },
 
     /**
      * 更新自定义透视
+     * @returns 持久化失败的原因；成功返回空串
      */
-    updateCustomPerspective(id: string, updates: Partial<CustomPerspective>): void {
+    updateCustomPerspective(id: string, updates: Partial<CustomPerspective>): string {
       const index = this.customPerspectives.findIndex(p => p.id === id)
-      if (index >= 0) {
-        this.customPerspectives[index] = { ...this.customPerspectives[index], ...updates }
-        this._persistPerspectives()
-      }
+      if (index < 0) return ''
+      this.customPerspectives[index] = { ...this.customPerspectives[index], ...updates }
+      return this._persistPerspectives()
     },
 
     /**
      * 删除自定义透视
      */
-    deleteCustomPerspective(id: string): void {
+    /**
+     * 删除自定义透视
+     * @returns 持久化失败的原因；成功返回空串
+     */
+    deleteCustomPerspective(id: string): string {
       this.customPerspectives = this.customPerspectives.filter(p => p.id !== id)
-      this._persistPerspectives()
+      const persistError = this._persistPerspectives()
       // 如果删除的是当前激活的透视，切换到收件箱
       if (this.activePerspective === id) {
         this.activePerspective = 'inbox'
       }
+      return persistError
     },
 
     /**
      * 获取自定义透视的任务
+     *
+     * **任务列表必须由调用方传入**，不要默认用 this.tasks。
+     * 之前这里直接过滤 store 自己的 `tasks`，而 `TasksView` 从来只往自己的局部
+     * `ref([])` 里加载、从不调 `tasksStore.loadTasks()`——于是自定义透视永远是空的
+     * （"当前视角下暂无任务"），只有在先进过首页、让首页把 store 填上之后才碰巧有数据，
+     * 而且还是首页那一刻的旧快照。深链到 /tasks 或刷新页面必然复现。
+     * 现在过滤的是调用方真正在渲染的那份列表，透视结果和界面永远一致。
      */
-    getTasksByCustomPerspective(perspectiveId: string): GTDTask[] {
+    getTasksByCustomPerspective(perspectiveId: string, sourceTasks?: GTDTask[]): GTDTask[] {
       const perspective = this.customPerspectives.find(p => p.id === perspectiveId)
       if (!perspective) return []
 
-      let tasks = [...this.tasks]
+      let tasks = [...(sourceTasks ?? this.tasks)]
 
       // 应用过滤器
       const { filters } = perspective
@@ -476,11 +515,20 @@ export const useTasksStore = defineStore('tasks', {
     /**
      * 持久化透视到 localStorage
      */
-    _persistPerspectives(): void {
+    /**
+     * 持久化透视到 localStorage
+     * @returns 失败原因（Safari 隐私模式 / 配额满时 setItem 会抛）；
+     *          成功返回空串。调用方必须把这个原因告诉用户——
+     *          否则界面弹"透视已创建"，刷新后却没了，用户完全无从判断。
+     */
+    _persistPerspectives(): string {
       try {
         localStorage.setItem('casy_custom_perspectives', JSON.stringify(this.customPerspectives))
+        return ''
       } catch (e) {
+        const reason = e instanceof Error ? e.message : String(e)
         console.error('Failed to persist custom perspectives:', e)
+        return reason
       }
     },
   },
