@@ -47,6 +47,7 @@ export const CaseContactsPanel: React.FC<Props> = ({
   const [contactInfo, setContactInfo] = useState("");
   const [notes, setNotes] = useState("");
   const [saving, setSaving] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
 
   const loadContacts = useCallback(async () => {
     setLoading(true);
@@ -64,6 +65,7 @@ export const CaseContactsPanel: React.FC<Props> = ({
     void loadContacts();
     setFormOpen(false);
     setEditingId(null);
+    setConfirmDeleteId(null);
   }, [loadContacts]);
 
   const resetForm = () => {
@@ -118,6 +120,7 @@ export const CaseContactsPanel: React.FC<Props> = ({
   const handleDelete = async (c: ContactRecord) => {
     try {
       await api.deleteContact(c.id);
+      setConfirmDeleteId(null);
       await loadContacts();
       onMutated();
       onTriggerSeal("已删除联系人", c.name, "oxblood");
@@ -300,19 +303,40 @@ export const CaseContactsPanel: React.FC<Props> = ({
                     </div>
                   )}
                 </div>
-                <div style={{ display: "flex", gap: 2 }}>
+                <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
                   <button type="button" className="btn-ghost" style={{ padding: 4 }} title="编辑" onClick={() => openEdit(c)}>
                     <Edit3 size={12} />
                   </button>
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    style={{ padding: 4, color: "var(--c-danger)" }}
-                    title="删除联系人"
-                    onClick={() => void handleDelete(c)}
-                  >
-                    <Trash2 size={12} />
-                  </button>
+                  {confirmDeleteId === c.id ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        style={{ padding: "2px 7px", fontSize: 10.5, background: "var(--c-danger)", borderColor: "var(--c-danger)" }}
+                        onClick={() => void handleDelete(c)}
+                      >
+                        确认删除
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ padding: "2px 5px", fontSize: 10.5 }}
+                        onClick={() => setConfirmDeleteId(null)}
+                      >
+                        取消
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ padding: 4, color: "var(--c-danger)" }}
+                      title="删除联系人"
+                      onClick={() => setConfirmDeleteId(c.id)}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  )}
                 </div>
               </div>
 

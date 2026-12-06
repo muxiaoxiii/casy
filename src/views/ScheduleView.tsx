@@ -423,15 +423,23 @@ export const ScheduleView: React.FC<Props> = ({
           }
         }}
         onSaveCurrentView={async (name) => {
-          const saved = await api.savedViewUpsert("schedule", name, currentSnapshotJson);
-          await loadSavedViews();
-          setActiveSavedViewId(saved.id);
-          onTriggerSeal("已保存自定义视图", saved.name, "gold");
+          try {
+            const saved = await api.savedViewUpsert("schedule", name, currentSnapshotJson);
+            await loadSavedViews();
+            setActiveSavedViewId(saved.id);
+            onTriggerSeal("已保存自定义视图", saved.name, "gold");
+          } catch (err) {
+            onTriggerSeal("保存自定义视图失败", String(err), "oxblood");
+          }
         }}
         onDeleteSavedView={async (id) => {
-          await api.savedViewDelete(id);
-          if (activeSavedViewId === id) setActiveSavedViewId(null);
-          await loadSavedViews();
+          try {
+            await api.savedViewDelete(id);
+            if (activeSavedViewId === id) setActiveSavedViewId(null);
+            await loadSavedViews();
+          } catch (err) {
+            onTriggerSeal("删除自定义视图失败", String(err), "oxblood");
+          }
         }}
         tokens={tokens}
         onResetAll={resetFilters}

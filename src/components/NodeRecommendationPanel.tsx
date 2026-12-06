@@ -230,7 +230,7 @@ export const NodeRecommendationPanel: React.FC<NodeRecommendationPanelProps> = (
           </strong>
           {bundle?.aiUsed && (
             <span className="dl-chip dl-chip--r4" style={{ fontSize: 10.5 }}>
-              MiMo 已核验要素
+              AI 要素已核验
             </span>
           )}
         </div>
@@ -241,7 +241,7 @@ export const NodeRecommendationPanel: React.FC<NodeRecommendationPanelProps> = (
             style={{ fontSize: 11.5, padding: "4px 9px" }}
             disabled={aiLoading || loading}
             onClick={handleAiEnrich}
-            title="调用 Python 提取文书正文并由 MiMo 核实触发日、送达方式与答复月数，最终仍由 Rust 顺延引擎计算"
+            title="调用 Rust 文档解析与 AI 要素核验，提取文书正文、触发日、送达方式与答复月数，最终仍由 Rust 顺延引擎计算"
           >
             <Sparkles size={12} /> {aiLoading ? "AI 读文中..." : "AI 深度读文提取"}
           </button>
@@ -622,21 +622,20 @@ export const NodeRecommendationPanel: React.FC<NodeRecommendationPanelProps> = (
                       );
                     }}
                   />
-                  {row.editedDueTime && (
-                    <input
-                      type="text"
-                      className="input-token font-mono-code"
-                      style={{ width: 64, padding: "2px 6px", fontSize: 11.5 }}
-                      value={row.editedDueTime}
-                      placeholder="09:00"
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setRows((prev) =>
-                          prev.map((r, i) => (i === idx ? { ...r, editedDueTime: val } : r))
-                        );
-                      }}
-                    />
-                  )}
+                  <input
+                    type="text"
+                    className="input-token font-mono-code"
+                    style={{ width: 68, padding: "2px 6px", fontSize: 11.5 }}
+                    value={row.editedDueTime}
+                    placeholder="时刻 09:00"
+                    title="可选开庭/会议时刻（如 09:30）"
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setRows((prev) =>
+                        prev.map((r, i) => (i === idx ? { ...r, editedDueTime: val } : r))
+                      );
+                    }}
+                  />
                 </div>
               </div>
 

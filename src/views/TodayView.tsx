@@ -8,18 +8,26 @@ import {
   ChevronRight,
   ClipboardList,
   DownloadCloud,
+  Edit3,
   FlaskConical,
   FolderOpenDot,
   ListPlus,
   Mail,
   Moon,
+  Pause,
+  Pin,
+  PinOff,
+  Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Sparkles,
   Square,
   Sunrise,
+  Timer,
   Trash2,
+  X,
 } from "lucide-react";
 import { OmniComposer } from "../components/OmniComposer";
 import type { TaskCreatePreset } from "../components/TaskCreateModal";
@@ -46,8 +54,10 @@ import type {
   DossierEntry,
   DossierSummary,
   Matter,
+  MatterDetailTab,
   MatterProcedureBundle,
   NodeItem,
+  NodeOptimisticPatch,
   QuickTodo,
   TodayRhythm,
 } from "../lib/types";
@@ -73,7 +83,8 @@ interface Props {
   onSeedDemoData?: () => void;
   onRefresh: () => void;
   onMutated: () => void;
-  onOpenMatter: (matterCode: string) => void;
+  onUpdateNodeOptimistic?: (nodeCode: string, patch: NodeOptimisticPatch) => Promise<NodeItem | void>;
+  onOpenMatter: (matterCode: string, initialTab?: MatterDetailTab) => void;
   onJumpToDossier: (matterCode: string) => void;
   onInspectNode: (nodeCode: string) => void;
   onCompleteNode: (node: NodeItem, note?: string) => void;
@@ -101,7 +112,59 @@ function getGreeting(): string {
   return "夜色沉静。今日推进的每一份案件节点与随手待办，皆可一键沉淀为晚报与周末手账。";
 }
 
-const INLINE_STATUS_OPTIONS = ["未开始", "进行中", "待客户确认", "待召开", "待核验", "已完成"] as const;
+const ALL_STATUS_OPTIONS = [
+  "未开始",
+  "进行中",
+  "待召开",
+  "待核验",
+  "待通知",
+  "待客户确认",
+  "已完成",
+  "已取消",
+] as const;
+
+const JOURNAL_MOODS = ["从容", "高压冲刺", "稳步推进", "晚间复盘"] as const;
+const FOCUS_TIMER_STORAGE_KEY = "casy.today.focusTimer.v1";
+
+interface PersistedFocusTimer {
+  dateYmd: string;
+  durationMin: number;
+  targetCode: string;
+  running: boolean;
+  endAtMs: number | null;
+  pausedLeft: number;
+}
+
+function loadPersistedFocusTimer(todayYmd: string): PersistedFocusTimer | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(FOCUS_TIMER_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedFocusTimer>;
+    if (!parsed || parsed.dateYmd !== todayYmd) return null;
+    const durationMin =
+      typeof parsed.durationMin === "number" && [15, 25, 45].includes(parsed.durationMin)
+        ? parsed.durationMin
+        : 25;
+    const targetCode = typeof parsed.targetCode === "string" ? parsed.targetCode : "";
+    const running = Boolean(parsed.running);
+    const endAtMs = typeof parsed.endAtMs === "number" ? parsed.endAtMs : null;
+    const pausedLeft =
+      typeof parsed.pausedLeft === "number" && parsed.pausedLeft >= 0
+        ? parsed.pausedLeft
+        : durationMin * 60;
+    return {
+      dateYmd: todayYmd,
+      durationMin,
+      targetCode,
+      running,
+      endAtMs,
+      pausedLeft,
+    };
+  } catch {
+    return null;
+  }
+}
 
 export const TodayView: React.FC<Props> = ({
   data,
@@ -114,6 +177,7 @@ export const TodayView: React.FC<Props> = ({
   onSeedDemoData,
   onRefresh,
   onMutated,
+  onUpdateNodeOptimistic,
   onOpenMatter,
   onJumpToDossier,
   onInspectNode,
@@ -135,13 +199,44 @@ export const TodayView: React.FC<Props> = ({
   const [searchText, setSearchText] = useState("");
   const [showAllCasesDrawer, setShowAllCasesDrawer] = useState(false);
 
+  // Top-3 Daily Focus & Pomodoro Timer state (persisted across view switches)
+  const [localRhythm, setLocalRhythm] = useState<TodayRhythm | null>(rhythm);
+  const initialFocusTimer = useMemo(() => loadPersistedFocusTimer(today), [today]);
+  const [focusDurationMin, setFocusDurationMin] = useState<number>(
+    initialFocusTimer?.durationMin ?? 25
+  );
+  const [focusEndAtMs, setFocusEndAtMs] = useState<number | null>(
+    initialFocusTimer?.running ? initialFocusTimer.endAtMs : null
+  );
+  const [focusSecondsLeft, setFocusSecondsLeft] = useState<number>(() => {
+    if (initialFocusTimer?.running && initialFocusTimer.endAtMs) {
+      return Math.max(0, Math.ceil((initialFocusTimer.endAtMs - Date.now()) / 1000));
+    }
+    return initialFocusTimer?.pausedLeft ?? 25 * 60;
+  });
+  const [focusRunning, setFocusRunning] = useState<boolean>(
+    Boolean(initialFocusTimer?.running && initialFocusTimer.endAtMs)
+  );
+  const [focusTargetCode, setFocusTargetCode] = useState<string>(
+    initialFocusTimer?.targetCode ?? ""
+  );
+  const [recordingFocus, setRecordingFocus] = useState<boolean>(false);
+  const [recommendingTop3, setRecommendingTop3] = useState<boolean>(false);
+  const completionFiredRef = React.useRef<boolean>(false);
+
   // Quick Todos state
   const [todoInput, setTodoInput] = useState("");
   const [todoMatterCode, setTodoMatterCode] = useState("");
   const [todoDueDate, setTodoDueDate] = useState(today);
+  const prevTodayRef = React.useRef(today);
   const [todoFilter, setTodoFilter] = useState<"open" | "all" | "done">("open");
   const [todos, setTodos] = useState<QuickTodo[]>(rhythm?.quickTodos ?? []);
   const [addingTodo, setAddingTodo] = useState(false);
+  const [editingTodoId, setEditingTodoId] = useState<number | null>(null);
+  const [editTodoTitle, setEditTodoTitle] = useState("");
+  const [editTodoMatterCode, setEditTodoMatterCode] = useState("");
+  const [editTodoDueDate, setEditTodoDueDate] = useState("");
+  const [savingTodoEdit, setSavingTodoEdit] = useState(false);
 
   // Morning / Evening briefing card state
   const [briefMode, setBriefMode] = useState<"morning" | "evening">(
@@ -149,7 +244,44 @@ export const TodayView: React.FC<Props> = ({
   );
   const [morningNote, setMorningNote] = useState("");
   const [eveningNote, setEveningNote] = useState("");
+  const [morningMood, setMorningMood] = useState<string>("从容");
+  const [eveningMood, setEveningMood] = useState<string>("晚间复盘");
+  const [savedMorningSnapshot, setSavedMorningSnapshot] = useState<{ text: string; mood: string }>({
+    text: "",
+    mood: "从容",
+  });
+  const [savedEveningSnapshot, setSavedEveningSnapshot] = useState<{ text: string; mood: string }>({
+    text: "",
+    mood: "晚间复盘",
+  });
   const [savingNote, setSavingNote] = useState(false);
+
+  useEffect(() => {
+    setLocalRhythm(rhythm);
+  }, [rhythm]);
+
+  useEffect(() => {
+    if (prevTodayRef.current !== today) {
+      if (!todoDueDate || todoDueDate === prevTodayRef.current) {
+        setTodoDueDate(today);
+      }
+      prevTodayRef.current = today;
+    }
+  }, [today, todoDueDate]);
+
+  const refreshRhythm = useCallback(async () => {
+    try {
+      const fresh = await api.getTodayRhythm(today);
+      setLocalRhythm(fresh);
+      return fresh;
+    } catch {
+      return null;
+    }
+  }, [today]);
+
+  useEffect(() => {
+    void refreshRhythm();
+  }, [refreshRhythm]);
 
   const loadTodos = useCallback(() => {
     api
@@ -169,15 +301,35 @@ export const TodayView: React.FC<Props> = ({
     api
       .loadJournalNote("morning", today)
       .then((n) => {
-        if (active && n?.noteText) setMorningNote(n.noteText);
+        if (!active) return;
+        const text = n?.noteText ?? "";
+        const mood = n?.mood || "从容";
+        setMorningNote(text);
+        setMorningMood(mood);
+        setSavedMorningSnapshot({ text, mood });
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!active) return;
+        setMorningNote("");
+        setMorningMood("从容");
+        setSavedMorningSnapshot({ text: "", mood: "从容" });
+      });
     api
       .loadJournalNote("evening", today)
       .then((n) => {
-        if (active && n?.noteText) setEveningNote(n.noteText);
+        if (!active) return;
+        const text = n?.noteText ?? "";
+        const mood = n?.mood || "晚间复盘";
+        setEveningNote(text);
+        setEveningMood(mood);
+        setSavedEveningSnapshot({ text, mood });
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!active) return;
+        setEveningNote("");
+        setEveningMood("晚间复盘");
+        setSavedEveningSnapshot({ text: "", mood: "晚间复盘" });
+      });
     return () => {
       active = false;
     };
@@ -325,16 +477,209 @@ export const TodayView: React.FC<Props> = ({
     [openActionNodes, tomorrow]
   );
 
-  const handleQuickStatus = async (node: NodeItem, status: string) => {
+  const pinnedNodeCodes = useMemo(
+    () => localRhythm?.pinnedNodeCodes ?? [],
+    [localRhythm?.pinnedNodeCodes]
+  );
+  const pinnedNodeSet = useMemo(() => new Set(pinnedNodeCodes), [pinnedNodeCodes]);
+
+  const nodeByCode = useMemo(() => {
+    const map = new Map<string, NodeItem>();
+    for (const n of nodes) map.set(n.nodeCode, n);
+    return map;
+  }, [nodes]);
+
+  const pinnedNodes = useMemo(
+    () =>
+      pinnedNodeCodes
+        .map((code) => nodeByCode.get(code))
+        .filter((n): n is NodeItem => Boolean(n)),
+    [pinnedNodeCodes, nodeByCode]
+  );
+
+  // Keep focusTargetCode synced with available pinned / spotlight node if unset
+  useEffect(() => {
+    if (focusTargetCode && !nodeByCode.has(focusTargetCode)) {
+      setFocusTargetCode("");
+    }
+  }, [focusTargetCode, nodeByCode]);
+
+  const logFocusMinutes = useCallback(
+    async (minutesToLog: number, customTargetCode?: string) => {
+      if (minutesToLog <= 0 || recordingFocus) return;
+      setRecordingFocus(true);
+      const targetCode = customTargetCode ?? focusTargetCode;
+      const targetNode = targetCode ? nodeByCode.get(targetCode) : undefined;
+      try {
+        await api.recordFocusSession({
+          matterCode: targetNode?.matterCode || "",
+          nodeCode: targetNode?.nodeCode || "",
+          title: targetNode ? targetNode.title : "案卷研判与文书推进",
+          minutes: minutesToLog,
+          dateYmd: today,
+        });
+        await refreshRhythm();
+        onMutated();
+        onTriggerSeal(
+          `已记入 ${minutesToLog} 分钟专注`,
+          targetNode ? `${targetNode.nodeCode} · ${targetNode.title}` : "已同步至 28 天专注足迹",
+          "gold"
+        );
+      } catch (e) {
+        onTriggerSeal("记录专注时长失败", String(e), "oxblood");
+      } finally {
+        setRecordingFocus(false);
+      }
+    },
+    [focusTargetCode, nodeByCode, onMutated, onTriggerSeal, recordingFocus, refreshRhythm, today]
+  );
+
+  // Persist Pomodoro timer state across tab/view switches
+  useEffect(() => {
     try {
-      const prevStatus = node.status;
-      await api.updateNode(node.nodeCode, { status });
+      const payload: PersistedFocusTimer = {
+        dateYmd: today,
+        durationMin: focusDurationMin,
+        targetCode: focusTargetCode,
+        running: focusRunning,
+        endAtMs: focusEndAtMs,
+        pausedLeft: focusSecondsLeft,
+      };
+      window.sessionStorage.setItem(FOCUS_TIMER_STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // ignore storage failures
+    }
+  }, [today, focusDurationMin, focusTargetCode, focusRunning, focusEndAtMs, focusSecondsLeft]);
+
+  useEffect(() => {
+    if (!focusRunning || focusEndAtMs === null) return;
+    const tick = () => {
+      const left = Math.max(0, Math.ceil((focusEndAtMs - Date.now()) / 1000));
+      setFocusSecondsLeft(left);
+    };
+    tick();
+    const timer = window.setInterval(tick, 500);
+    return () => window.clearInterval(timer);
+  }, [focusRunning, focusEndAtMs]);
+
+  useEffect(() => {
+    if (!focusRunning || focusSecondsLeft > 0) return;
+    if (completionFiredRef.current) return;
+    completionFiredRef.current = true;
+    setFocusRunning(false);
+    setFocusEndAtMs(null);
+    setFocusSecondsLeft(focusDurationMin * 60);
+    playCheckChime();
+    void logFocusMinutes(focusDurationMin);
+  }, [focusRunning, focusSecondsLeft, focusDurationMin, logFocusMinutes]);
+
+  const handleToggleFocusRunning = () => {
+    if (focusRunning) {
+      const left = focusEndAtMs
+        ? Math.max(1, Math.ceil((focusEndAtMs - Date.now()) / 1000))
+        : focusSecondsLeft;
+      setFocusRunning(false);
+      setFocusEndAtMs(null);
+      setFocusSecondsLeft(left);
+    } else {
+      completionFiredRef.current = false;
+      const secs = focusSecondsLeft > 0 ? focusSecondsLeft : focusDurationMin * 60;
+      setFocusSecondsLeft(secs);
+      setFocusEndAtMs(Date.now() + secs * 1000);
+      setFocusRunning(true);
+    }
+  };
+
+  const handleResetFocusTimer = () => {
+    completionFiredRef.current = false;
+    setFocusRunning(false);
+    setFocusEndAtMs(null);
+    setFocusSecondsLeft(focusDurationMin * 60);
+  };
+
+  const handleSelectFocusDuration = (mins: number) => {
+    completionFiredRef.current = false;
+    setFocusRunning(false);
+    setFocusEndAtMs(null);
+    setFocusDurationMin(mins);
+    setFocusSecondsLeft(mins * 60);
+  };
+
+  const handleTogglePin = async (nodeCode: string) => {
+    try {
+      const nextPins = await api.toggleDailyPin(nodeCode, today);
+      setLocalRhythm((prev) =>
+        prev
+          ? { ...prev, pinnedNodeCodes: nextPins }
+          : {
+              dateYmd: today,
+              pinnedNodeCodes: nextPins,
+              focusMinutesToday: 0,
+              focusSessionsToday: [],
+              journal: null,
+              footprint28d: [],
+              quickTodos: todos,
+            }
+      );
+      const pinnedNow = nextPins.includes(nodeCode);
+      onTriggerSeal(
+        pinnedNow ? "已钉选至今日 Top-3 聚焦" : "已从今日 Top-3 取消钉选",
+        nodeCode,
+        "gold"
+      );
+      await refreshRhythm();
       onMutated();
+    } catch (e) {
+      onTriggerSeal("今日聚焦钉选调整失败", String(e), "oxblood");
+    }
+  };
+
+  const handleAutoRecommendTop3 = async () => {
+    if (recommendingTop3) return;
+    setRecommendingTop3(true);
+    try {
+      const updated = await api.autoRecommendTop3(today);
+      setLocalRhythm(updated);
+      onTriggerSeal(
+        "已自动精选今日 Top-3 聚焦",
+        `共钉选 ${updated.pinnedNodeCodes.length} 项高优推进节点`,
+        "gold"
+      );
+      onMutated();
+    } catch (e) {
+      onTriggerSeal("自动精选 Top-3 失败", String(e), "oxblood");
+    } finally {
+      setRecommendingTop3(false);
+    }
+  };
+
+  const handleQuickStatus = async (node: NodeItem, status: string) => {
+    if (status === node.status) return;
+    if (status === "已完成") {
+      onCompleteNode(node, `${today} 首页直接办结`);
+      return;
+    }
+    const prevStatus = node.status;
+    try {
+      if (onUpdateNodeOptimistic) {
+        await onUpdateNodeOptimistic(node.nodeCode, { status });
+      } else {
+        await api.updateNode(node.nodeCode, { status });
+        onMutated();
+      }
       onTriggerSeal(`状态已切换为「${status}」`, node.title, "gold", {
         label: "撤回状态",
         onUndo: async () => {
-          await api.updateNode(node.nodeCode, { status: prevStatus });
-          onMutated();
+          try {
+            if (onUpdateNodeOptimistic) {
+              await onUpdateNodeOptimistic(node.nodeCode, { status: prevStatus });
+            } else {
+              await api.updateNode(node.nodeCode, { status: prevStatus });
+              onMutated();
+            }
+          } catch (err) {
+            onTriggerSeal("撤回状态失败", String(err), "oxblood");
+          }
         },
       });
     } catch (e) {
@@ -368,23 +713,78 @@ export const TodayView: React.FC<Props> = ({
     }
   };
 
-  const handleDeleteTodo = async (id: number) => {
+  const handleStartEditTodo = (todo: QuickTodo) => {
+    setEditingTodoId(todo.id);
+    setEditTodoTitle(todo.title);
+    setEditTodoMatterCode(todo.matterCode || "");
+    setEditTodoDueDate(todo.dueDate || "");
+  };
+
+  const handleSaveEditTodo = async () => {
+    if (editingTodoId === null || !editTodoTitle.trim() || savingTodoEdit) return;
+    setSavingTodoEdit(true);
     try {
-      await api.quickTodoDelete(id);
-      setTodos((prev) => prev.filter((t) => t.id !== id));
+      const updated = await api.quickTodoUpdate(editingTodoId, {
+        title: editTodoTitle.trim(),
+        matterCode: editTodoMatterCode,
+        dueDate: editTodoDueDate,
+      });
+      setTodos((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+      setEditingTodoId(null);
+      onTriggerSeal("随手待办已更新", updated.title, "gold");
+    } catch (e) {
+      onTriggerSeal("保存待办修改失败", String(e), "oxblood");
+    } finally {
+      setSavingTodoEdit(false);
+    }
+  };
+
+  const handleDeleteTodo = async (todo: QuickTodo) => {
+    try {
+      await api.quickTodoDelete(todo.id);
+      setTodos((prev) => prev.filter((t) => t.id !== todo.id));
+      onTriggerSeal("已删除随手待办", todo.title, "oxblood", {
+        label: "撤销删除",
+        onUndo: async () => {
+          try {
+            const restored = await api.quickTodoCreate(
+              todo.title,
+              todo.matterCode || undefined,
+              todo.dueDate || undefined
+            );
+            const finalItem = todo.done
+              ? await api.quickTodoToggle(restored.id, true)
+              : restored;
+            setTodos((prev) => [finalItem, ...prev]);
+          } catch (err) {
+            onTriggerSeal("撤销删除待办失败", String(err), "oxblood");
+          }
+        },
+      });
     } catch (e) {
       onTriggerSeal("删除待办失败", String(e), "oxblood");
     }
   };
 
+  const isMorningDirty =
+    morningNote !== savedMorningSnapshot.text || morningMood !== savedMorningSnapshot.mood;
+  const isEveningDirty =
+    eveningNote !== savedEveningSnapshot.text || eveningMood !== savedEveningSnapshot.mood;
+
   const handleSaveBriefNote = async (kind: "morning" | "evening") => {
     setSavingNote(true);
     try {
       const text = kind === "morning" ? morningNote : eveningNote;
-      await api.saveJournalNote(kind, today, kind === "morning" ? "聚焦推进" : "晚间复盘", text);
+      const mood = kind === "morning" ? morningMood : eveningMood;
+      await api.saveJournalNote(kind, today, mood, text);
+      if (kind === "morning") {
+        setSavedMorningSnapshot({ text, mood });
+      } else {
+        setSavedEveningSnapshot({ text, mood });
+      }
       onTriggerSeal(
         kind === "morning" ? "今日晨报规划已保存" : "今日晚报复盘已保存",
-        `${today} · 已同步入典藏手账生成器`,
+        `${today} · 心境「${mood}」· 已同步入典藏手账生成器`,
         "gold"
       );
     } catch (e) {
@@ -400,6 +800,7 @@ export const TodayView: React.FC<Props> = ({
       ? formatShortCaseName(matter)
       : `${n.clientGroup ? `${n.clientGroup} · ` : ""}${n.matterTitle || n.matterCode}`;
     const sd = formatSmartNodeDate(n);
+    const isPinned = pinnedNodeSet.has(n.nodeCode);
     return (
       <div
         key={n.nodeCode}
@@ -407,7 +808,7 @@ export const TodayView: React.FC<Props> = ({
           padding: "10px 12px",
           borderRadius: 10,
           background: "var(--c-bg-page)",
-          border: "1px solid var(--c-border-light)",
+          border: isPinned ? "1px solid var(--c-primary)" : "1px solid var(--c-border-light)",
           display: "flex",
           alignItems: "flex-start",
           justifyContent: "space-between",
@@ -454,28 +855,32 @@ export const TodayView: React.FC<Props> = ({
           )}
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
-          <select
-            value={n.status}
-            onChange={(e) => void handleQuickStatus(n, e.target.value)}
-            onClick={(e) => e.stopPropagation()}
-            aria-label="切换状态"
+        <div
+          style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="btn-ghost"
             style={{
-              fontSize: 11.5,
               padding: "4px 6px",
-              borderRadius: 7,
-              border: "1px solid var(--c-border)",
-              background: "var(--c-bg-elevated)",
-              color: "var(--c-text)",
-              cursor: "pointer",
+              color: isPinned ? "var(--c-primary)" : "var(--c-text-secondary)",
+              background: isPinned ? "var(--c-primary-light)" : undefined,
             }}
+            onClick={() => void handleTogglePin(n.nodeCode)}
+            title={isPinned ? "从今日 Top-3 聚焦取消钉选" : "钉选至今日 Top-3 聚焦"}
+            aria-label={isPinned ? "取消钉选" : "钉选至Top3"}
           >
-            {INLINE_STATUS_OPTIONS.map((st) => (
-              <option key={st} value={st}>
-                {st}
-              </option>
-            ))}
-          </select>
+            {isPinned ? <PinOff size={12} /> : <Pin size={12} />}
+          </button>
+          <CustomSelect
+            compact
+            width={108}
+            value={n.status}
+            onChange={(val) => void handleQuickStatus(n, val)}
+            ariaLabel="切换状态"
+            options={ALL_STATUS_OPTIONS.map((st) => ({ value: st, label: st }))}
+          />
           <button
             type="button"
             className="btn-secondary"
@@ -555,9 +960,9 @@ export const TodayView: React.FC<Props> = ({
           <div style={{ fontSize: 13, color: "var(--c-text-secondary)", lineHeight: 1.5 }}>
             {getGreeting()}
           </div>
-          {rhythm?.footprint28d && rhythm.footprint28d.length > 0 && (
+          {(localRhythm?.footprint28d || rhythm?.footprint28d) && (localRhythm?.footprint28d || rhythm?.footprint28d)!.length > 0 && (
             <div style={{ marginTop: 4 }}>
-              <EffortFootprint cells={rhythm.footprint28d} />
+              <EffortFootprint cells={(localRhythm?.footprint28d || rhythm?.footprint28d)!} />
             </div>
           )}
         </div>
@@ -622,13 +1027,33 @@ export const TodayView: React.FC<Props> = ({
         variant="inline"
         onAttachFiles={(paths) => onOpenPocket(paths)}
         onOpenModalWithFiles={(paths, note) => onOpenPocket(paths, undefined, note)}
-        onSubmittedUniversal={() => {
+        onSubmittedUniversal={(res, undoFn) => {
           onMutated();
           loadTodos();
+          onTriggerSeal(
+            res.summary || "已录入工作台",
+            res.matterCode ? `关联案件 ${res.matterCode}` : undefined,
+            "gold",
+            undoFn
+              ? {
+                  label: "撤回录入",
+                  onUndo: async () => {
+                    try {
+                      await undoFn();
+                      onMutated();
+                      loadTodos();
+                    } catch (err) {
+                      onTriggerSeal("撤回录入失败", String(err), "oxblood");
+                    }
+                  },
+                }
+              : undefined
+          );
         }}
         onSubmittedCourtSms={onSubmittedCourtSms}
         onOpenNewCaseIntake={onOpenCaseIntake}
         onOpenAiDrawerWithQuery={onAskAi}
+        onOpenMatter={onOpenMatter}
         onOpenTaskCreate={onOpenTaskCreate}
       />
 
@@ -636,7 +1061,7 @@ export const TodayView: React.FC<Props> = ({
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "repeat(4, minmax(150px, 1fr))",
+          gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
           gap: 10,
         }}
       >
@@ -707,6 +1132,7 @@ export const TodayView: React.FC<Props> = ({
 
       {/* Main 2-Column Asymmetric Command Grid */}
       <div
+        className="casy-responsive-2col"
         style={{
           display: "grid",
           gridTemplateColumns: "minmax(0, 1.55fr) minmax(350px, 1fr)",
@@ -714,8 +1140,209 @@ export const TodayView: React.FC<Props> = ({
           alignItems: "start",
         }}
       >
-        {/* LEFT COLUMN: Spotlight + Human-Readable Action Stream */}
+        {/* LEFT COLUMN: Top-3 Focus + Spotlight + Human-Readable Action Stream */}
         <div style={{ display: "flex", flexDirection: "column", gap: 14, minWidth: 0 }}>
+          {/* Top-3 Daily Focus & Pomodoro Focus Timer Card */}
+          <div className="ui-card" style={{ padding: "14px 16px", display: "flex", flexDirection: "column", gap: 11 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <Pin size={15} style={{ color: "var(--c-primary)" }} />
+                <strong style={{ fontSize: 14, color: "var(--c-text-heading)" }}>
+                  今日 Top-3 聚焦（{pinnedNodes.length}/3）
+                </strong>
+                <span className="dl-chip" style={{ fontSize: 11 }}>
+                  今日已专注 {localRhythm?.focusMinutesToday ?? 0} 分钟 · {localRhythm?.focusSessionsToday?.length ?? 0} 次
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ fontSize: 11.5, padding: "4px 9px" }}
+                disabled={recommendingTop3}
+                onClick={() => void handleAutoRecommendTop3()}
+                title="按逾期与临期规则自动补满今日 3 项聚焦事项"
+              >
+                <Sparkles size={12} /> {recommendingTop3 ? "挑选中…" : "AI/规则自动挑 3 项"}
+              </button>
+            </div>
+
+            {/* 3 Tactile Slots */}
+            <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+              {[0, 1, 2].map((slotIdx) => {
+                const pinned = pinnedNodes[slotIdx];
+                if (!pinned) {
+                  return (
+                    <div key={`empty-${slotIdx}`} className="top3-slot-empty">
+                      <span>空位 #{slotIdx + 1} · 在下方列表中点击图钉图标钉选，或使用右上角「自动挑 3 项」</span>
+                    </div>
+                  );
+                }
+                const m = matterByCode.get(pinned.matterCode);
+                const closed = isNodeClosed(pinned.status);
+                return (
+                  <div key={pinned.nodeCode} className="top3-slot-filled" style={{ opacity: closed ? 0.65 : 1 }}>
+                    <div
+                      style={{ minWidth: 0, flex: 1, cursor: "pointer" }}
+                      onClick={() => onInspectNode(pinned.nodeCode)}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 2 }}>
+                        <span className="font-mono-code" style={{ fontSize: 11, fontWeight: 700, color: "var(--c-primary)" }}>
+                          #{slotIdx + 1} {m ? formatShortCaseName(m) : pinned.matterCode}
+                        </span>
+                        <DeadlineChip
+                          daysRemaining={pinned.daysRemaining}
+                          status={pinned.status}
+                          needsReview={pinned.needsReview}
+                          dateCertainty={pinned.dateCertainty}
+                          dueDate={pinned.dueDate}
+                          windowLabel={pinned.windowLabel}
+                        />
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 13,
+                          fontWeight: 600,
+                          color: "var(--c-text-heading)",
+                          textDecoration: closed ? "line-through" : undefined,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {pinned.title}
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ fontSize: 11, padding: "3px 6px", color: "var(--c-primary)" }}
+                        onClick={() => setFocusTargetCode(pinned.nodeCode)}
+                        title="绑定到下方番茄专注计时器"
+                      >
+                        <Timer size={12} /> 专注
+                      </button>
+                      {!closed && (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ fontSize: 11, padding: "3px 8px" }}
+                          onClick={() => onCompleteNode(pinned, `${today} Top-3 聚焦办结`)}
+                        >
+                          <Check size={11} /> 办结
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ padding: 4, color: "var(--c-text-secondary)" }}
+                        onClick={() => void handleTogglePin(pinned.nodeCode)}
+                        title="取消钉选"
+                      >
+                        <PinOff size={12} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Persistent Non-Blocking Pomodoro Timer Bar */}
+            <div
+              className="ui-panel-subtle"
+              style={{
+                padding: "9px 12px",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", minWidth: 0, flex: "1 1 260px" }}>
+                <Timer size={15} style={{ color: focusRunning ? "var(--c-danger)" : "var(--c-primary)", flexShrink: 0 }} />
+                <span
+                  className="font-mono-code tabular-nums"
+                  style={{
+                    fontSize: 18,
+                    fontWeight: 700,
+                    color: focusRunning ? "var(--c-primary)" : "var(--c-text-heading)",
+                    minWidth: 56,
+                  }}
+                >
+                  {String(Math.floor(focusSecondsLeft / 60)).padStart(2, "0")}:
+                  {String(focusSecondsLeft % 60).padStart(2, "0")}
+                </span>
+                <div style={{ display: "flex", gap: 4 }}>
+                  {[15, 25, 45].map((mins) => (
+                    <button
+                      key={mins}
+                      type="button"
+                      className={focusDurationMin === mins ? "pill-btn is-active" : "pill-btn"}
+                      style={{ fontSize: 11, padding: "2px 7px" }}
+                      onClick={() => handleSelectFocusDuration(mins)}
+                    >
+                      {mins}m
+                    </button>
+                  ))}
+                </div>
+                <CustomSelect
+                  compact
+                  width={190}
+                  value={focusTargetCode}
+                  onChange={setFocusTargetCode}
+                  options={[
+                    { value: "", label: "通用：案卷研判与文书推进" },
+                    ...pinnedNodes.map((n) => ({
+                      value: n.nodeCode,
+                      label: `📌 ${n.title}`,
+                      sublabel: n.matterCode,
+                    })),
+                    ...openActionNodes
+                      .filter((n) => !pinnedNodeSet.has(n.nodeCode))
+                      .slice(0, 12)
+                      .map((n) => ({
+                        value: n.nodeCode,
+                        label: n.title,
+                        sublabel: n.matterCode,
+                      })),
+                  ]}
+                />
+              </div>
+
+              <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className={focusRunning ? "btn-secondary" : "btn-primary"}
+                  style={{ fontSize: 11.5, padding: "4px 10px" }}
+                  onClick={handleToggleFocusRunning}
+                >
+                  {focusRunning ? <Pause size={12} /> : <Play size={12} />}
+                  {focusRunning ? "暂停" : "开始专注"}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ fontSize: 11.5, padding: "4px 7px" }}
+                  onClick={handleResetFocusTimer}
+                  title="重置计时器"
+                >
+                  <RotateCcw size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ fontSize: 11.5, padding: "4px 9px" }}
+                  disabled={recordingFocus}
+                  onClick={() => void logFocusMinutes(15)}
+                  title="立即记入 15 分钟专注时长（同步计入近 28 天足迹）"
+                >
+                  +15m 记入
+                </button>
+              </div>
+            </div>
+          </div>
+
           {/* Spotlight #1 Card */}
           {spotlightNode && (
             <div
@@ -760,9 +1387,26 @@ export const TodayView: React.FC<Props> = ({
                     windowLabel={spotlightNode.windowLabel}
                   />
                 </div>
-                <span className="font-mono-code" style={{ fontSize: 12, color: "var(--c-text-secondary)" }}>
-                  {formatSmartNodeDate(spotlightNode).primaryLabel}
-                </span>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{
+                      fontSize: 11,
+                      padding: "2px 7px",
+                      color: pinnedNodeSet.has(spotlightNode.nodeCode) ? "var(--c-primary)" : "var(--c-text-secondary)",
+                      background: pinnedNodeSet.has(spotlightNode.nodeCode) ? "var(--c-primary-light)" : undefined,
+                    }}
+                    onClick={() => void handleTogglePin(spotlightNode.nodeCode)}
+                    title={pinnedNodeSet.has(spotlightNode.nodeCode) ? "从 Top-3 取消钉选" : "钉选至今日 Top-3"}
+                  >
+                    {pinnedNodeSet.has(spotlightNode.nodeCode) ? <PinOff size={12} /> : <Pin size={12} />}
+                    {pinnedNodeSet.has(spotlightNode.nodeCode) ? "已钉选" : "钉入Top3"}
+                  </button>
+                  <span className="font-mono-code" style={{ fontSize: 12, color: "var(--c-text-secondary)" }}>
+                    {formatSmartNodeDate(spotlightNode).primaryLabel}
+                  </span>
+                </div>
               </div>
 
               <div
@@ -1043,6 +1687,7 @@ export const TodayView: React.FC<Props> = ({
               ) : (
                 filteredTodos.map((t) => {
                   const m = t.matterCode ? matterByCode.get(t.matterCode) : undefined;
+                  const isEditing = editingTodoId === t.id;
                   return (
                     <div
                       key={t.id}
@@ -1050,69 +1695,142 @@ export const TodayView: React.FC<Props> = ({
                         padding: "7px 9px",
                         borderRadius: 8,
                         background: "var(--c-bg-page)",
-                        border: "1px solid var(--c-border-light)",
+                        border: isEditing ? "1px solid var(--c-primary)" : "1px solid var(--c-border-light)",
                         display: "flex",
-                        alignItems: "flex-start",
-                        justifyContent: "space-between",
-                        gap: 8,
-                        opacity: t.done ? 0.65 : 1,
+                        flexDirection: "column",
+                        gap: 6,
+                        opacity: t.done && !isEditing ? 0.65 : 1,
                       }}
                     >
-                      <button
-                        type="button"
-                        className="btn-ghost"
-                        style={{ padding: 2, marginTop: 1, color: t.done ? "var(--c-success)" : "var(--c-text-secondary)" }}
-                        onClick={() => void handleToggleTodo(t)}
-                        title={t.done ? "标为未完" : "打勾完成"}
-                      >
-                        {t.done ? <CheckCircle2 size={15} /> : <Square size={15} />}
-                      </button>
-                      <div style={{ flex: 1, minWidth: 0 }}>
-                        <div
-                          style={{
-                            fontSize: 12.5,
-                            fontWeight: 600,
-                            textDecoration: t.done ? "line-through" : undefined,
-                            lineHeight: 1.4,
-                          }}
-                        >
-                          {t.title}
+                      {isEditing ? (
+                        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                          <input
+                            className="input-token"
+                            style={{ fontSize: 12.5, padding: "4px 8px" }}
+                            value={editTodoTitle}
+                            onChange={(e) => setEditTodoTitle(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (isImeComposing(e)) return;
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                void handleSaveEditTodo();
+                              } else if (e.key === "Escape") {
+                                setEditingTodoId(null);
+                              }
+                            }}
+                            autoFocus
+                          />
+                          <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                            <CustomSelect
+                              compact
+                              width={165}
+                              value={editTodoMatterCode}
+                              onChange={setEditTodoMatterCode}
+                              options={[
+                                { value: "", label: "不关联案件（个人待办）" },
+                                ...matters.map((mt) => ({
+                                  value: mt.matterCode,
+                                  label: formatShortCaseName(mt),
+                                  sublabel: mt.matterCode,
+                                })),
+                              ]}
+                            />
+                            <input
+                              type="date"
+                              className="input-token font-mono-code"
+                              style={{ fontSize: 11, width: 124, padding: "3px 6px" }}
+                              value={editTodoDueDate}
+                              onChange={(e) => setEditTodoDueDate(e.target.value)}
+                            />
+                            <div style={{ marginLeft: "auto", display: "flex", gap: 4 }}>
+                              <button
+                                type="button"
+                                className="btn-ghost"
+                                style={{ fontSize: 11, padding: "3px 6px" }}
+                                onClick={() => setEditingTodoId(null)}
+                              >
+                                <X size={12} /> 取消
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-primary"
+                                style={{ fontSize: 11, padding: "3px 9px" }}
+                                disabled={savingTodoEdit || !editTodoTitle.trim()}
+                                onClick={() => void handleSaveEditTodo()}
+                              >
+                                <Check size={12} /> 保存
+                              </button>
+                            </div>
+                          </div>
                         </div>
-                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 2, fontSize: 10.5, color: "var(--c-text-secondary)" }}>
-                          {m && <span style={{ color: "var(--c-primary)", fontWeight: 600 }}>{formatShortCaseName(m)}</span>}
-                          {!m && t.matterCode && <span>{t.matterCode}</span>}
-                          {t.dueDate && <span className="font-mono-code">截止 {t.dueDate}</span>}
-                        </div>
-                      </div>
-                      <div style={{ display: "flex", gap: 2, flexShrink: 0 }}>
-                        {!t.done && (
+                      ) : (
+                        <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
                           <button
                             type="button"
                             className="btn-ghost"
-                            style={{ padding: "2px 6px", fontSize: 10.5, color: "var(--c-primary)" }}
-                            onClick={() =>
-                              onOpenTaskCreate({
-                                mode: "single",
-                                matterCodes: t.matterCode ? [t.matterCode] : undefined,
-                                dueDate: t.dueDate || undefined,
-                                initialText: t.title,
-                              })
-                            }
-                            title="升格为正式案件排期节点"
+                            style={{ padding: 2, marginTop: 1, color: t.done ? "var(--c-success)" : "var(--c-text-secondary)" }}
+                            onClick={() => void handleToggleTodo(t)}
+                            title={t.done ? "标为未完" : "打勾完成"}
                           >
-                            <CalendarClock size={12} /> 升格
+                            {t.done ? <CheckCircle2 size={15} /> : <Square size={15} />}
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          className="btn-ghost"
-                          style={{ padding: 3, color: "var(--c-text-secondary)" }}
-                          onClick={() => void handleDeleteTodo(t.id)}
-                          title="删除"
-                        >
-                          <Trash2 size={12} />
-                        </button>
-                      </div>
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <div
+                              style={{
+                                fontSize: 12.5,
+                                fontWeight: 600,
+                                textDecoration: t.done ? "line-through" : undefined,
+                                lineHeight: 1.4,
+                              }}
+                            >
+                              {t.title}
+                            </div>
+                            <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 2, fontSize: 10.5, color: "var(--c-text-secondary)" }}>
+                              {m && <span style={{ color: "var(--c-primary)", fontWeight: 600 }}>{formatShortCaseName(m)}</span>}
+                              {!m && t.matterCode && <span>{t.matterCode}</span>}
+                              {t.dueDate && <span className="font-mono-code">截止 {t.dueDate}</span>}
+                            </div>
+                          </div>
+                          <div style={{ display: "flex", gap: 2, flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              style={{ padding: 3, color: "var(--c-text-secondary)" }}
+                              onClick={() => handleStartEditTodo(t)}
+                              title="编辑待办"
+                            >
+                              <Edit3 size={12} />
+                            </button>
+                            {!t.done && (
+                              <button
+                                type="button"
+                                className="btn-ghost"
+                                style={{ padding: "2px 6px", fontSize: 10.5, color: "var(--c-primary)" }}
+                                onClick={() =>
+                                  onOpenTaskCreate({
+                                    mode: "single",
+                                    matterCodes: t.matterCode ? [t.matterCode] : undefined,
+                                    dueDate: t.dueDate || undefined,
+                                    initialText: t.title,
+                                  })
+                                }
+                                title="升格为正式案件排期节点"
+                              >
+                                <CalendarClock size={12} /> 升格
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              style={{ padding: 3, color: "var(--c-text-secondary)" }}
+                              onClick={() => void handleDeleteTodo(t)}
+                              title="删除（支持撤销）"
+                            >
+                              <Trash2 size={12} />
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   );
                 })
@@ -1207,6 +1925,25 @@ export const TodayView: React.FC<Props> = ({
                     );
                   })}
                 </div>
+                <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" }}>
+                  <span style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>心境：</span>
+                  {JOURNAL_MOODS.map((mood) => (
+                    <button
+                      key={mood}
+                      type="button"
+                      className={morningMood === mood ? "pill-btn is-active" : "pill-btn"}
+                      style={{ fontSize: 10.5, padding: "2px 8px" }}
+                      onClick={() => setMorningMood(mood)}
+                    >
+                      {mood}
+                    </button>
+                  ))}
+                  {isMorningDirty && (
+                    <span className="dl-chip dl-chip--review" style={{ fontSize: 10.5, marginLeft: "auto" }}>
+                      未保存改动
+                    </span>
+                  )}
+                </div>
                 <textarea
                   className="input-token"
                   rows={3}
@@ -1218,7 +1955,7 @@ export const TodayView: React.FC<Props> = ({
                 <div style={{ display: "flex", justifyContent: "flex-end" }}>
                   <button
                     type="button"
-                    className="btn-secondary"
+                    className={isMorningDirty ? "btn-primary" : "btn-secondary"}
                     style={{ fontSize: 11.5 }}
                     disabled={savingNote}
                     onClick={() => void handleSaveBriefNote("morning")}
@@ -1270,6 +2007,25 @@ export const TodayView: React.FC<Props> = ({
                   )}
                 </div>
 
+                <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" }}>
+                  <span style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>心境：</span>
+                  {JOURNAL_MOODS.map((mood) => (
+                    <button
+                      key={mood}
+                      type="button"
+                      className={eveningMood === mood ? "pill-btn is-active" : "pill-btn"}
+                      style={{ fontSize: 10.5, padding: "2px 8px" }}
+                      onClick={() => setEveningMood(mood)}
+                    >
+                      {mood}
+                    </button>
+                  ))}
+                  {isEveningDirty && (
+                    <span className="dl-chip dl-chip--review" style={{ fontSize: 10.5, marginLeft: "auto" }}>
+                      未保存改动
+                    </span>
+                  )}
+                </div>
                 <textarea
                   className="input-token"
                   rows={3}
@@ -1281,7 +2037,7 @@ export const TodayView: React.FC<Props> = ({
                 <div style={{ display: "flex", justifyContent: "flex-end" }}>
                   <button
                     type="button"
-                    className="btn-secondary"
+                    className={isEveningDirty ? "btn-primary" : "btn-secondary"}
                     style={{ fontSize: 11.5 }}
                     disabled={savingNote}
                     onClick={() => void handleSaveBriefNote("evening")}

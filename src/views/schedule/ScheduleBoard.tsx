@@ -13,6 +13,7 @@ import { isImeComposing } from "../../lib/keyboard";
 import { formatShortCaseName, isNodeClosed, isStatutoryLocked } from "../../lib/nodeSemantics";
 import { useViewMemory } from "../../lib/viewMemory";
 import type { Matter, NodeItem } from "../../lib/types";
+import { formatBoardOverflowLabel, sliceBoardColumnCards } from "./scheduleHelpers";
 
 export interface NodeOptimisticPatch {
   title?: string;
@@ -145,7 +146,11 @@ export const ScheduleBoard: React.FC<Props> = ({
           )}
           <div style={{ display: "grid", gridTemplateColumns: "repeat(5, minmax(215px, 1fr))", gap: 10, overflowX: "auto", alignItems: "start" }}>
             {COLUMNS.map((col) => {
-              const colCards = lane.items.filter(col.match).slice(0, col.id === "done" ? 25 : 80);
+              const allColCards = lane.items.filter(col.match);
+              const { visible: colCards, total, limit, truncated } = sliceBoardColumnCards(
+                allColCards,
+                col.id
+              );
               const hovered = kanbanDrag?.hoverStatus === col.targetStatus;
               const defaultMc =
                 boardSwimlane === "matter"
@@ -178,7 +183,9 @@ export const ScheduleBoard: React.FC<Props> = ({
                       {col.title}
                     </span>
                     <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                      <span className="dl-chip" style={{ fontSize: 10.5 }}>{colCards.length}</span>
+                      <span className="dl-chip" style={{ fontSize: 10.5 }}>
+                        {truncated ? `${colCards.length}/${total}` : colCards.length}
+                      </span>
                       {onOpenTaskCreate && col.id !== "done" && (
                         <button
                           type="button"
@@ -231,19 +238,29 @@ export const ScheduleBoard: React.FC<Props> = ({
                                 if (targetStatus === "已完成") {
                                   onCompleteNode(n, "看板拖拽办结");
                                 } else {
-                                  await onUpdateNodeOptimistic(n.nodeCode, {
-                                    status: targetStatus,
-                                    progressPct: targetStatus === "未开始" ? 0 : Math.max(n.progressPct || 25, 25),
-                                  });
-                                  onTriggerSeal(`已移至「${targetStatus}」`, n.title, "gold", {
-                                    label: "撤回状态",
-                                    onUndo: () => {
-                                      void onUpdateNodeOptimistic(n.nodeCode, {
-                                        status: prevStatus,
-                                        progressPct: prevPct,
-                                      });
-                                    },
-                                  });
+                                  try {
+                                    await onUpdateNodeOptimistic(n.nodeCode, {
+                                      status: targetStatus,
+                                      progressPct: targetStatus === "未开始" ? 0 : Math.max(n.progressPct || 25, 25),
+                                    });
+                                    onTriggerSeal(`已移至「${targetStatus}」`, n.title, "gold", {
+                                      label: "撤回状态",
+                                      onUndo: () => {
+                                        void (async () => {
+                                          try {
+                                            await onUpdateNodeOptimistic(n.nodeCode, {
+                                              status: prevStatus,
+                                              progressPct: prevPct,
+                                            });
+                                          } catch {
+                                            // rollback toast handled in App.tsx
+                                          }
+                                        })();
+                                      },
+                                    });
+                                  } catch {
+                                    // App.tsx already rolled back and displayed rollback toast
+                                  }
                                 }
                               },
                               onClick: () => onInspectNode(n.nodeCode),
@@ -291,6 +308,21 @@ export const ScheduleBoard: React.FC<Props> = ({
                         </div>
                       );
                     })}
+                    {truncated && (
+                      <div
+                        style={{
+                          fontSize: 11,
+                          color: "var(--c-text-secondary)",
+                          textAlign: "center",
+                          padding: "5px 6px",
+                          borderRadius: 6,
+                          border: "1px dashed var(--c-border)",
+                          background: "var(--c-bg-page)",
+                        }}
+                      >
+                        {formatBoardOverflowLabel(total, limit)}
+                      </div>
+                    )}
                   </div>
 
                   {(col.id === "todo" || col.id === "in_progress") && defaultMc && (
@@ -304,13 +336,20 @@ export const ScheduleBoard: React.FC<Props> = ({
                         if (isImeComposing(e)) return;
                         if (e.key === "Enter" && draftVal.trim()) {
                           e.preventDefault();
-                          await api.createNode({
-                            matterCode: defaultMc,
-                            title: draftVal.trim(),
-                            status: col.targetStatus,
-                          });
-                          setBoardQuickAdd((p) => ({ ...p, [`${lane.key}:${col.id}`]: "" }));
-                          onMutated();
+                          const quickTitle = draftVal.trim();
+                          try {
+                            await api.createNode({
+                              matterCode: defaultMc,
+                              title: quickTitle,
+                              status: col.targetStatus,
+                              dateCertainty: "内部目标",
+                            });
+                            setBoardQuickAdd((p) => ({ ...p, [`${lane.key}:${col.id}`]: "" }));
+                            onMutated();
+                            onTriggerSeal("已快速记入排期", `${defaultMc} · ${quickTitle}`, "gold");
+                          } catch (err) {
+                            onTriggerSeal("快速记入失败", String(err), "oxblood");
+                          }
                         }
                       }}
                     />

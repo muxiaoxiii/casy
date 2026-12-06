@@ -4,6 +4,7 @@ import {
   Columns3,
   Edit3,
   FileDown,
+  Lock,
   Plus,
   ShieldCheck,
   Trash2,
@@ -21,12 +22,14 @@ import {
   formatShortCaseName,
   formatSmartNodeDate,
   isNodeClosed,
+  isStatutoryLocked,
   isWaitingOfficial,
 } from "../../lib/nodeSemantics";
 import { useViewMemory } from "../../lib/viewMemory";
 import type { ContactRecord, Matter, NodeItem } from "../../lib/types";
 import type { ReportsOpenPreset } from "../TodayView";
 import type { NodeOptimisticPatch } from "./ScheduleBoard";
+import { canInlineEditDueDate, isNodeDateProtected } from "./scheduleHelpers";
 
 interface Props {
   nodes: NodeItem[];
@@ -88,10 +91,14 @@ export const ScheduleLedger: React.FC<Props> = ({
 
   const [selectedCodes, setSelectedCodes] = useState<Record<string, boolean>>({});
   const [focusedCode, setFocusedCode] = useState<string | null>(null);
+  const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
+  const keyboardNavRef = useRef(false);
   const [editingCell, setEditingCell] = useState<{ code: string; field: "dueDate" | "assignee" | "nextAction" } | null>(null);
   const [editingVal, setEditingVal] = useState("");
+  const [statutoryConfirmCode, setStatutoryConfirmCode] = useState<string | null>(null);
   const [confirmDeleteCode, setConfirmDeleteCode] = useState<string | null>(null);
   const [confirmBatchDelete, setConfirmBatchDelete] = useState(false);
+  const [confirmDeleteContactId, setConfirmDeleteContactId] = useState<number | null>(null);
 
   // Contacts Sheet State
   const [contacts, setContacts] = useState<ContactRecord[]>([]);
@@ -187,11 +194,17 @@ export const ScheduleLedger: React.FC<Props> = ({
       if (k === "j") {
         e.preventDefault();
         const next = flatVisibleNodes[Math.min(flatVisibleNodes.length - 1, idx + 1)];
-        if (next) setFocusedCode(next.nodeCode);
+        if (next) {
+          keyboardNavRef.current = true;
+          setFocusedCode(next.nodeCode);
+        }
       } else if (k === "k") {
         e.preventDefault();
         const prev = flatVisibleNodes[Math.max(0, idx <= 0 ? 0 : idx - 1)];
-        if (prev) setFocusedCode(prev.nodeCode);
+        if (prev) {
+          keyboardNavRef.current = true;
+          setFocusedCode(prev.nodeCode);
+        }
       } else if ((e.key === " " || e.key === "Enter") && idx >= 0) {
         e.preventDefault();
         onInspectNode(flatVisibleNodes[idx].nodeCode);
@@ -204,12 +217,18 @@ export const ScheduleLedger: React.FC<Props> = ({
         const cur = flatVisibleNodes[idx];
         const cycle = ["未开始", "进行中", "待客户确认", "已完成"];
         const nextStatus = cycle[(cycle.indexOf(cur.status) + 1) % cycle.length];
-        void onUpdateNodeOptimistic(cur.nodeCode, { status: nextStatus });
+        void onUpdateNodeOptimistic(cur.nodeCode, { status: nextStatus }).catch(() => {});
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [sheet, flatVisibleNodes, focusedCode, editingCell, onInspectNode, onUpdateNodeOptimistic]);
+
+  useEffect(() => {
+    if (!focusedCode || !keyboardNavRef.current) return;
+    keyboardNavRef.current = false;
+    rowRefs.current.get(focusedCode)?.scrollIntoView({ block: "nearest" });
+  }, [focusedCode]);
 
   const checkedList = useMemo(
     () => nodes.filter((n) => selectedCodes[n.nodeCode]).map((n) => n.nodeCode),
@@ -221,22 +240,30 @@ export const ScheduleLedger: React.FC<Props> = ({
     const field = editingCell.field;
     const val = editingVal.trim();
     setEditingCell(null);
-    if (field === "dueDate" && val !== n.dueDate) {
-      await onUpdateNodeOptimistic(n.nodeCode, { dueDate: val });
-    } else if (field === "assignee" && val !== n.assignee) {
-      await onUpdateNodeOptimistic(n.nodeCode, { assignee: val });
-    } else if (field === "nextAction" && val !== n.nextAction) {
-      await onUpdateNodeOptimistic(n.nodeCode, { nextAction: val });
+    try {
+      if (field === "dueDate" && val !== n.dueDate) {
+        await onUpdateNodeOptimistic(n.nodeCode, { dueDate: val });
+      } else if (field === "assignee" && val !== n.assignee) {
+        await onUpdateNodeOptimistic(n.nodeCode, { assignee: val });
+      } else if (field === "nextAction" && val !== n.nextAction) {
+        await onUpdateNodeOptimistic(n.nodeCode, { nextAction: val });
+      }
+    } catch {
+      // App.tsx already rolled back and showed oxblood seal
     }
   };
 
   const handleBatchDelete = async () => {
     if (checkedList.length === 0) return;
-    await api.deleteNodes(checkedList);
-    setSelectedCodes({});
-    setConfirmBatchDelete(false);
-    onMutated();
-    onTriggerSeal("已批量删除节点", `共删除 ${checkedList.length} 项`, "oxblood");
+    try {
+      await api.deleteNodes(checkedList);
+      setSelectedCodes({});
+      setConfirmBatchDelete(false);
+      onMutated();
+      onTriggerSeal("已批量删除节点", `共删除 ${checkedList.length} 项`, "oxblood");
+    } catch (err) {
+      onTriggerSeal("批量删除失败", String(err), "oxblood");
+    }
   };
 
   const handleSendCheckedToReports = () => {
@@ -440,6 +467,10 @@ export const ScheduleLedger: React.FC<Props> = ({
                         return (
                           <tr
                             key={n.id}
+                            ref={(el) => {
+                              if (el) rowRefs.current.set(n.nodeCode, el);
+                              else rowRefs.current.delete(n.nodeCode);
+                            }}
                             className={isFocused ? "ledger-row-focused" : undefined}
                             onClick={() => setFocusedCode(n.nodeCode)}
                             style={{ borderBottom: "1px solid var(--c-border-light)" }}
@@ -528,22 +559,67 @@ export const ScheduleLedger: React.FC<Props> = ({
                                     onChange={(e) => setEditingVal(e.target.value)}
                                     onBlur={() => void commitInlineEdit(n)}
                                     onKeyDown={(e) => {
+                                      if (isImeComposing(e)) return;
                                       if (e.key === "Enter") void commitInlineEdit(n);
                                       else if (e.key === "Escape") setEditingCell(null);
                                     }}
                                   />
+                                ) : statutoryConfirmCode === n.nodeCode ? (
+                                  <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                                    <span style={{ fontSize: 10.5, color: "var(--c-danger)", fontWeight: 700 }}>
+                                      🔒 绝限受保护
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className="btn-primary"
+                                      style={{ background: "var(--c-danger)", fontSize: 10, padding: "1px 6px" }}
+                                      onClick={(ev) => {
+                                        ev.stopPropagation();
+                                        setStatutoryConfirmCode(null);
+                                        setEditingCell({ code: n.nodeCode, field: "dueDate" });
+                                        setEditingVal(n.dueDate || "");
+                                      }}
+                                    >
+                                      确认改期
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn-ghost"
+                                      style={{ fontSize: 10, padding: "1px 4px" }}
+                                      onClick={(ev) => {
+                                        ev.stopPropagation();
+                                        setStatutoryConfirmCode(null);
+                                      }}
+                                    >
+                                      取消
+                                    </button>
+                                  </div>
                                 ) : (
                                   <button
                                     type="button"
                                     className="inline-cell-btn font-mono-code"
-                                    style={{ fontSize: 11.5 }}
-                                    onClick={() => {
-                                      setEditingCell({ code: n.nodeCode, field: "dueDate" });
-                                      setEditingVal(n.dueDate || "");
+                                    style={{ fontSize: 11.5, display: "inline-flex", alignItems: "center", gap: 3 }}
+                                    onClick={(ev) => {
+                                      ev.stopPropagation();
+                                      const protectedNode = isNodeDateProtected(n) || isStatutoryLocked(n);
+                                      if (!protectedNode || canInlineEditDueDate(n, ev.altKey)) {
+                                        setStatutoryConfirmCode(null);
+                                        setEditingCell({ code: n.nodeCode, field: "dueDate" });
+                                        setEditingVal(n.dueDate || "");
+                                      } else {
+                                        setStatutoryConfirmCode(n.nodeCode);
+                                      }
                                     }}
-                                    title="点击行内修改截止日期"
+                                    title={
+                                      isNodeDateProtected(n)
+                                        ? "🔒 法定绝限 / 正式日期（点击需二次确认或按住 ⌥ 修改）"
+                                        : "点击行内修改截止日期"
+                                    }
                                   >
-                                    {smart.primaryLabel}
+                                    {isNodeDateProtected(n) && (
+                                      <Lock size={10} style={{ color: "var(--c-danger)", flexShrink: 0 }} />
+                                    )}
+                                    <span>{smart.primaryLabel}</span>
                                   </button>
                                 )}
                               </td>
@@ -554,7 +630,9 @@ export const ScheduleLedger: React.FC<Props> = ({
                                 <CustomSelect
                                   compact
                                   value={n.dateCertainty}
-                                  onChange={(val) => void onUpdateNodeOptimistic(n.nodeCode, { dateCertainty: val })}
+                                  onChange={(val) =>
+                                    void onUpdateNodeOptimistic(n.nodeCode, { dateCertainty: val }).catch(() => {})
+                                  }
                                   options={CERTAINTY_OPTIONS.map((v) => ({ value: v, label: v }))}
                                 />
                               </td>
@@ -597,7 +675,9 @@ export const ScheduleLedger: React.FC<Props> = ({
                                 <CustomSelect
                                   compact
                                   value={n.status}
-                                  onChange={(val) => void onUpdateNodeOptimistic(n.nodeCode, { status: val })}
+                                  onChange={(val) =>
+                                    void onUpdateNodeOptimistic(n.nodeCode, { status: val }).catch(() => {})
+                                  }
                                   options={STATUS_OPTIONS.map((v) => ({ value: v, label: v }))}
                                 />
                               </td>
@@ -608,7 +688,9 @@ export const ScheduleLedger: React.FC<Props> = ({
                                 <CustomSelect
                                   compact
                                   value={n.reviewStatus}
-                                  onChange={(val) => void onUpdateNodeOptimistic(n.nodeCode, { reviewStatus: val })}
+                                  onChange={(val) =>
+                                    void onUpdateNodeOptimistic(n.nodeCode, { reviewStatus: val }).catch(() => {})
+                                  }
                                   options={REVIEW_OPTIONS.map((v) => ({ value: v, label: v }))}
                                 />
                               </td>
@@ -624,18 +706,33 @@ export const ScheduleLedger: React.FC<Props> = ({
                                     <Trash2 size={12} />
                                   </button>
                                 ) : (
-                                  <button
-                                    type="button"
-                                    className="btn-primary"
-                                    style={{ background: "var(--c-danger)", fontSize: 10.5, padding: "2px 6px" }}
-                                    onClick={async () => {
-                                      await api.deleteNodes([n.nodeCode]);
-                                      setConfirmDeleteCode(null);
-                                      onMutated();
-                                    }}
-                                  >
-                                    确认删
-                                  </button>
+                                  <div style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                                    <button
+                                      type="button"
+                                      className="btn-primary"
+                                      style={{ background: "var(--c-danger)", fontSize: 10.5, padding: "2px 6px" }}
+                                      onClick={async () => {
+                                        try {
+                                          await api.deleteNodes([n.nodeCode]);
+                                          setConfirmDeleteCode(null);
+                                          onMutated();
+                                          onTriggerSeal("已删除排期节点", n.title, "oxblood");
+                                        } catch (err) {
+                                          onTriggerSeal("删除节点失败", String(err), "oxblood");
+                                        }
+                                      }}
+                                    >
+                                      确认删
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="btn-ghost"
+                                      style={{ fontSize: 10.5, padding: "2px 4px" }}
+                                      onClick={() => setConfirmDeleteCode(null)}
+                                    >
+                                      取消
+                                    </button>
+                                  </div>
                                 )}
                               </div>
                             </td>
@@ -683,8 +780,13 @@ export const ScheduleLedger: React.FC<Props> = ({
                       compact
                       value={m.healthStatus}
                       onChange={async (val) => {
-                        await api.updateMatter(m.matterCode, { healthStatus: val });
-                        onMutated();
+                        try {
+                          await api.updateMatter(m.matterCode, { healthStatus: val });
+                          onMutated();
+                          onTriggerSeal("案件健康状态已更新", `${m.matterCode} → ${val}`, "gold");
+                        } catch (err) {
+                          onTriggerSeal("更新案件状态失败", String(err), "oxblood");
+                        }
                       }}
                       options={HEALTH_OPTIONS.map((v) => ({ value: v, label: v }))}
                     />
@@ -745,20 +847,25 @@ export const ScheduleLedger: React.FC<Props> = ({
               style={{ fontSize: 12 }}
               disabled={!cName.trim()}
               onClick={async () => {
-                await api.upsertContact({
-                  name: cName.trim(),
-                  role: cRole,
-                  organization: cOrg.trim(),
-                  contactInfo: cInfo.trim(),
-                  notes: "",
-                  matterCodes: cMatterCode ? [cMatterCode] : [],
-                });
-                setCName("");
-                setCOrg("");
-                setCInfo("");
-                const fresh = await api.listContacts();
-                setContacts(fresh);
-                onTriggerSeal("关系人已保存", cName.trim(), "gold");
+                const nameClean = cName.trim();
+                try {
+                  await api.upsertContact({
+                    name: nameClean,
+                    role: cRole,
+                    organization: cOrg.trim(),
+                    contactInfo: cInfo.trim(),
+                    notes: "",
+                    matterCodes: cMatterCode ? [cMatterCode] : [],
+                  });
+                  setCName("");
+                  setCOrg("");
+                  setCInfo("");
+                  const fresh = await api.listContacts();
+                  setContacts(fresh);
+                  onTriggerSeal("关系人已保存", nameClean, "gold");
+                } catch (err) {
+                  onTriggerSeal("保存关系人失败", String(err), "oxblood");
+                }
               }}
             >
               <Plus size={12} /> 添加
@@ -793,17 +900,45 @@ export const ScheduleLedger: React.FC<Props> = ({
                     </div>
                   </td>
                   <td style={{ padding: "8px 10px" }}>
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      style={{ color: "var(--c-danger)" }}
-                      onClick={async () => {
-                        await api.deleteContact(c.id);
-                        setContacts((p) => p.filter((x) => x.id !== c.id));
-                      }}
-                    >
-                      <Trash2 size={12} />
-                    </button>
+                    {confirmDeleteContactId !== c.id ? (
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ color: "var(--c-danger)" }}
+                        title="删除关系人"
+                        onClick={() => setConfirmDeleteContactId(c.id)}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    ) : (
+                      <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          style={{ background: "var(--c-danger)", fontSize: 10.5, padding: "2px 6px" }}
+                          onClick={async () => {
+                            try {
+                              await api.deleteContact(c.id);
+                              setContacts((p) => p.filter((x) => x.id !== c.id));
+                              setConfirmDeleteContactId(null);
+                              onTriggerSeal("已删除关系人", c.name, "oxblood");
+                            } catch (err) {
+                              onTriggerSeal("删除关系人失败", String(err), "oxblood");
+                            }
+                          }}
+                        >
+                          确认删
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{ fontSize: 10.5, padding: "2px 4px" }}
+                          onClick={() => setConfirmDeleteContactId(null)}
+                        >
+                          取消
+                        </button>
+                      </div>
+                    )}
                   </td>
                 </tr>
               ))}
@@ -830,9 +965,13 @@ export const ScheduleLedger: React.FC<Props> = ({
             className="btn-primary"
             style={{ fontSize: 11.5, padding: "4px 10px" }}
             onClick={async () => {
-              await onBatchUpdateNodesOptimistic(checkedList, { status: "已完成", reviewStatus: "✅ 已核对" });
-              setSelectedCodes({});
-              onTriggerSeal("批量办结完成", `已更新 ${checkedList.length} 项节点`, "gold");
+              try {
+                await onBatchUpdateNodesOptimistic(checkedList, { status: "已完成", reviewStatus: "✅ 已核对" });
+                setSelectedCodes({});
+                onTriggerSeal("批量办结完成", `已更新 ${checkedList.length} 项节点`, "gold");
+              } catch {
+                // App.tsx already rolled back and showed oxblood seal
+              }
             }}
           >
             <CheckCircle2 size={12} /> 批量办结
@@ -842,9 +981,13 @@ export const ScheduleLedger: React.FC<Props> = ({
             className="btn-secondary"
             style={{ fontSize: 11.5, padding: "4px 10px" }}
             onClick={async () => {
-              await onBatchUpdateNodesOptimistic(checkedList, { reviewStatus: "✅ 已核对" });
-              setSelectedCodes({});
-              onTriggerSeal("批量已核对", `已核对 ${checkedList.length} 项`, "gold");
+              try {
+                await onBatchUpdateNodesOptimistic(checkedList, { reviewStatus: "✅ 已核对" });
+                setSelectedCodes({});
+                onTriggerSeal("批量已核对", `已核对 ${checkedList.length} 项`, "gold");
+              } catch {
+                // App.tsx already rolled back and showed oxblood seal
+              }
             }}
           >
             <ShieldCheck size={12} /> 标为已核对
@@ -854,8 +997,12 @@ export const ScheduleLedger: React.FC<Props> = ({
             className="btn-secondary"
             style={{ fontSize: 11.5, padding: "4px 10px" }}
             onClick={async () => {
-              await onBatchUpdateNodesOptimistic(checkedList, { clientVisible: true });
-              setSelectedCodes({});
+              try {
+                await onBatchUpdateNodesOptimistic(checkedList, { clientVisible: true });
+                setSelectedCodes({});
+              } catch {
+                // App.tsx already rolled back and showed oxblood seal
+              }
             }}
           >
             对外可见

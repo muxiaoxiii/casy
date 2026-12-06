@@ -35,6 +35,11 @@ import {
   isWbsL1,
   subtractCalendarDays,
 } from "../lib/nodeSemantics";
+import {
+  buildNodeInspectorSnapshot,
+  isNodeInspectorDirty,
+  type NodeInspectorFormFields,
+} from "../views/schedule/scheduleHelpers";
 import type {
   DeadlineResult,
   DossierEntry,
@@ -55,6 +60,7 @@ interface Props {
   onSelectNode?: (nodeCode: string) => void;
   onCompleteWithUndo: (node: NodeItem) => void;
   onDeleted: (nodeCode: string) => void;
+  onTriggerSeal?: (title: string, subtitle?: string, tone?: "oxblood" | "gold") => void;
 }
 
 const KIND_OPTIONS = [
@@ -107,6 +113,7 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
   onSelectNode,
   onCompleteWithUndo,
   onDeleted,
+  onTriggerSeal,
 }) => {
   const [title, setTitle] = useState("");
   const [nodeKind, setNodeKind] = useState("内部任务");
@@ -133,6 +140,12 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
   const [quickSavingMsg, setQuickSavingMsg] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [baselineSnapshot, setBaselineSnapshot] = useState<NodeInspectorFormFields | null>(null);
+  const [pendingDiscardAction, setPendingDiscardAction] = useState<{
+    label: string;
+    run: () => void;
+  } | null>(null);
+  const loadedNodeCodeRef = useRef<string | null>(null);
   const [scopedDocs, setScopedDocs] = useState<DossierEntry[] | null>(null);
   const [newSubtaskTitle, setNewSubtaskTitle] = useState("");
   const [addingSubtask, setAddingSubtask] = useState(false);
@@ -157,35 +170,104 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
   const activeNode = node ?? lastNodeRef.current;
   const { shouldRender, state } = useAnimatedPresence(Boolean(node), 200);
 
-  useOverlayEscape(Boolean(node), onClose);
+  const isDirty = useMemo(
+    () =>
+      isNodeInspectorDirty(
+        {
+          title,
+          nodeKind,
+          dateCertainty,
+          status,
+          reviewStatus,
+          startDate,
+          dueDate,
+          dueTime,
+          windowLabel,
+          assignee,
+          nextAction,
+          progressNote,
+          sourceRef,
+          wbsLevel,
+          parentIdStr,
+          progressPct,
+          clientVisible,
+          draftStart,
+          reviewDate,
+          sendClientDate,
+        },
+        baselineSnapshot
+      ),
+    [
+      title,
+      nodeKind,
+      dateCertainty,
+      status,
+      reviewStatus,
+      startDate,
+      dueDate,
+      dueTime,
+      windowLabel,
+      assignee,
+      nextAction,
+      progressNote,
+      sourceRef,
+      wbsLevel,
+      parentIdStr,
+      progressPct,
+      clientVisible,
+      draftStart,
+      reviewDate,
+      sendClientDate,
+      baselineSnapshot,
+    ]
+  );
+
+  const requestCloseRef = useRef<() => void>(() => {});
+  const requestSelectNodeRef = useRef<(nodeCode: string) => void>(() => {});
+
+  useOverlayEscape(Boolean(node), () => requestCloseRef.current());
 
   useEffect(() => {
-    if (!node) return;
-    setTitle(node.title);
-    setNodeKind(node.nodeKind);
-    setDateCertainty(node.dateCertainty);
-    setStatus(node.status);
-    setReviewStatus(node.reviewStatus);
-    setStartDate(node.startDate);
-    setDueDate(node.dueDate);
-    setDueTime(node.dueTime);
-    setWindowLabel(node.windowLabel);
-    setAssignee(node.assignee);
-    setNextAction(node.nextAction);
-    setProgressNote(node.progressNote);
-    setSourceRef(node.sourceRef);
-    setWbsLevel(node.wbsLevel || "独立节点");
-    setParentIdStr(node.parentId ? String(node.parentId) : "-1");
-    setProgressPct(node.progressPct ?? 0);
-    setClientVisible(node.clientVisible);
-    setDraftStart(node.internalDraftStart);
-    setReviewDate(node.internalReviewDate);
-    setSendClientDate(node.sendClientDate);
+    if (!node) {
+      loadedNodeCodeRef.current = null;
+      setBaselineSnapshot(null);
+      setPendingDiscardAction(null);
+      return;
+    }
+    const isSameNode = loadedNodeCodeRef.current === node.nodeCode;
+    // Never overwrite unsaved user edits on background updatedAt refresh
+    if (isSameNode && isDirty) return;
+
+    loadedNodeCodeRef.current = node.nodeCode;
+    const snap = buildNodeInspectorSnapshot(node);
+    setTitle(snap.title);
+    setNodeKind(snap.nodeKind);
+    setDateCertainty(snap.dateCertainty);
+    setStatus(snap.status);
+    setReviewStatus(snap.reviewStatus);
+    setStartDate(snap.startDate);
+    setDueDate(snap.dueDate);
+    setDueTime(snap.dueTime);
+    setWindowLabel(snap.windowLabel);
+    setAssignee(snap.assignee);
+    setNextAction(snap.nextAction);
+    setProgressNote(snap.progressNote);
+    setSourceRef(snap.sourceRef);
+    setWbsLevel(snap.wbsLevel);
+    setParentIdStr(snap.parentIdStr);
+    setProgressPct(snap.progressPct);
+    setClientVisible(snap.clientVisible);
+    setDraftStart(snap.draftStart);
+    setReviewDate(snap.reviewDate);
+    setSendClientDate(snap.sendClientDate);
+    setBaselineSnapshot(snap);
     setBaseDate(node.dueDate || localTodayYmd());
     setConfirmDelete(false);
+    setPendingDiscardAction(null);
     setErrorMsg(null);
     setCalcOpen(false);
     setCalcResult(null);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [node?.nodeCode, node?.updatedAt]);
 
   useEffect(() => {
@@ -221,11 +303,11 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
         if (e.key === "[") {
           e.preventDefault();
           const prev = siblingNodes[(siblingIndex - 1 + siblingNodes.length) % siblingNodes.length];
-          if (prev) onSelectNode(prev.nodeCode);
+          if (prev) requestSelectNodeRef.current(prev.nodeCode);
         } else if (e.key === "]") {
           e.preventDefault();
           const next = siblingNodes[(siblingIndex + 1) % siblingNodes.length];
-          if (next) onSelectNode(next.nodeCode);
+          if (next) requestSelectNodeRef.current(next.nodeCode);
         }
       }
     };
@@ -319,6 +401,34 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
     }, 1800);
   };
 
+  const requestGuardAction = (label: string, action: () => void) => {
+    if (isDirty) {
+      setPendingDiscardAction({ label, run: action });
+      return;
+    }
+    setPendingDiscardAction(null);
+    action();
+  };
+
+  const requestClose = () => {
+    requestGuardAction("关闭抽屉", onClose);
+  };
+  requestCloseRef.current = requestClose;
+
+  const requestSelectNode = (targetCode: string) => {
+    if (!onSelectNode || targetCode === displayNode.nodeCode) return;
+    requestGuardAction(`切换到 ${targetCode}`, () => onSelectNode(targetCode));
+  };
+  requestSelectNodeRef.current = requestSelectNode;
+
+  const handleOpenLocalPath = (fullPath: string) => {
+    void api.openLocalPath(fullPath, false).catch((e) => {
+      const msg = `打开本地路径失败：${String(e)}`;
+      setErrorMsg(msg);
+      onTriggerSeal?.(msg, undefined, "oxblood");
+    });
+  };
+
   const handleInstantPatch = async (
     patch: Parameters<typeof api.updateNode>[1],
     msg: string
@@ -330,6 +440,20 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
       if (patch.dueDate !== undefined) setDueDate(patch.dueDate);
       if (patch.dateCertainty !== undefined) setDateCertainty(patch.dateCertainty);
       if (patch.progressPct !== undefined) setProgressPct(patch.progressPct);
+      if (patch.reviewStatus !== undefined) setReviewStatus(patch.reviewStatus);
+      setBaselineSnapshot((prev) =>
+        prev
+          ? {
+              ...prev,
+              ...(patch.status !== undefined ? { status: patch.status } : {}),
+              ...(patch.startDate !== undefined ? { startDate: patch.startDate } : {}),
+              ...(patch.dueDate !== undefined ? { dueDate: patch.dueDate } : {}),
+              ...(patch.dateCertainty !== undefined ? { dateCertainty: patch.dateCertainty } : {}),
+              ...(patch.progressPct !== undefined ? { progressPct: patch.progressPct } : {}),
+              ...(patch.reviewStatus !== undefined ? { reviewStatus: patch.reviewStatus } : {}),
+            }
+          : prev
+      );
       onSaved();
       flashSaved(msg);
     } catch (e) {
@@ -344,7 +468,7 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
     return addCalendarDays(t, dow === 0 ? 1 : 8 - dow);
   };
 
-  const handleSave = async () => {
+  const handleSave = async (afterSave?: () => void) => {
     if (!title.trim() || saving) return;
     setSaving(true);
     setErrorMsg(null);
@@ -371,15 +495,44 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
         internalReviewDate: reviewDate,
         sendClientDate,
       });
+      setPendingDiscardAction(null);
+      setBaselineSnapshot({
+        title: title.trim(),
+        nodeKind,
+        dateCertainty,
+        status,
+        reviewStatus,
+        startDate,
+        dueDate,
+        dueTime,
+        windowLabel,
+        assignee,
+        nextAction,
+        progressNote,
+        sourceRef,
+        wbsLevel,
+        parentIdStr,
+        progressPct,
+        clientVisible,
+        draftStart,
+        reviewDate,
+        sendClientDate,
+      });
       onSaved();
-      onClose();
+      if (afterSave) {
+        afterSave();
+      } else {
+        onClose();
+      }
     } catch (e) {
       setErrorMsg(String(e));
     } finally {
       setSaving(false);
     }
   };
-  handleSaveRef.current = handleSave;
+  handleSaveRef.current = () => {
+    void handleSave();
+  };
 
   const handleCalcPreview = async () => {
     if (!baseDate) return;
@@ -412,8 +565,16 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
 
   const handleToggleQuickDone = async () => {
     if (closed) {
-      await api.updateNode(displayNode.nodeCode, { status: "进行中", progressPct: 50 });
-      onSaved();
+      try {
+        await api.updateNode(displayNode.nodeCode, { status: "进行中", progressPct: 50 });
+        setStatus("进行中");
+        setProgressPct(50);
+        setBaselineSnapshot((prev) => (prev ? { ...prev, status: "进行中", progressPct: 50 } : prev));
+        onSaved();
+        flashSaved("✓ 已重新开启");
+      } catch (e) {
+        setErrorMsg(String(e));
+      }
     } else {
       onCompleteWithUndo(displayNode);
       onClose();
@@ -466,7 +627,7 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
         display: "flex",
         justifyContent: "flex-end",
       }}
-      onClick={onClose}
+      onClick={requestClose}
     >
       <aside
         onClick={(e) => e.stopPropagation()}
@@ -502,10 +663,12 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
                   type="button"
                   className="btn-ghost"
                   style={{ padding: "1px 4px", fontSize: 11, fontWeight: 700 }}
-                  onClick={() => {
-                    onOpenMatter(displayNode.matterCode);
-                    onClose();
-                  }}
+                  onClick={() =>
+                    requestGuardAction(`跳转到案件 ${displayNode.matterCode}`, () => {
+                      onOpenMatter(displayNode.matterCode);
+                      onClose();
+                    })
+                  }
                 >
                   <FolderKanban size={11} /> {displayNode.matterCode}
                 </button>
@@ -516,7 +679,7 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
                       type="button"
                       className="btn-ghost"
                       style={{ padding: "1px 5px", fontSize: 11, color: "var(--c-primary)" }}
-                      onClick={() => onSelectNode?.(parentPhaseNode.nodeCode)}
+                      onClick={() => requestSelectNode(parentPhaseNode.nodeCode)}
                       title="跳转到所属 L1 阶段包"
                     >
                       <GitBranch size={11} /> {parentPhaseNode.nodeCode}
@@ -537,7 +700,7 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
                     title="上一条同案事项 ([)"
                     onClick={() => {
                       const prev = siblingNodes[(siblingIndex - 1 + siblingNodes.length) % siblingNodes.length];
-                      if (prev) onSelectNode(prev.nodeCode);
+                      if (prev) requestSelectNode(prev.nodeCode);
                     }}
                   >
                     <ChevronLeft size={13} />
@@ -552,7 +715,7 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
                     title="下一条同案事项 (])"
                     onClick={() => {
                       const next = siblingNodes[(siblingIndex + 1) % siblingNodes.length];
-                      if (next) onSelectNode(next.nodeCode);
+                      if (next) requestSelectNode(next.nodeCode);
                     }}
                   >
                     <ChevronRight size={13} />
@@ -573,6 +736,11 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
                 dueDate={dueDate}
                 windowLabel={windowLabel}
               />
+              {isDirty && (
+                <span className="dl-chip dl-chip--r3" style={{ fontSize: 10.5, padding: "1px 7px" }}>
+                  ● 未保存改动
+                </span>
+              )}
             </div>
             <div style={{ fontSize: 12, color: "var(--c-text-secondary)", marginTop: 4 }}>
               当前显示时间：{smart.primaryLabel} {smart.relativeText ? `(${smart.relativeText})` : ""}
@@ -589,7 +757,7 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
               {closed ? <RotateCcw size={12} /> : <CheckCircle2 size={13} />}
               {closed ? "重新开启" : "盖章办结"}
             </button>
-            <button type="button" className="btn-ghost" onClick={onClose} aria-label="关闭节点详情">
+            <button type="button" className="btn-ghost" onClick={requestClose} aria-label="关闭节点详情">
               <X size={16} />
             </button>
           </div>
@@ -720,6 +888,63 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
             </div>
           </div>
         </div>
+
+        {/* Unsaved Changes Confirmation Banner */}
+        {pendingDiscardAction && (
+          <div
+            style={{
+              padding: "9px 18px",
+              background: "var(--c-warning-light)",
+              borderBottom: "1px solid var(--c-warning)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              flexWrap: "wrap",
+              flexShrink: 0,
+            }}
+          >
+            <span style={{ fontSize: 12, fontWeight: 700, color: "var(--c-text-heading)" }}>
+              有未保存修改，确定放弃并{pendingDiscardAction.label}？
+            </span>
+            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+              <button
+                type="button"
+                className="btn-ghost"
+                style={{ fontSize: 11.5, padding: "3px 8px" }}
+                onClick={() => setPendingDiscardAction(null)}
+              >
+                继续编辑
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ fontSize: 11.5, padding: "3px 8px", color: "var(--c-danger)" }}
+                onClick={() => {
+                  const act = pendingDiscardAction;
+                  setPendingDiscardAction(null);
+                  act.run();
+                }}
+              >
+                放弃修改
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                style={{ fontSize: 11.5, padding: "3px 9px" }}
+                disabled={saving || !title.trim()}
+                onClick={() => {
+                  const act = pendingDiscardAction;
+                  void handleSave(() => {
+                    act.run();
+                  });
+                }}
+              >
+                保存并继续
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Scrollable Form Body */}
         <div style={{ flex: 1, overflowY: "auto", padding: "16px 18px", display: "flex", flexDirection: "column", gap: 14 }}>
@@ -1020,11 +1245,15 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
                             style={{ padding: 0 }}
                             title={chDone ? "重新开启" : "标记完成"}
                             onClick={async () => {
-                              await api.updateNode(ch.nodeCode, {
-                                status: chDone ? "进行中" : "已完成",
-                                progressPct: chDone ? 50 : 100,
-                              });
-                              onSaved();
+                              try {
+                                await api.updateNode(ch.nodeCode, {
+                                  status: chDone ? "进行中" : "已完成",
+                                  progressPct: chDone ? 50 : 100,
+                                });
+                                onSaved();
+                              } catch (err) {
+                                setErrorMsg(String(err));
+                              }
                             }}
                           >
                             <LinearStatusGlyph status={ch.status} size={14} />
@@ -1043,7 +1272,7 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
                               textOverflow: "ellipsis",
                               whiteSpace: "nowrap",
                             }}
-                            onClick={() => onSelectNode?.(ch.nodeCode)}
+                            onClick={() => requestSelectNode(ch.nodeCode)}
                           >
                             <span className="font-mono-code" style={{ fontSize: 11, color: "var(--c-primary)", marginRight: 5 }}>
                               {ch.nodeCode}
@@ -1133,7 +1362,7 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
                           <button
                             type="button"
                             style={{ border: 0, background: "transparent", cursor: "pointer", padding: 0, color: "inherit", fontWeight: 700 }}
-                            onClick={() => onSelectNode?.(dep.fromNodeCode)}
+                            onClick={() => requestSelectNode(dep.fromNodeCode)}
                             title={target?.title || dep.fromNodeCode}
                           >
                             {dep.fromNodeCode}{target ? ` ${target.title.slice(0, 10)}` : ""}
@@ -1142,10 +1371,15 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
                             type="button"
                             style={{ border: 0, background: "transparent", cursor: "pointer", padding: 0, color: "inherit", opacity: 0.7 }}
                             onClick={async () => {
-                              await api.nodeDepRemove(dep.fromNodeCode, dep.toNodeCode);
-                              const fresh = await api.nodeDepList(displayNode.matterCode);
-                              setNodeDeps(fresh);
-                              flashSaved("已移除依赖");
+                              try {
+                                await api.nodeDepRemove(dep.fromNodeCode, dep.toNodeCode);
+                                const fresh = await api.nodeDepList(displayNode.matterCode);
+                                setNodeDeps(fresh);
+                                onSaved();
+                                flashSaved("已移除依赖");
+                              } catch (err) {
+                                setDepError(String(err));
+                              }
                             }}
                             title="移除前置依赖"
                           >
@@ -1168,7 +1402,7 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
                           type="button"
                           className="dl-chip"
                           style={{ fontSize: 11, padding: "2px 6px", cursor: "pointer", border: 0 }}
-                          onClick={() => onSelectNode?.(dep.toNodeCode)}
+                          onClick={() => requestSelectNode(dep.toNodeCode)}
                           title={target?.title || dep.toNodeCode}
                         >
                           → {dep.toNodeCode}{target ? ` ${target.title.slice(0, 10)}` : ""}
@@ -1192,6 +1426,7 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
                           await api.nodeDepAdd(fromCode, displayNode.nodeCode);
                           const fresh = await api.nodeDepList(displayNode.matterCode);
                           setNodeDeps(fresh);
+                          onSaved();
                           flashSaved("已添加前置依赖");
                         } catch (err) {
                           setDepError(String(err));
@@ -1268,7 +1503,12 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
                               type="button"
                               className="btn-ghost"
                               style={{ fontSize: 10.5, padding: "2px 5px", color: "var(--c-primary)" }}
-                              onClick={() => onJumpToDossier(displayNode.matterCode, lnk.dossierEntryId)}
+                              onClick={() =>
+                                requestGuardAction("跳转到案卷库", () => {
+                                  onJumpToDossier(displayNode.matterCode, lnk.dossierEntryId);
+                                  onClose();
+                                })
+                              }
                               title="在案卷库查看"
                             >
                               定位
@@ -1278,7 +1518,7 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
                             type="button"
                             className="btn-ghost"
                             style={{ padding: "2px 5px" }}
-                            onClick={() => api.openLocalPath(lnk.fullPath, false)}
+                            onClick={() => handleOpenLocalPath(lnk.fullPath)}
                             title="系统预览"
                           >
                             <ExternalLink size={11} />
@@ -1288,10 +1528,14 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
                             className="btn-ghost"
                             style={{ padding: "2px 4px", color: "var(--c-danger)" }}
                             onClick={async () => {
-                              await api.nodeLinkDossierRemove(displayNode.nodeCode, lnk.dossierEntryId);
-                              const fresh = await api.nodeLinkDossierList(displayNode.nodeCode);
-                              setNodeDossierLinks(fresh);
-                              flashSaved("已解绑文书");
+                              try {
+                                await api.nodeLinkDossierRemove(displayNode.nodeCode, lnk.dossierEntryId);
+                                const fresh = await api.nodeLinkDossierList(displayNode.nodeCode);
+                                setNodeDossierLinks(fresh);
+                                flashSaved("已解绑文书");
+                              } catch (err) {
+                                setErrorMsg(String(err));
+                              }
                             }}
                             title="解除文书关联"
                           >
@@ -1366,7 +1610,7 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
                             type="button"
                             className="btn-ghost"
                             style={{ fontSize: 11, padding: "2px 5px" }}
-                            onClick={() => api.openLocalPath(d.fullPath, false)}
+                            onClick={() => handleOpenLocalPath(d.fullPath)}
                             title="macOS 预览文件"
                           >
                             <ExternalLink size={11} />
@@ -1418,10 +1662,10 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
           )}
 
           <div style={{ display: "flex", gap: 8 }}>
-            <button type="button" className="btn-secondary" onClick={onClose}>
+            <button type="button" className="btn-secondary" onClick={requestClose}>
               取消
             </button>
-            <button type="button" className="btn-primary" onClick={handleSave} disabled={saving || !title.trim()}>
+            <button type="button" className="btn-primary" onClick={() => void handleSave()} disabled={saving || !title.trim()}>
               <Save size={13} /> {saving ? "保存中..." : "保存修改 (⌘S)"}
             </button>
           </div>

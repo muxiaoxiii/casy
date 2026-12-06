@@ -33,6 +33,8 @@ interface Props {
   initialTab?: "apply" | "editor" | "calculator";
   matters: Matter[];
   defaultMatterCode?: string;
+  defaultTemplateCode?: string;
+  defaultAnchorDate?: string;
   onClose: () => void;
   onMutated: () => void;
   onTriggerSeal: (title: string, subtitle?: string, tone?: "oxblood" | "gold") => void;
@@ -92,6 +94,8 @@ export const WorkflowStudioModal: React.FC<Props> = ({
   initialTab = "apply",
   matters,
   defaultMatterCode,
+  defaultTemplateCode,
+  defaultAnchorDate,
   onClose,
   onMutated,
   onTriggerSeal,
@@ -146,6 +150,13 @@ export const WorkflowStudioModal: React.FC<Props> = ({
     if (!open) return;
     setTab(initialTab);
     setError("");
+    if (defaultTemplateCode) {
+      setSelectedCode(defaultTemplateCode);
+    }
+    if (defaultAnchorDate) {
+      setAnchorDate(defaultAnchorDate);
+      setCalcBaseDate(defaultAnchorDate);
+    }
     if (defaultMatterCode) {
       setTargetMatter(defaultMatterCode);
       setCalcMatter(defaultMatterCode);
@@ -154,7 +165,7 @@ export const WorkflowStudioModal: React.FC<Props> = ({
       setCalcMatter(matters[0].matterCode);
     }
     void refreshData();
-  }, [open, initialTab, defaultMatterCode]);
+  }, [open, initialTab, defaultMatterCode, defaultTemplateCode, defaultAnchorDate]);
 
   useEffect(() => {
     if (!open || tab !== "apply" || !selectedCode || !anchorDate) return;
@@ -487,8 +498,14 @@ export const WorkflowStudioModal: React.FC<Props> = ({
                         title="删除"
                         onClick={async (ev) => {
                           ev.stopPropagation();
-                          await api.deleteWorkflowTemplate(w.id);
-                          await refreshData();
+                          try {
+                            await api.deleteWorkflowTemplate(w.id);
+                            await refreshData();
+                            onTriggerSeal("模板已删除", w.name, "oxblood");
+                          } catch (e) {
+                            setError(String(e));
+                            onTriggerSeal("删除模板失败", String(e), "oxblood");
+                          }
                         }}
                       >
                         <Trash2 size={11} />
@@ -501,9 +518,14 @@ export const WorkflowStudioModal: React.FC<Props> = ({
                   className="btn-secondary"
                   style={{ fontSize: 11.5, marginTop: 4 }}
                   onClick={async () => {
-                    await api.resetBuiltinWorkflows();
-                    await refreshData();
-                    onTriggerSeal("内置标准程序已恢复默认", undefined, "gold");
+                    try {
+                      await api.resetBuiltinWorkflows();
+                      await refreshData();
+                      onTriggerSeal("内置标准程序已恢复默认", undefined, "gold");
+                    } catch (e) {
+                      setError(String(e));
+                      onTriggerSeal("恢复默认模板失败", String(e), "oxblood");
+                    }
                   }}
                 >
                   <RotateCcw size={12} /> 恢复内置默认模板
@@ -844,6 +866,9 @@ export const WorkflowStudioModal: React.FC<Props> = ({
                           });
                           onMutated();
                           onTriggerSeal("期限节点已写入台账", `${created.nodeCode} · ${created.dueDate}`, "gold");
+                        } catch (e) {
+                          setError(String(e));
+                          onTriggerSeal("写入案件排期失败", String(e), "oxblood");
                         } finally {
                           setSavingCalc(false);
                         }

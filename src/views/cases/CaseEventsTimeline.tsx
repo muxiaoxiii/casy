@@ -54,6 +54,7 @@ export const CaseEventsTimeline: React.FC<Props> = ({
   const [promoting, setPromoting] = useState(false);
 
   const [exporting, setExporting] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
 
   const nodeById = useMemo(() => {
     const map = new Map<number, NodeItem>();
@@ -130,6 +131,7 @@ export const CaseEventsTimeline: React.FC<Props> = ({
   const handleDelete = async (ev: ProcessEvent) => {
     try {
       await api.deleteEvent(ev.id);
+      setConfirmDeleteId(null);
       await onRefreshDetail();
       onMutated();
       onTriggerSeal("日志已删除", ev.title, "oxblood");
@@ -196,8 +198,9 @@ export const CaseEventsTimeline: React.FC<Props> = ({
             value={newTitle}
             onChange={(e) => setNewTitle(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !isImeComposing(e) && !showDetailInput) {
-                // Allow standard form submit
+              if (isImeComposing(e)) {
+                e.preventDefault();
+                return;
               }
             }}
           />
@@ -358,15 +361,36 @@ export const CaseEventsTimeline: React.FC<Props> = ({
                         <ArrowUpRight size={12} /> 升格
                       </button>
                     )}
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      style={{ padding: "3px 5px", color: "var(--c-text-muted)" }}
-                      title="删除日志"
-                      onClick={() => void handleDelete(ev)}
-                    >
-                      <Trash2 size={11} />
-                    </button>
+                    {confirmDeleteId === ev.id ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          style={{ padding: "2px 7px", fontSize: 10.5, background: "var(--c-danger)", borderColor: "var(--c-danger)" }}
+                          onClick={() => void handleDelete(ev)}
+                        >
+                          确认删除
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{ padding: "2px 5px", fontSize: 10.5 }}
+                          onClick={() => setConfirmDeleteId(null)}
+                        >
+                          取消
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ padding: "3px 5px", color: "var(--c-text-muted)" }}
+                        title="删除日志"
+                        onClick={() => setConfirmDeleteId(ev.id)}
+                      >
+                        <Trash2 size={11} />
+                      </button>
+                    )}
                   </div>
                 </div>
 

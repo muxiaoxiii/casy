@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Calendar, ChevronLeft, ChevronRight, Lock, Plus } from "lucide-react";
 import { DeadlineChip } from "../../components/ui/Primitives";
 import type { TaskCreatePreset } from "../../components/TaskCreateModal";
@@ -10,11 +10,11 @@ import {
   formatSmartNodeDate,
   isNodeClosed,
   isStatutoryLocked,
-  isWaitingOfficial,
 } from "../../lib/nodeSemantics";
 import { useViewMemory } from "../../lib/viewMemory";
 import type { CalendarDayMark, Matter, NodeItem } from "../../lib/types";
 import type { NodeOptimisticPatch } from "./ScheduleBoard";
+import { sortCalendarAgendaNodes } from "./scheduleHelpers";
 
 interface Props {
   nodes: NodeItem[];
@@ -49,6 +49,7 @@ export const ScheduleCalendar: React.FC<Props> = ({
   const [calAnchorYmd, setCalAnchorYmd] = useState(today);
   const [selectedCalDate, setSelectedCalDate] = useState<string | null>(null);
   const [calendarMarks, setCalendarMarks] = useState<CalendarDayMark[]>([]);
+  const prevTodayRef = useRef(today);
   const [calDrag, setCalDrag] = useState<{
     nodeCode: string;
     title: string;
@@ -57,6 +58,18 @@ export const ScheduleCalendar: React.FC<Props> = ({
     hoverYmd: string | null;
     locked: boolean;
   } | null>(null);
+
+  useEffect(() => {
+    if (prevTodayRef.current !== today) {
+      const nextDate = new Date(`${today}T00:00:00`);
+      if (!Number.isNaN(nextDate.getTime())) {
+        setCalYear(nextDate.getFullYear());
+        setCalMonth(nextDate.getMonth());
+        setCalAnchorYmd(today);
+      }
+      prevTodayRef.current = today;
+    }
+  }, [today]);
 
   const matterByCode = useMemo(() => new Map(matters.map((m) => [m.matterCode, m])), [matters]);
 
@@ -311,19 +324,29 @@ export const ScheduleCalendar: React.FC<Props> = ({
                             }
                             const prevDue = n.dueDate;
                             const prevCert = n.dateCertainty;
-                            await onUpdateNodeOptimistic(n.nodeCode, {
-                              dueDate: targetYmd,
-                              ...(targetYmd && n.dateCertainty === "待通知" ? { dateCertainty: "客户约定" } : {}),
-                            });
-                            onTriggerSeal("日历拖拽已改期", `${n.title} → ${targetYmd}`, "gold", {
-                              label: "撤回",
-                              onUndo: () => {
-                                void onUpdateNodeOptimistic(n.nodeCode, {
-                                  dueDate: prevDue,
-                                  dateCertainty: prevCert,
-                                });
-                              },
-                            });
+                            try {
+                              await onUpdateNodeOptimistic(n.nodeCode, {
+                                dueDate: targetYmd,
+                                ...(targetYmd && n.dateCertainty === "待通知" ? { dateCertainty: "客户约定" } : {}),
+                              });
+                              onTriggerSeal("日历拖拽已改期", `${n.title} → ${targetYmd}`, "gold", {
+                                label: "撤回",
+                                onUndo: () => {
+                                  void (async () => {
+                                    try {
+                                      await onUpdateNodeOptimistic(n.nodeCode, {
+                                        dueDate: prevDue,
+                                        dateCertainty: prevCert,
+                                      });
+                                    } catch {
+                                      // rollback toast handled in App.tsx
+                                    }
+                                  })();
+                                },
+                              });
+                            } catch {
+                              // App.tsx already rolled back and displayed rollback toast
+                            }
                           },
                           onClick: () => onInspectNode(n.nodeCode),
                         });
@@ -362,9 +385,24 @@ export const ScheduleCalendar: React.FC<Props> = ({
                   );
                 })}
                 {items.length > maxShow && (
-                  <span style={{ fontSize: 10.5, color: "var(--c-primary)", fontWeight: 600 }}>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{
+                      fontSize: 10.5,
+                      color: "var(--c-primary)",
+                      fontWeight: 600,
+                      padding: "1px 4px",
+                      alignSelf: "flex-start",
+                    }}
+                    title={`查看 ${cell.ymd} 全部 ${items.length} 项排期`}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      setSelectedCalDate(cell.ymd!);
+                    }}
+                  >
                     +{items.length - maxShow} 项展开
-                  </span>
+                  </button>
                 )}
               </div>
             );
@@ -394,7 +432,7 @@ export const ScheduleCalendar: React.FC<Props> = ({
         <div className="ui-hairline-list" style={{ maxHeight: "62vh", overflowY: "auto" }}>
           {(selectedCalDate
             ? nodesByDate.get(selectedCalDate) ?? []
-            : nodes.filter((n) => !isNodeClosed(n.status) && !isWaitingOfficial(n) && (n.daysRemaining ?? 99) <= 14)
+            : sortCalendarAgendaNodes(nodes)
           ).map((n) => {
             const m = matterByCode.get(n.matterCode);
             return (

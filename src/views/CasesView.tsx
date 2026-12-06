@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowLeft,
   Check,
   CheckCircle2,
@@ -13,6 +14,7 @@ import {
   Kanban,
   LayoutGrid,
   List,
+  ListChecks,
   Maximize2,
   Plus,
   Search,
@@ -21,6 +23,7 @@ import {
 } from "lucide-react";
 import { NodeRecommendationPanel } from "../components/NodeRecommendationPanel";
 import type { TaskCreatePreset } from "../components/TaskCreateModal";
+import { WorkflowStudioModal } from "../components/WorkflowStudioModal";
 import { beginPointerDrag } from "../lib/dragState";
 import { CaseContactsPanel } from "./cases/CaseContactsPanel";
 import { CaseEventsTimeline } from "./cases/CaseEventsTimeline";
@@ -47,10 +50,13 @@ import type {
   DossierEntry,
   Matter,
   MatterDetail,
+  MatterDetailTab,
   MatterProcedureBundle,
   MatterProfile,
   NodeItem,
+  NodeOptimisticPatch,
   ProcedureTrackDef,
+  WorkflowPreviewResult,
   WorkflowTemplate,
 } from "../lib/types";
 
@@ -60,8 +66,10 @@ interface Props {
   dossierEntries: DossierEntry[];
   procedureBundles?: Record<string, MatterProcedureBundle>;
   initialMatterCode?: string | null;
+  initialTab?: MatterDetailTab;
   onRefresh: () => void;
   onMutated: () => void;
+  onUpdateNodeOptimistic?: (nodeCode: string, patch: NodeOptimisticPatch) => Promise<NodeItem | void>;
   onJumpToDossier: (matterCode: string, entryId?: number) => void;
   onInspectNode: (nodeCode: string) => void;
   onCompleteNode: (node: NodeItem, note?: string) => void;
@@ -70,7 +78,12 @@ interface Props {
   onOpenTaskCreate?: (preset?: TaskCreatePreset) => void;
   onOpenPocket?: (paths?: string[], matterCode?: string, note?: string) => void;
   onAskAi: (prompt: string, matterCode?: string) => void;
-  onTriggerSeal: (title: string, subtitle?: string, tone?: "oxblood" | "gold") => void;
+  onTriggerSeal: (
+    title: string,
+    subtitle?: string,
+    tone?: "oxblood" | "gold",
+    undo?: { label?: string; onUndo: () => void }
+  ) => void;
 }
 
 const HEALTH_OPTIONS = [
@@ -95,7 +108,9 @@ export const CasesView: React.FC<Props> = ({
   dossierEntries,
   procedureBundles,
   initialMatterCode,
+  initialTab,
   onMutated,
+  onUpdateNodeOptimistic,
   onJumpToDossier,
   onInspectNode,
   onCompleteNode,
@@ -118,8 +133,10 @@ export const CasesView: React.FC<Props> = ({
   const [detail, setDetail] = useState<MatterDetail | null>(null);
   const [bundle, setBundle] = useState<MatterProcedureBundle | null>(null);
   const [tracks, setTracks] = useState<ProcedureTrackDef[]>([]);
-  const [detailTab, setDetailTab] = useState<"plan" | "dossier" | "contacts" | "profile">("plan");
+  const [detailTab, setDetailTab] = useState<"plan" | "dossier" | "contacts" | "profile">(initialTab || "plan");
   const [loading, setLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [pendingMatterSwitch, setPendingMatterSwitch] = useState<string | null>(null);
 
   // Recommend & link popovers
   const [showRecommender, setShowRecommender] = useState(false);
@@ -147,6 +164,9 @@ export const CasesView: React.FC<Props> = ({
   const [selectedWfCode, setSelectedWfCode] = useState("");
   const [wfAnchorDate, setWfAnchorDate] = useState(localTodayYmd());
   const [applyingWf, setApplyingWf] = useState(false);
+  const [wfPreview, setWfPreview] = useState<WorkflowPreviewResult | null>(null);
+  const [showInlineWfPreview, setShowInlineWfPreview] = useState(false);
+  const [workflowStudioOpen, setWorkflowStudioOpen] = useState(false);
 
   // Linear/Jira view modes: Split vs Projects Overview vs Full-Page Matter Hub
   const [caseViewMode, setCaseViewMode] = useViewMemory<"split" | "overview" | "fullPage">(
@@ -171,8 +191,34 @@ export const CasesView: React.FC<Props> = ({
   }, []);
 
   useEffect(() => {
-    if (initialMatterCode) setSelectedCode(initialMatterCode);
+    if (initialMatterCode) {
+      setSelectedCode(initialMatterCode);
+      setPendingMatterSwitch(null);
+    }
   }, [initialMatterCode]);
+
+  useEffect(() => {
+    if (initialTab) setDetailTab(initialTab);
+  }, [initialTab]);
+
+  useEffect(() => {
+    if (!showInlineWfPreview || !selectedWfCode || !wfAnchorDate) {
+      if (!showInlineWfPreview) setWfPreview(null);
+      return;
+    }
+    let active = true;
+    api
+      .previewWorkflow(selectedWfCode, wfAnchorDate)
+      .then((res) => {
+        if (active) setWfPreview(res);
+      })
+      .catch(() => {
+        if (active) setWfPreview(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [showInlineWfPreview, selectedWfCode, wfAnchorDate]);
 
   const clientGroups = useMemo(
     () => ["全部", ...Array.from(new Set(matters.map((m) => m.clientGroup)))],
@@ -270,6 +316,7 @@ export const CasesView: React.FC<Props> = ({
   const loadDetail = async (code: string) => {
     if (!code) return;
     setLoading(true);
+    setDetailError(null);
     try {
       const [d, b] = await Promise.all([
         api.getMatterDetail(code),
@@ -285,14 +332,83 @@ export const CasesView: React.FC<Props> = ({
       setForumEdit(d.matter.forum);
       setPartiesEdit(d.matter.parties);
       setOwnersEdit(d.matter.leadOwners);
+    } catch (e) {
+      setDetailError(String(e));
     } finally {
       setLoading(false);
     }
   };
 
+  const loadedMatterCodeRef = useRef<string>("");
+  const hasUnsavedRef = useRef<boolean>(false);
+
+  const stageDirty = useMemo(() => {
+    if (!detail) return false;
+    return stageEdit !== detail.matter.stageSummary || healthEdit !== detail.matter.healthStatus;
+  }, [detail, stageEdit, healthEdit]);
+
+  const profileDirty = useMemo(() => {
+    if (!detail || !profileDraft || !bundle) return false;
+    if (
+      stageDirty ||
+      docketEdit !== detail.matter.docketNo ||
+      patentEdit !== detail.matter.patentNo ||
+      forumEdit !== detail.matter.forum ||
+      partiesEdit !== detail.matter.parties ||
+      ownersEdit !== detail.matter.leadOwners
+    ) {
+      return true;
+    }
+    const keys: Array<keyof MatterProfile> = [
+      "procedureTrack",
+      "subTrack",
+      "ourRole",
+      "ourEntities",
+      "opponentEntities",
+      "thirdPartyEntities",
+      "patentTitle",
+      "accusedProduct",
+      "presidingJudge",
+      "clerkName",
+      "clerkContact",
+      "filingDate",
+      "statutoryTrialLimitDate",
+      "hasForeignNoDomicile",
+      "isForeignRelated",
+    ];
+    return keys.some((k) => profileDraft[k] !== bundle.profile[k]);
+  }, [detail, profileDraft, bundle, stageDirty, docketEdit, patentEdit, forumEdit, partiesEdit, ownersEdit]);
+
+  const hasUnsavedChanges = stageDirty || profileDirty;
+  hasUnsavedRef.current = hasUnsavedChanges;
+
   useEffect(() => {
-    if (selectedCode) void loadDetail(selectedCode);
+    if (!selectedCode) return;
+    if (loadedMatterCodeRef.current !== selectedCode) {
+      loadedMatterCodeRef.current = selectedCode;
+      void loadDetail(selectedCode);
+      return;
+    }
+    if (!hasUnsavedRef.current) {
+      void loadDetail(selectedCode);
+    }
   }, [selectedCode, matters]);
+
+  const selectMatterSafely = (nextCode: string, nextViewMode?: "split" | "overview" | "fullPage") => {
+    if (!nextCode) return;
+    if (nextCode === selectedCode) {
+      if (nextViewMode) setCaseViewMode(nextViewMode);
+      return;
+    }
+    if (hasUnsavedChanges) {
+      setPendingMatterSwitch(nextCode);
+      if (nextViewMode) setCaseViewMode(nextViewMode);
+      return;
+    }
+    setPendingMatterSwitch(null);
+    setSelectedCode(nextCode);
+    if (nextViewMode) setCaseViewMode(nextViewMode);
+  };
 
   // j / k keyboard list navigation
   useEffect(() => {
@@ -305,15 +421,15 @@ export const CasesView: React.FC<Props> = ({
       const idx = filteredMatters.findIndex((m) => m.matterCode === selectedCode);
       if (e.key === "j") {
         const next = filteredMatters[Math.min(filteredMatters.length - 1, Math.max(0, idx + 1))];
-        if (next) setSelectedCode(next.matterCode);
+        if (next) selectMatterSafely(next.matterCode);
       } else if (e.key === "k") {
         const prev = filteredMatters[Math.max(0, idx - 1)];
-        if (prev) setSelectedCode(prev.matterCode);
+        if (prev) selectMatterSafely(prev.matterCode);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [filteredMatters, selectedCode]);
+  }, [filteredMatters, selectedCode, hasUnsavedChanges]);
 
   useEffect(() => {
     if (!selectedCode) {
@@ -414,28 +530,36 @@ export const CasesView: React.FC<Props> = ({
 
   const handleStepClick = async (stageKey: string) => {
     if (!detail || !bundle) return;
-    const updatedProfile: MatterProfile = { ...bundle.profile, currentPhaseKey: stageKey };
-    const updated = await api.updateMatterProcedureProfile(detail.matter.matterCode, updatedProfile);
-    setBundle(updated);
-    setProfileDraft({ ...updated.profile });
-    onMutated();
-    const st = updated.trackDef.stages.find((s) => s.key === stageKey);
-    onTriggerSeal("程序阶段已切换", `${detail.matter.matterCode} → ${st?.label || stageKey}`, "gold");
+    try {
+      const updatedProfile: MatterProfile = { ...bundle.profile, currentPhaseKey: stageKey };
+      const updated = await api.updateMatterProcedureProfile(detail.matter.matterCode, updatedProfile);
+      setBundle(updated);
+      setProfileDraft({ ...updated.profile });
+      onMutated();
+      const st = updated.trackDef.stages.find((s) => s.key === stageKey);
+      onTriggerSeal("程序阶段已切换", `${detail.matter.matterCode} → ${st?.label || stageKey}`, "gold");
+    } catch (e) {
+      onTriggerSeal("切换程序阶段失败", String(e), "oxblood");
+    }
   };
 
   const handleSaveStageSummary = async () => {
     if (!detail) return;
-    await api.updateMatter(detail.matter.matterCode, {
-      stageSummary: stageEdit,
-      healthStatus: healthEdit,
-    });
-    onMutated();
-    await loadDetail(detail.matter.matterCode);
-    onTriggerSeal("阶段进展综述已更新", detail.matter.matterCode, "gold");
+    try {
+      await api.updateMatter(detail.matter.matterCode, {
+        stageSummary: stageEdit,
+        healthStatus: healthEdit,
+      });
+      onMutated();
+      await loadDetail(detail.matter.matterCode);
+      onTriggerSeal("阶段进展综述已更新", detail.matter.matterCode, "gold");
+    } catch (e) {
+      onTriggerSeal("保存阶段综述失败", String(e), "oxblood");
+    }
   };
 
-  const handleSaveFullProfile = async () => {
-    if (!detail || !profileDraft) return;
+  const handleSaveFullProfile = async (): Promise<boolean> => {
+    if (!detail) return false;
     setSavingProfile(true);
     try {
       await api.updateMatter(detail.matter.matterCode, {
@@ -447,15 +571,25 @@ export const CasesView: React.FC<Props> = ({
         parties: partiesEdit,
         leadOwners: ownersEdit,
       });
-      const updated = await api.updateMatterProcedureProfile(
-        detail.matter.matterCode,
-        profileDraft
-      );
-      setBundle(updated);
-      setProfileDraft({ ...updated.profile });
+      if (profileDraft) {
+        const updated = await api.updateMatterProcedureProfile(
+          detail.matter.matterCode,
+          profileDraft
+        );
+        setBundle(updated);
+        setProfileDraft({ ...updated.profile });
+      }
       onMutated();
       await loadDetail(detail.matter.matterCode);
-      onTriggerSeal("完整档案与程序属性已保存", detail.matter.matterCode, "oxblood");
+      onTriggerSeal(
+        profileDraft ? "完整档案与程序属性已保存" : "案件基础档案与阶段综述已保存",
+        detail.matter.matterCode,
+        "oxblood"
+      );
+      return true;
+    } catch (e) {
+      onTriggerSeal("保存完整档案失败", String(e), "oxblood");
+      return false;
     } finally {
       setSavingProfile(false);
     }
@@ -602,10 +736,7 @@ export const CasesView: React.FC<Props> = ({
                         key={m.id}
                         type="button"
                         className="ui-card"
-                        onClick={() => {
-                          setSelectedCode(m.matterCode);
-                          setCaseViewMode("split");
-                        }}
+                        onClick={() => selectMatterSafely(m.matterCode, "split")}
                         style={{ padding: 10, textAlign: "left", background: "var(--c-bg-elevated)", cursor: "pointer", display: "flex", flexDirection: "column", gap: 6 }}
                       >
                         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
@@ -660,10 +791,7 @@ export const CasesView: React.FC<Props> = ({
                     <tr
                       key={m.id}
                       style={{ borderBottom: "1px solid var(--c-border-light)", cursor: "pointer" }}
-                      onClick={() => {
-                        setSelectedCode(m.matterCode);
-                        setCaseViewMode("split");
-                      }}
+                      onClick={() => selectMatterSafely(m.matterCode, "split")}
                     >
                       <td style={{ padding: "9px 12px" }}>
                         <div style={{ fontWeight: 600 }}>
@@ -808,11 +936,8 @@ export const CasesView: React.FC<Props> = ({
               <button
                 key={m.id}
                 type="button"
-                onClick={() => setSelectedCode(m.matterCode)}
-                onDoubleClick={() => {
-                  setSelectedCode(m.matterCode);
-                  setCaseViewMode("fullPage");
-                }}
+                onClick={() => selectMatterSafely(m.matterCode)}
+                onDoubleClick={() => selectMatterSafely(m.matterCode, "fullPage")}
                 title="单击切换 · 双击进入全屏办案主页"
                 className={`ui-hairline-row ${active ? "is-selected" : ""}`}
                 style={{
@@ -892,7 +1017,7 @@ export const CasesView: React.FC<Props> = ({
                 compact
                 width={290}
                 value={selectedCode}
-                onChange={setSelectedCode}
+                onChange={(code) => selectMatterSafely(code)}
                 options={matters.map((m) => ({
                   value: m.matterCode,
                   label: `${m.matterCode} · ${m.title}`,
@@ -901,8 +1026,92 @@ export const CasesView: React.FC<Props> = ({
             </div>
           </div>
         )}
+        {pendingMatterSwitch && (
+          <div
+            style={{
+              padding: "8px 18px",
+              background: "var(--c-warning-light)",
+              borderBottom: "1px solid var(--c-warning)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              flexWrap: "wrap",
+              fontSize: 12,
+            }}
+          >
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--c-warning)", fontWeight: 600 }}>
+              <AlertTriangle size={14} /> 当前案件「{selectedCode}」有未保存修改，切换至「{pendingMatterSwitch}」前是否先保存？
+            </span>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button
+                type="button"
+                className="btn-primary"
+                style={{ fontSize: 11.5, padding: "3px 9px" }}
+                disabled={savingProfile}
+                onClick={async () => {
+                  const ok = await handleSaveFullProfile();
+                  if (ok) {
+                    const target = pendingMatterSwitch;
+                    setPendingMatterSwitch(null);
+                    setSelectedCode(target);
+                  }
+                }}
+              >
+                保存并切换
+              </button>
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ fontSize: 11.5, padding: "3px 9px" }}
+                onClick={() => {
+                  const target = pendingMatterSwitch;
+                  setPendingMatterSwitch(null);
+                  setSelectedCode(target);
+                }}
+              >
+                放弃修改并切换
+              </button>
+              <button
+                type="button"
+                className="btn-ghost"
+                style={{ fontSize: 11.5, padding: "3px 7px" }}
+                onClick={() => setPendingMatterSwitch(null)}
+              >
+                留在当前案
+              </button>
+            </div>
+          </div>
+        )}
+        {detailError && detail && (
+          <div
+            style={{
+              padding: "8px 18px",
+              background: "var(--c-danger-light)",
+              borderBottom: "1px solid var(--c-danger)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              fontSize: 12,
+              color: "var(--c-danger)",
+            }}
+          >
+            <span>刷新案件详情失败：{detailError}</span>
+            <button type="button" className="btn-secondary" style={{ fontSize: 11.5, padding: "2px 8px" }} onClick={() => void loadDetail(selectedCode)}>
+              重试
+            </button>
+          </div>
+        )}
         {!detail ? (
-          <DataState loading={loading} empty={!loading} emptyTitle="请选择左侧案件" children={null} />
+          <DataState
+            loading={loading}
+            error={detailError}
+            empty={!loading && !detailError}
+            emptyTitle="请选择左侧案件"
+            onRetry={() => void loadDetail(selectedCode)}
+            children={null}
+          />
         ) : (
           <>
             {/* Matter Header + Track & Cross-Procedure Links + Stage Stepper */}
@@ -947,7 +1156,7 @@ export const CasesView: React.FC<Props> = ({
                         <button
                           type="button"
                           style={{ border: 0, background: "transparent", cursor: "pointer", color: "inherit", padding: 0, fontSize: 11 }}
-                          onClick={() => setSelectedCode(lnk.matterCode)}
+                          onClick={() => selectMatterSafely(lnk.matterCode)}
                           title={`${lnk.title}${lnk.phaseLabel ? ` (${lnk.phaseLabel})` : ""}`}
                         >
                           [{lnk.badgeLabel}] <strong>{lnk.matterCode}</strong>
@@ -959,8 +1168,13 @@ export const CasesView: React.FC<Props> = ({
                             style={{ border: 0, background: "transparent", cursor: "pointer", padding: 0, opacity: 0.65, color: "inherit" }}
                             title="取消手动关联"
                             onClick={async () => {
-                              await api.removeMatterRelation(detail.matter.matterCode, lnk.matterCode);
-                              await loadDetail(detail.matter.matterCode);
+                              try {
+                                await api.removeMatterRelation(detail.matter.matterCode, lnk.matterCode);
+                                await loadDetail(detail.matter.matterCode);
+                                onTriggerSeal("已取消程序关联", `${detail.matter.matterCode} ↔ ${lnk.matterCode}`, "gold");
+                              } catch (e) {
+                                onTriggerSeal("取消关联失败", String(e), "oxblood");
+                              }
                             }}
                           >
                             ×
@@ -1004,11 +1218,15 @@ export const CasesView: React.FC<Props> = ({
                           style={{ fontSize: 11, padding: "2px 8px" }}
                           disabled={!linkTargetCode}
                           onClick={async () => {
-                            await api.addMatterRelation(detail.matter.matterCode, linkTargetCode);
-                            setLinkTargetCode("");
-                            setShowLinkPicker(false);
-                            await loadDetail(detail.matter.matterCode);
-                            onTriggerSeal("已建立跨程序关联", detail.matter.matterCode, "gold");
+                            try {
+                              await api.addMatterRelation(detail.matter.matterCode, linkTargetCode);
+                              setLinkTargetCode("");
+                              setShowLinkPicker(false);
+                              await loadDetail(detail.matter.matterCode);
+                              onTriggerSeal("已建立跨程序关联", detail.matter.matterCode, "gold");
+                            } catch (e) {
+                              onTriggerSeal("建立关联失败", String(e), "oxblood");
+                            }
                           }}
                         >
                           确定
@@ -1110,7 +1328,7 @@ export const CasesView: React.FC<Props> = ({
               )}
 
               {/* 3 Clean Intuitive Tabs */}
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 <SegmentedTabs
                   value={detailTab}
                   onChange={setDetailTab}
@@ -1122,9 +1340,14 @@ export const CasesView: React.FC<Props> = ({
                     },
                     { id: "dossier", label: "案卷材料", count: matterDossier.length },
                     { id: "contacts", label: "通讯录与干系人" },
-                    { id: "profile", label: "完整档案与审理人" },
+                    { id: "profile", label: profileDirty ? "完整档案与审理人 · 未保存" : "完整档案与审理人" },
                   ]}
                 />
+                {hasUnsavedChanges && (
+                  <span className="dl-chip dl-chip--review" style={{ fontSize: 11 }}>
+                    有未保存修改
+                  </span>
+                )}
               </div>
             </div>
 
@@ -1150,9 +1373,14 @@ export const CasesView: React.FC<Props> = ({
                       onChange={setHealthEdit}
                       options={HEALTH_OPTIONS.map((v) => ({ value: v, label: v }))}
                     />
+                    {stageDirty && (
+                      <span className="dl-chip dl-chip--review" style={{ fontSize: 10.5 }}>
+                        有未保存修改
+                      </span>
+                    )}
                     <button
                       type="button"
-                      className="btn-secondary"
+                      className={stageDirty ? "btn-primary" : "btn-secondary"}
                       style={{ fontSize: 12 }}
                       onClick={() => void handleSaveStageSummary()}
                     >
@@ -1222,62 +1450,139 @@ export const CasesView: React.FC<Props> = ({
                       style={{
                         padding: "8px 12px",
                         display: "flex",
-                        alignItems: "center",
-                        flexWrap: "wrap",
+                        flexDirection: "column",
                         gap: 8,
                         fontSize: 12,
                       }}
                     >
-                      <span style={{ fontWeight: 700, color: "var(--c-text-secondary)" }}>
-                        <GitBranch size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} />
-                        WBS 程序包模板：
-                      </span>
-                      <CustomSelect
-                        compact
-                        width={260}
-                        value={selectedWfCode}
-                        onChange={setSelectedWfCode}
-                        options={workflows.map((w) => ({
-                          value: w.code,
-                          label: `${w.name}（${w.category}）`,
-                        }))}
-                      />
-                      <span style={{ color: "var(--c-text-muted)" }}>起算日</span>
-                      <input
-                        type="date"
-                        className="ui-input font-mono-code"
-                        value={wfAnchorDate}
-                        onChange={(e) => setWfAnchorDate(e.target.value)}
-                        style={{ width: 132, height: 28, fontSize: 12 }}
-                      />
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        style={{ height: 28, fontSize: 12 }}
-                        disabled={applyingWf || !selectedWfCode}
-                        onClick={async () => {
-                          if (!detail || !selectedWfCode || applyingWf) return;
-                          setApplyingWf(true);
-                          try {
-                            const created = await api.applyWorkflow(
-                              selectedWfCode,
-                              detail.matter.matterCode,
-                              wfAnchorDate || localTodayYmd()
-                            );
-                            onMutated();
-                            await loadDetail(detail.matter.matterCode);
-                            onTriggerSeal(
-                              `已展开 ${created.length} 个 WBS 节点`,
-                              detail.matter.matterCode,
-                              "gold"
-                            );
-                          } finally {
-                            setApplyingWf(false);
-                          }
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          flexWrap: "wrap",
+                          gap: 8,
                         }}
                       >
-                        {applyingWf ? "生成中..." : "一键套用模板"}
-                      </button>
+                        <span style={{ fontWeight: 700, color: "var(--c-text-secondary)" }}>
+                          <GitBranch size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} />
+                          WBS 程序包模板：
+                        </span>
+                        <CustomSelect
+                          compact
+                          width={250}
+                          value={selectedWfCode}
+                          onChange={setSelectedWfCode}
+                          options={workflows.map((w) => ({
+                            value: w.code,
+                            label: `${w.name}（${w.category}）`,
+                          }))}
+                        />
+                        <span style={{ color: "var(--c-text-muted)" }}>起算日</span>
+                        <input
+                          type="date"
+                          className="input-token font-mono-code"
+                          value={wfAnchorDate}
+                          onChange={(e) => setWfAnchorDate(e.target.value)}
+                          style={{ width: 132, height: 28, fontSize: 12, padding: "2px 7px" }}
+                        />
+                        <button
+                          type="button"
+                          className={showInlineWfPreview ? "btn-primary" : "btn-secondary"}
+                          style={{ height: 28, fontSize: 12 }}
+                          disabled={!selectedWfCode}
+                          onClick={() => setShowInlineWfPreview((v) => !v)}
+                        >
+                          {showInlineWfPreview ? "收起预览" : "预览日期"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ height: 28, fontSize: 12 }}
+                          disabled={applyingWf || !selectedWfCode}
+                          onClick={async () => {
+                            if (!detail || !selectedWfCode || applyingWf) return;
+                            setApplyingWf(true);
+                            try {
+                              const created = await api.applyWorkflow(
+                                selectedWfCode,
+                                detail.matter.matterCode,
+                                wfAnchorDate || localTodayYmd()
+                              );
+                              onMutated();
+                              await loadDetail(detail.matter.matterCode);
+                              onTriggerSeal(
+                                `已展开 ${created.length} 个 WBS 节点`,
+                                detail.matter.matterCode,
+                                "gold"
+                              );
+                            } catch (e) {
+                              onTriggerSeal("套用 WBS 模板失败", String(e), "oxblood");
+                            } finally {
+                              setApplyingWf(false);
+                            }
+                          }}
+                        >
+                          {applyingWf ? "生成中..." : "一键套用模板"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ height: 28, fontSize: 12 }}
+                          onClick={() => setWorkflowStudioOpen(true)}
+                          title="打开程序模板工作坊：预览并勾选用步、编辑自定义模板或精算法定期限"
+                        >
+                          <ListChecks size={12} /> 预览并选步 / 模板工坊
+                        </button>
+                      </div>
+
+                      {showInlineWfPreview && wfPreview && (
+                        <div
+                          style={{
+                            borderTop: "1px solid var(--c-border-light)",
+                            paddingTop: 8,
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 5,
+                          }}
+                        >
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                            <span style={{ fontWeight: 700, fontSize: 11.5, color: "var(--c-primary)" }}>
+                              预览 · {wfPreview.parentTitle}（共 {wfPreview.steps.length} 步，起算日 {wfPreview.anchorDate}）
+                            </span>
+                            {wfPreview.hasUnverifiedYear && (
+                              <span className="dl-chip dl-chip--review" style={{ fontSize: 10.5 }}>
+                                含 2027+ 年份节点，已自动标 [待核对]
+                              </span>
+                            )}
+                          </div>
+                          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(230px, 1fr))", gap: 6 }}>
+                            {wfPreview.steps.map((step) => (
+                              <div
+                                key={step.key}
+                                style={{
+                                  padding: "6px 8px",
+                                  borderRadius: 7,
+                                  background: "var(--c-bg-card)",
+                                  border: "1px solid var(--c-border-light)",
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  gap: 2,
+                                }}
+                              >
+                                <div style={{ fontWeight: 600, fontSize: 11.5, color: "var(--c-text-heading)" }}>
+                                  {step.title}
+                                </div>
+                                <div className="font-mono-code" style={{ fontSize: 11, color: "var(--c-primary)" }}>
+                                  {step.dueDate || "待官方通知"} · {step.nodeKind}
+                                </div>
+                                <div style={{ fontSize: 10.5, color: "var(--c-text-secondary)" }}>
+                                  {step.derivationNote}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
 
@@ -1358,13 +1663,22 @@ export const CasesView: React.FC<Props> = ({
                                       setCaseDragCode(null);
                                       setCaseDragPos(null);
                                       if (!targetStatus || targetStatus === cn.status) return;
-                                      await api.updateNode(cn.nodeCode, {
-                                        status: targetStatus,
-                                        ...(targetStatus === "已完成" ? { progressPct: 100, reviewStatus: "✅ 已核对" } : {}),
-                                      });
-                                      onMutated();
-                                      await loadDetail(detail.matter.matterCode);
-                                      onTriggerSeal(`已移至「${targetStatus}」`, cn.title, "gold");
+                                      if (targetStatus === "已完成") {
+                                        onCompleteNode(cn, "案件看板拖入办结");
+                                        return;
+                                      }
+                                      try {
+                                        if (onUpdateNodeOptimistic) {
+                                          await onUpdateNodeOptimistic(cn.nodeCode, { status: targetStatus });
+                                        } else {
+                                          await api.updateNode(cn.nodeCode, { status: targetStatus });
+                                          onMutated();
+                                        }
+                                        await loadDetail(detail.matter.matterCode);
+                                        onTriggerSeal(`已移至「${targetStatus}」`, cn.title, "gold");
+                                      } catch (e) {
+                                        onTriggerSeal("更新节点状态失败", String(e), "oxblood");
+                                      }
                                     },
                                     onClick: () => onInspectNode(cn.nodeCode),
                                   });
@@ -1479,8 +1793,37 @@ export const CasesView: React.FC<Props> = ({
                                     value={subDraft}
                                     onChange={(e) => setSubtaskDrafts((p) => ({ ...p, [grp.phase.nodeCode]: e.target.value }))}
                                     onKeyDown={async (e) => {
+                                      if (isImeComposing(e)) return;
                                       if (e.key === "Enter" && subDraft.trim()) {
                                         e.preventDefault();
+                                        try {
+                                          await api.createNode({
+                                            matterCode: detail.matter.matterCode,
+                                            parentId: grp.phase.id,
+                                            wbsLevel: "L2-模块(Module)",
+                                            nodeKind: "WBS工作项",
+                                            dateCertainty: "内部目标",
+                                            title: subDraft.trim(),
+                                            status: "未开始",
+                                          });
+                                          setSubtaskDrafts((p) => ({ ...p, [grp.phase.nodeCode]: "" }));
+                                          onMutated();
+                                          await loadDetail(detail.matter.matterCode);
+                                          onTriggerSeal("已拆解子任务", subDraft.trim(), "gold");
+                                        } catch (err) {
+                                          onTriggerSeal("拆解子任务失败", String(err), "oxblood");
+                                        }
+                                      }
+                                    }}
+                                  />
+                                  <button
+                                    type="button"
+                                    className="btn-ghost"
+                                    style={{ fontSize: 11.5, padding: "3px 8px" }}
+                                    disabled={!subDraft.trim()}
+                                    onClick={async () => {
+                                      if (!subDraft.trim()) return;
+                                      try {
                                         await api.createNode({
                                           matterCode: detail.matter.matterCode,
                                           parentId: grp.phase.id,
@@ -1493,28 +1836,10 @@ export const CasesView: React.FC<Props> = ({
                                         setSubtaskDrafts((p) => ({ ...p, [grp.phase.nodeCode]: "" }));
                                         onMutated();
                                         await loadDetail(detail.matter.matterCode);
+                                        onTriggerSeal("已拆解子任务", subDraft.trim(), "gold");
+                                      } catch (err) {
+                                        onTriggerSeal("拆解子任务失败", String(err), "oxblood");
                                       }
-                                    }}
-                                  />
-                                  <button
-                                    type="button"
-                                    className="btn-ghost"
-                                    style={{ fontSize: 11.5, padding: "3px 8px" }}
-                                    disabled={!subDraft.trim()}
-                                    onClick={async () => {
-                                      if (!subDraft.trim()) return;
-                                      await api.createNode({
-                                        matterCode: detail.matter.matterCode,
-                                        parentId: grp.phase.id,
-                                        wbsLevel: "L2-模块(Module)",
-                                        nodeKind: "WBS工作项",
-                                        dateCertainty: "内部目标",
-                                        title: subDraft.trim(),
-                                        status: "未开始",
-                                      });
-                                      setSubtaskDrafts((p) => ({ ...p, [grp.phase.nodeCode]: "" }));
-                                      onMutated();
-                                      await loadDetail(detail.matter.matterCode);
                                     }}
                                   >
                                     <Plus size={12} /> 拆解
@@ -1613,8 +1938,15 @@ export const CasesView: React.FC<Props> = ({
               {detailTab === "profile" && profileDraft && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
                   <div className="ui-panel-subtle" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                      <strong style={{ fontSize: 13.5 }}>四轨程序结构化档案</strong>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <strong style={{ fontSize: 13.5 }}>四轨程序结构化档案</strong>
+                        {profileDirty && (
+                          <span className="dl-chip dl-chip--review" style={{ fontSize: 10.5 }}>
+                            有未保存修改
+                          </span>
+                        )}
+                      </div>
                       <button
                         type="button"
                         className="btn-primary"
@@ -1790,6 +2122,22 @@ export const CasesView: React.FC<Props> = ({
       </div>
       </div>
       )}
+
+      <WorkflowStudioModal
+        open={workflowStudioOpen}
+        matters={matters}
+        defaultMatterCode={detail?.matter.matterCode || selectedCode}
+        defaultTemplateCode={selectedWfCode || undefined}
+        defaultAnchorDate={wfAnchorDate || undefined}
+        onClose={() => setWorkflowStudioOpen(false)}
+        onMutated={() => {
+          onMutated();
+          if (detail?.matter.matterCode) {
+            void loadDetail(detail.matter.matterCode);
+          }
+        }}
+        onTriggerSeal={onTriggerSeal}
+      />
     </div>
   );
 };

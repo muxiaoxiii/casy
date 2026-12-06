@@ -9,10 +9,11 @@ import {
   X,
 } from "lucide-react";
 import { api, localTodayYmd } from "../lib/ipc";
-import { useOverlayEscape } from "../lib/keyboard";
+import { isImeComposing, useOverlayEscape } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
 import { addCalendarDays, formatShortCaseName } from "../lib/nodeSemantics";
 import type { ExtractedTaskDraft, Matter, NodeItem } from "../lib/types";
+import { resolveTaskCreateInitialState } from "../views/schedule/scheduleHelpers";
 import { CustomSelect } from "./ui/Primitives";
 
 export interface TaskCreatePreset {
@@ -88,23 +89,21 @@ export const TaskCreateModal: React.FC<Props> = ({
   useEffect(() => {
     if (!open) return;
     setErrorMsg(null);
-    const defaultMcs = preset?.matterCodes?.filter(Boolean) ?? [];
-    setSelectedMatters(
-      defaultMcs.length > 0 ? defaultMcs : matters[0]?.matterCode ? [matters[0].matterCode] : []
-    );
+    const initial = resolveTaskCreateInitialState(preset, matters);
+    setSelectedMatters(initial.selectedMatters);
     setMatterSearch("");
-    setMode(preset?.mode ?? (preset?.initialText?.trim() ? "extract" : "single"));
-    setTitle("");
+    setMode(initial.mode);
+    setTitle(initial.title);
     setStatus(preset?.status || "进行中");
     setNodeKind("内部任务");
-    setDateCertainty(preset?.dueDate ? "正式日期" : "客户约定");
+    setDateCertainty(initial.dateCertainty);
     setStartDate(preset?.startDate || today);
     setDueDate(preset?.dueDate || "");
     setWindowLabel("");
     setNextAction("");
     setAssignee("");
     setClientVisible(true);
-    setRawText(preset?.initialText || "");
+    setRawText(initial.rawText);
     setDrafts([]);
   }, [open, preset, today, matters]);
 
@@ -264,6 +263,19 @@ export const TaskCreateModal: React.FC<Props> = ({
         className="ui-card casy-dialog"
         data-state={state}
         onClick={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          if (isImeComposing(e)) return;
+          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+            e.preventDefault();
+            if (mode === "single") {
+              void handleSaveSingle();
+            } else if (totalExpandedCount > 0) {
+              void handleCommitBatch();
+            } else if (rawText.trim()) {
+              void handleExtract();
+            }
+          }
+        }}
         style={{
           width: "min(920px, 95vw)",
           maxHeight: "90vh",
@@ -369,6 +381,13 @@ export const TaskCreateModal: React.FC<Props> = ({
                   placeholder="如：向法院提交《司法鉴定方案》 / 跟进客户确认补充检测意见"
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (isImeComposing(e)) return;
+                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      void handleSaveSingle();
+                    }
+                  }}
                 />
               </div>
 
@@ -732,7 +751,7 @@ export const TaskCreateModal: React.FC<Props> = ({
                 disabled={savingSingle || !title.trim() || selectedMatters.length === 0}
                 onClick={() => void handleSaveSingle()}
               >
-                <CheckCircle2 size={14} /> {savingSingle ? "保存中..." : "保存并写入案件"}
+                <CheckCircle2 size={14} /> {savingSingle ? "保存中..." : "保存并写入案件 (⌘↵)"}
               </button>
             ) : (
               <button

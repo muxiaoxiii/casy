@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  CalendarClock,
   Check,
   FileUp,
   FolderPlus,
@@ -14,6 +15,7 @@ import { CustomSelect } from "./ui/Primitives";
 import { api, localTodayYmd } from "../lib/ipc";
 import { isImeComposing, useOverlayEscape } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
+import { addCalendarDays } from "../lib/nodeSemantics";
 import type {
   CaseIntakeDraft,
   CreateCaseIntakeResult,
@@ -29,6 +31,14 @@ interface Props {
   onClose: () => void;
   onCreated: (res: CreateCaseIntakeResult) => void;
   onTriggerSeal: (title: string, subtitle?: string, tone?: "oxblood" | "gold") => void;
+}
+
+interface StarterMilestonePreview {
+  title: string;
+  nodeKind: string;
+  dueDateLabel: string;
+  ruleBasis: string;
+  holidayVerified?: boolean;
 }
 
 const CORE_TRACK_IDS = [
@@ -98,6 +108,9 @@ export const CaseIntakeModal: React.FC<Props> = ({
   const [creating, setCreating] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showMoreFields, setShowMoreFields] = useState(false);
+  const [dragOverZone, setDragOverZone] = useState(false);
+  const [clientMenuOpen, setClientMenuOpen] = useState(false);
+  const [starterPreview, setStarterPreview] = useState<StarterMilestonePreview[]>([]);
   const autoForumRef = useRef<string | null>(null);
   const autoOpponentRef = useRef<string | null>(null);
   const { shouldRender, state } = useAnimatedPresence(open, 170);
@@ -118,6 +131,8 @@ export const CaseIntakeModal: React.FC<Props> = ({
     setFilePaths(seedPaths);
     setDraft(emptyDraft());
     setShowMoreFields(false);
+    setDragOverZone(false);
+    setClientMenuOpen(false);
     autoForumRef.current = null;
     autoOpponentRef.current = null;
 
@@ -162,6 +177,167 @@ export const CaseIntakeModal: React.FC<Props> = ({
       .sort((a, b) => b.score - a.score);
     return list;
   }, [matters, draft.matchedRelatedHints, draft.patentNo, draft.matterCode]);
+
+  useEffect(() => {
+    if (!open || !draft.createStarterNodes) {
+      setStarterPreview([]);
+      return;
+    }
+    let active = true;
+    const anchor = draft.anchorDate?.trim() || draft.filingDate?.trim() || localTodayYmd();
+    const plus3wdApprox = addCalendarDays(anchor, 4);
+
+    const buildPreview = async () => {
+      const items: StarterMilestonePreview[] = [];
+      try {
+        if (draft.procedureTrack === "civil_litigation") {
+          if (["被告", "被申请人", "被上诉人"].includes(draft.ourRole)) {
+            const ruleId = draft.hasForeignNoDomicile ? "civil_defense_foreign_30d" : "civil_defense_15d";
+            const dl = await api.calculateDeadline(ruleId, anchor).catch(() => null);
+            items.push({
+              title: `答辩期及管辖权异议法定绝限（${draft.hasForeignNoDomicile ? "涉外30日" : "境内15日"}）`,
+              nodeKind: "法定期限",
+              dueDateLabel: dl ? dl.finalDueDate : "按起算日推算",
+              ruleBasis: dl?.basis || (draft.hasForeignNoDomicile ? "涉外无住所30日" : "民诉法15日"),
+              holidayVerified: dl?.holidayVerified,
+            });
+            items.push({
+              title: "评估提起专利无效反制及管辖异议方案",
+              nodeKind: "内部任务",
+              dueDateLabel: `${plus3wdApprox}（+3工作日）`,
+              ruleBasis: "内部推进节点",
+            });
+          } else {
+            items.push({
+              title: "确认法院立案受理、缴纳诉讼费及诉中保全评估",
+              nodeKind: "内部任务",
+              dueDateLabel: `${plus3wdApprox}（+3工作日）`,
+              ruleBasis: "内部推进节点",
+            });
+            items.push({
+              title: `等待${draft.forum.trim() || "法院"}开庭/证据交换排期通知`,
+              nodeKind: "开庭/口审",
+              dueDateLabel: "待官方通知",
+              ruleBasis: "静默等待排期",
+            });
+          }
+        } else if (draft.procedureTrack === "admin_ruling") {
+          if (draft.ourRole === "请求人") {
+            const [dl5, dl3m] = await Promise.all([
+              api.calculateDeadline("admin_ruling_filing_5wd", anchor).catch(() => null),
+              api.calculateDeadline("admin_ruling_trial_limit_3m", anchor).catch(() => null),
+            ]);
+            items.push({
+              title: "跟进地方知产局立案审查通知（5个工作日）",
+              nodeKind: "内部任务",
+              dueDateLabel: dl5 ? dl5.finalDueDate : "5个工作日内",
+              ruleBasis: dl5?.basis || "行政裁决 5 个工作日立案审查",
+              holidayVerified: dl5?.holidayVerified,
+            });
+            items.push({
+              title: "专利侵权行政裁决3个月法定审限监控",
+              nodeKind: "法定期限",
+              dueDateLabel: dl3m ? dl3m.finalDueDate : "3个月审限",
+              ruleBasis: "自立案起3个月结案；不服决定起诉期仅15日",
+              holidayVerified: dl3m?.holidayVerified,
+            });
+          } else {
+            const dl15 = await api.calculateDeadline("admin_ruling_defense_15d", anchor).catch(() => null);
+            items.push({
+              title: "行政裁决被请求人提交答辩书并举证绝限（15日）",
+              nodeKind: "法定期限",
+              dueDateLabel: dl15 ? dl15.finalDueDate : "15日答辩期",
+              ruleBasis: dl15?.basis || "地方行政裁决15日答辩",
+              holidayVerified: dl15?.holidayVerified,
+            });
+            items.push({
+              title: "评估向国知局提专利无效并申请知产局中止行政处理",
+              nodeKind: "客户汇报",
+              dueDateLabel: `${plus3wdApprox}（+3工作日）`,
+              ruleBasis: "并行程序反制策略",
+            });
+          }
+        } else if (draft.procedureTrack === "patent_invalidation") {
+          const isReq = draft.ourRole === "请求人";
+          const ruleId = isReq ? "patent_invalid_supplement_1m" : "patent_invalid_response_1m";
+          const dl = await api.calculateDeadline(ruleId, anchor).catch(() => null);
+          items.push({
+            title: isReq
+              ? "请求人补充无效理由/新证据法定绝限（1个月）"
+              : "专利权人无效转送文件答辩与权要修改绝限（1个月不可延）",
+            nodeKind: "法定期限",
+            dueDateLabel: dl ? dl.finalDueDate : "1个月法定绝限",
+            ruleBasis: dl?.basis || "审查指南1个月（不可延长）",
+            holidayVerified: dl?.holidayVerified,
+          });
+          items.push({
+            title: "等待国知局合议组口头审理通知书（收到后7日交回执）",
+            nodeKind: "开庭/口审",
+            dueDateLabel: "待官方通知",
+            ruleBasis: "口审回执7日内提交（≤4名出庭人）",
+          });
+        } else if (draft.procedureTrack === "admin_litigation") {
+          if (draft.hasForeignNoDomicile) {
+            items.push({
+              title: "核办涉外主体资格与授权委托书公证/海牙认证转递",
+              nodeKind: "内部任务",
+              dueDateLabel: `${plus3wdApprox}（+3工作日）`,
+              ruleBasis: "涉外手续办理",
+            });
+          }
+          if (draft.ourRole === "第三人" || draft.ourRole === "被告") {
+            const ruleId = draft.hasForeignNoDomicile ? "civil_defense_foreign_30d" : "civil_defense_15d";
+            const dl = await api.calculateDeadline(ruleId, anchor).catch(() => null);
+            items.push({
+              title: `行政诉讼第三人/被告答辩意见期限（${draft.hasForeignNoDomicile ? "30日" : "15日"}）`,
+              nodeKind: "法定期限",
+              dueDateLabel: dl ? dl.finalDueDate : "按起算日推算",
+              ruleBasis: dl?.basis || (draft.hasForeignNoDomicile ? "涉外无住所30日" : "行诉法15日"),
+              holidayVerified: dl?.holidayVerified,
+            });
+          }
+          items.push({
+            title: `调阅原${draft.subTrack === "ruling_review" ? "行政裁决" : "专利无效审查"}档案并准备法庭争议焦点预演`,
+            nodeKind: "内部任务",
+            dueDateLabel: "待官方通知",
+            ruleBasis: "行诉审理准备",
+          });
+        } else if (draft.procedureTrack === "patent_prosecution") {
+          items.push({
+            title: "核查官方发文方式（电子无15日邮路）及对比文件分析",
+            nodeKind: "内部任务",
+            dueDateLabel: `${plus3wdApprox}（+3工作日）`,
+            ruleBasis: "2024新规电子送达当日计期",
+          });
+        } else {
+          items.push({
+            title: "明确委托范围、样品封存方案与实验室排期",
+            nodeKind: "内部任务",
+            dueDateLabel: `${plus3wdApprox}（+3工作日）`,
+            ruleBasis: "诉前检测启动",
+          });
+        }
+      } catch {
+        // ignore preview failure
+      }
+      if (active) setStarterPreview(items);
+    };
+
+    void buildPreview();
+    return () => {
+      active = false;
+    };
+  }, [
+    open,
+    draft.createStarterNodes,
+    draft.procedureTrack,
+    draft.subTrack,
+    draft.ourRole,
+    draft.hasForeignNoDomicile,
+    draft.anchorDate,
+    draft.filingDate,
+    draft.forum,
+  ]);
 
   if (!shouldRender) return null;
 
@@ -378,18 +554,137 @@ export const CaseIntakeModal: React.FC<Props> = ({
           {/* Step A: Drop/Paste Smart Extract */}
           <div
             className="ui-panel-subtle"
+            onDragEnter={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setDragOverZone(true);
+            }}
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!dragOverZone) setDragOverZone(true);
+            }}
+            onDragLeave={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (e.currentTarget === e.target) setDragOverZone(false);
+            }}
+            onDrop={async (e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setDragOverZone(false);
+              const droppedFiles = Array.from(e.dataTransfer?.files ?? []);
+              const droppedText = e.dataTransfer?.getData("text/plain")?.trim() || "";
+              const pathCandidates = droppedFiles
+                .map((f) => (f as File & { path?: string }).path)
+                .filter((p): p is string => Boolean(p));
+
+              if (pathCandidates.length > 0) {
+                const merged = Array.from(new Set([...filePaths, ...pathCandidates]));
+                setFilePaths(merged);
+                setParsing(true);
+                setErrorMsg(null);
+                try {
+                  const parsed = await api.parseCaseIntake(rawText.trim() || undefined, merged, false);
+                  setDraft((prev) => ({
+                    ...parsed,
+                    createStarterNodes: prev.createStarterNodes,
+                    initArchiveFolders: prev.initArchiveFolders,
+                  }));
+                } catch (err) {
+                  setErrorMsg(String(err));
+                } finally {
+                  setParsing(false);
+                }
+                return;
+              }
+
+              const imageFile = droppedFiles.find((f) => f.type.startsWith("image/"));
+              if (imageFile) {
+                const reader = new FileReader();
+                reader.onload = async () => {
+                  try {
+                    const p = await api.pocketSaveClipboardImage(String(reader.result || ""));
+                    const merged = Array.from(new Set([...filePaths, p]));
+                    setFilePaths(merged);
+                    setParsing(true);
+                    const parsed = await api.parseCaseIntake(rawText.trim() || undefined, merged, false);
+                    setDraft((prev) => ({
+                      ...parsed,
+                      createStarterNodes: prev.createStarterNodes,
+                      initArchiveFolders: prev.initArchiveFolders,
+                    }));
+                  } catch (err) {
+                    setErrorMsg(String(err));
+                  } finally {
+                    setParsing(false);
+                  }
+                };
+                reader.readAsDataURL(imageFile);
+                return;
+              }
+
+              const textFile = droppedFiles.find(
+                (f) => f.type.startsWith("text/") || /\.(txt|md|json|eml|csv)$/i.test(f.name)
+              );
+              if (textFile) {
+                try {
+                  const txt = await textFile.text();
+                  const combinedTxt = [rawText.trim(), txt.trim()].filter(Boolean).join("\n");
+                  setRawText(combinedTxt);
+                  setParsing(true);
+                  const parsed = await api.parseCaseIntake(combinedTxt, filePaths.length > 0 ? filePaths : undefined, false);
+                  setDraft((prev) => ({
+                    ...parsed,
+                    createStarterNodes: prev.createStarterNodes,
+                    initArchiveFolders: prev.initArchiveFolders,
+                  }));
+                } catch (err) {
+                  setErrorMsg(String(err));
+                } finally {
+                  setParsing(false);
+                }
+                return;
+              }
+
+              if (droppedText) {
+                const combinedTxt = [rawText.trim(), droppedText].filter(Boolean).join("\n");
+                setRawText(combinedTxt);
+                setParsing(true);
+                try {
+                  const parsed = await api.parseCaseIntake(combinedTxt, filePaths.length > 0 ? filePaths : undefined, false);
+                  setDraft((prev) => ({
+                    ...parsed,
+                    createStarterNodes: prev.createStarterNodes,
+                    initArchiveFolders: prev.initArchiveFolders,
+                  }));
+                } catch (err) {
+                  setErrorMsg(String(err));
+                } finally {
+                  setParsing(false);
+                }
+              } else if (droppedFiles.length > 0) {
+                setErrorMsg(`已识别拖入文件 ${droppedFiles.map((f) => f.name).join("、")}，请点击右侧「选文件」读取本地完整路径。`);
+              }
+            }}
             style={{
               padding: 12,
               display: "flex",
               flexDirection: "column",
               gap: 8,
-              border: "1px dashed var(--c-border-strong)",
+              border: dragOverZone
+                ? "2px dashed var(--c-primary)"
+                : "1px dashed var(--c-border-strong)",
+              background: dragOverZone ? "var(--c-primary-light)" : undefined,
+              transition: "border-color 0.15s ease, background 0.15s ease",
             }}
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <span style={{ fontSize: 12, fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}>
                 <UploadCloud size={14} style={{ color: "var(--c-primary)" }} />
-                粘贴官文/短信/来函原文，或选取 PDF / 扫描图片 / Word：
+                {dragOverZone
+                  ? "松开鼠标即可导入并自动提取立案要素…"
+                  : "拖入或粘贴官文/短信/来函原文，或选取 PDF / 扫描图片 / Word："}
               </span>
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                 <button type="button" className="btn-secondary" style={{ fontSize: 12 }} onClick={() => void handlePickFiles()}>
@@ -543,19 +838,44 @@ export const CaseIntakeModal: React.FC<Props> = ({
           {/* Step C: Role-Adaptive Essential Fields (6-8 fields) */}
           <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 10 }}>
             <div>
-              <div style={{ fontSize: 11, color: "var(--c-text-secondary)", marginBottom: 3 }}>客户分组 *</div>
+              <div style={{ fontSize: 11, color: "var(--c-text-secondary)", marginBottom: 3, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                <span>客户分组 *</span>
+                {knownClientGroups.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ fontSize: 10.5, padding: "0 4px", color: "var(--c-primary)" }}
+                    onClick={() => setClientMenuOpen((v) => !v)}
+                  >
+                    {clientMenuOpen ? "收起已有客户" : `选已有 (${knownClientGroups.length})`}
+                  </button>
+                )}
+              </div>
               <input
-                list="casy-client-groups"
                 className="input-token"
+                style={{ width: "100%" }}
                 value={draft.clientGroup}
                 onChange={(e) => setDraft({ ...draft, clientGroup: e.target.value })}
                 placeholder="如 甲科技集团 / 某事业部"
               />
-              <datalist id="casy-client-groups">
-                {knownClientGroups.map((cg) => (
-                  <option key={cg} value={cg} />
-                ))}
-              </datalist>
+              {clientMenuOpen && knownClientGroups.length > 0 && (
+                <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 5 }}>
+                  {knownClientGroups.map((cg) => (
+                    <button
+                      key={cg}
+                      type="button"
+                      className={draft.clientGroup === cg ? "pill-btn is-active" : "pill-btn"}
+                      style={{ fontSize: 10.5, padding: "1px 7px" }}
+                      onClick={() => {
+                        setDraft({ ...draft, clientGroup: cg });
+                        setClientMenuOpen(false);
+                      }}
+                    >
+                      {cg}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
             <div>
               <div style={{ fontSize: 11, color: "var(--c-text-secondary)", marginBottom: 3 }}>案件代号（留空自动生成）</div>
@@ -760,6 +1080,61 @@ export const CaseIntakeModal: React.FC<Props> = ({
               </label>
             )}
           </div>
+
+          {/* Live Starter Milestones & Statutory Rules Preview */}
+          {draft.createStarterNodes && starterPreview.length > 0 && (
+            <div
+              className="ui-panel-subtle"
+              style={{
+                padding: "10px 12px",
+                display: "flex",
+                flexDirection: "column",
+                gap: 7,
+                border: "1px solid var(--c-border)",
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span style={{ fontSize: 12, fontWeight: 700, display: "inline-flex", alignItems: "center", gap: 6, color: "var(--c-primary)" }}>
+                  <CalendarClock size={13} /> 将生成的起步排期预览（{starterPreview.length} 项 · 起算日 {draft.anchorDate || localTodayYmd()}）
+                </span>
+                <span style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>
+                  {activeTrackDef?.label || draft.procedureTrack} · 我方「{draft.ourRole}」
+                </span>
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 7 }}>
+                {starterPreview.map((item, idx) => (
+                  <div
+                    key={`${item.title}-${idx}`}
+                    style={{
+                      padding: "7px 9px",
+                      borderRadius: 8,
+                      background: "var(--c-bg-card)",
+                      border: "1px solid var(--c-border-light)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 3,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                      <span className={item.nodeKind === "法定期限" ? "dl-chip dl-chip--r1" : "dl-chip"} style={{ fontSize: 10 }}>
+                        {item.nodeKind}
+                      </span>
+                      <span className="font-mono-code" style={{ fontSize: 11, fontWeight: 700, color: item.nodeKind === "法定期限" ? "var(--c-danger)" : "var(--c-primary)" }}>
+                        {item.dueDateLabel}
+                        {item.holidayVerified === false ? " [待核对]" : ""}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 12, fontWeight: 600, color: "var(--c-text-heading)", lineHeight: 1.35 }}>
+                      {item.title}
+                    </div>
+                    <div style={{ fontSize: 10.5, color: "var(--c-text-secondary)" }}>
+                      依据：{item.ruleBasis}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Optional Extra Details */}
           <div>

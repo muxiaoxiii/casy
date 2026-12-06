@@ -6,6 +6,7 @@ import { api } from "../../lib/ipc";
 import {
   addCalendarDays,
   formatShortCaseName,
+  isNodeClosed,
   isStatutoryLocked,
   isWaitingOfficial,
   isWbsL1,
@@ -14,6 +15,7 @@ import {
 import { useViewMemory } from "../../lib/viewMemory";
 import type { CalendarDayMark, Matter, NodeDependency, NodeItem } from "../../lib/types";
 import type { NodeOptimisticPatch } from "./ScheduleBoard";
+import { isDependencyViolated } from "./scheduleHelpers";
 
 interface Props {
   nodes: NodeItem[];
@@ -51,6 +53,7 @@ export const ScheduleGantt: React.FC<Props> = ({
   const [ganttRangeDaysForward, setGanttRangeDaysForward] = useState<number>(120);
   const [calendarMarks, setCalendarMarks] = useState<CalendarDayMark[]>([]);
   const [dependencies, setDependencies] = useState<NodeDependency[]>([]);
+  const [presetScrollTick, setPresetScrollTick] = useState(0);
   const ganttScrollRef = useRef<HTMLDivElement | null>(null);
 
   const [barPreview, setBarPreview] = useState<{
@@ -78,6 +81,13 @@ export const ScheduleGantt: React.FC<Props> = ({
         if (active) setCalendarMarks(res);
       })
       .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [ganttStartYmd, ganttEndYmd]);
+
+  useEffect(() => {
+    let active = true;
     api
       .nodeDepList()
       .then((res) => {
@@ -87,7 +97,7 @@ export const ScheduleGantt: React.FC<Props> = ({
     return () => {
       active = false;
     };
-  }, [ganttStartYmd, ganttEndYmd, nodes.length]);
+  }, [nodes]);
 
   const marksByDate = useMemo(() => {
     const map = new Map<string, CalendarDayMark>();
@@ -160,15 +170,21 @@ export const ScheduleGantt: React.FC<Props> = ({
   };
 
   useEffect(() => {
-    const t = window.setTimeout(scrollGanttToToday, 60);
+    const t = window.setTimeout(() => {
+      const el = ganttScrollRef.current;
+      if (!el) return;
+      const todayOffset = ganttRangeDaysBack * pxPerDay;
+      el.scrollTo({ left: Math.max(0, todayOffset - el.clientWidth / 3), behavior: "smooth" });
+    }, 60);
     return () => window.clearTimeout(t);
-  }, []);
+    // Re-scroll on mount and whenever a zoom preset changes
+  }, [presetScrollTick]);
 
   const rowGeometryByCode = useMemo(() => {
     const ROW_H = 44;
     const map = new Map<
       string,
-      { rowIdx: number; cy: number; startX: number; dueX: number; dueDate: string }
+      { rowIdx: number; cy: number; startX: number; dueX: number; dueDate: string; rawDueDate: string }
     >();
     ganttRows.forEach(({ node: n }, rowIdx) => {
       const sYmd = n.internalDraftStart || n.startDate || n.dueDate || today;
@@ -183,6 +199,7 @@ export const ScheduleGantt: React.FC<Props> = ({
         startX,
         dueX,
         dueDate: dYmd,
+        rawDueDate: n.dueDate || "",
       });
     });
     return map;
@@ -261,7 +278,7 @@ export const ScheduleGantt: React.FC<Props> = ({
       setBarPreview(null);
     };
 
-    const handleUp = () => {
+    const handleUp = async () => {
       cleanup();
       if (!moved) {
         onInspectNode(n.nodeCode);
@@ -271,49 +288,69 @@ export const ScheduleGantt: React.FC<Props> = ({
         if (latestStart === n.internalDraftStart && latestEnd === n.sendClientDate) return;
         const prevDraft = n.internalDraftStart;
         const prevSend = n.sendClientDate;
-        void onUpdateNodeOptimistic(n.nodeCode, {
-          internalDraftStart: latestStart,
-          sendClientDate: latestEnd,
-        });
-        onTriggerSeal(
-          "已调整内部排程窗口（法定绝限保持锁定）",
-          `${n.title} · 准备期 ${latestStart} → ${latestEnd} · 绝限仍为 ${origDue}`,
-          "gold",
-          {
-            label: "撤回",
-            onUndo: () => {
-              void onUpdateNodeOptimistic(n.nodeCode, {
-                internalDraftStart: prevDraft,
-                sendClientDate: prevSend,
-              });
-            },
-          }
-        );
+        try {
+          await onUpdateNodeOptimistic(n.nodeCode, {
+            internalDraftStart: latestStart,
+            sendClientDate: latestEnd,
+          });
+          onTriggerSeal(
+            "已调整内部排程窗口（法定绝限保持锁定）",
+            `${n.title} · 准备期 ${latestStart} → ${latestEnd} · 绝限仍为 ${origDue}`,
+            "gold",
+            {
+              label: "撤回",
+              onUndo: () => {
+                void (async () => {
+                  try {
+                    await onUpdateNodeOptimistic(n.nodeCode, {
+                      internalDraftStart: prevDraft,
+                      sendClientDate: prevSend,
+                    });
+                  } catch {
+                    // rollback toast handled in App.tsx
+                  }
+                })();
+              },
+            }
+          );
+        } catch {
+          // App.tsx already rolled back and displayed rollback toast
+        }
       } else {
         if (latestStart === n.startDate && latestEnd === n.dueDate) return;
         const prevStart = n.startDate;
         const prevDue = n.dueDate;
         const prevCertainty = n.dateCertainty;
-        void onUpdateNodeOptimistic(n.nodeCode, {
-          startDate: latestStart,
-          dueDate: latestEnd,
-          ...(latestEnd && n.dateCertainty === "待通知" ? { dateCertainty: "客户约定" } : {}),
-        });
-        onTriggerSeal(
-          forceStatutoryOverride && locked ? "已解锁改期正式/法定期限" : "甘特排期已调整",
-          `${n.title} · ${latestStart} → ${latestEnd}`,
-          locked ? "oxblood" : "gold",
-          {
-            label: "撤回日期调整",
-            onUndo: () => {
-              void onUpdateNodeOptimistic(n.nodeCode, {
-                startDate: prevStart,
-                dueDate: prevDue,
-                dateCertainty: prevCertainty,
-              });
-            },
-          }
-        );
+        try {
+          await onUpdateNodeOptimistic(n.nodeCode, {
+            startDate: latestStart,
+            dueDate: latestEnd,
+            ...(latestEnd && n.dateCertainty === "待通知" ? { dateCertainty: "客户约定" } : {}),
+          });
+          onTriggerSeal(
+            forceStatutoryOverride && locked ? "已解锁改期正式/法定期限" : "甘特排期已调整",
+            `${n.title} · ${latestStart} → ${latestEnd}`,
+            locked ? "oxblood" : "gold",
+            {
+              label: "撤回日期调整",
+              onUndo: () => {
+                void (async () => {
+                  try {
+                    await onUpdateNodeOptimistic(n.nodeCode, {
+                      startDate: prevStart,
+                      dueDate: prevDue,
+                      dateCertainty: prevCertainty,
+                    });
+                  } catch {
+                    // rollback toast handled in App.tsx
+                  }
+                })();
+              },
+            }
+          );
+        } catch {
+          // App.tsx already rolled back and displayed rollback toast
+        }
       }
     };
 
@@ -362,6 +399,7 @@ export const ScheduleGantt: React.FC<Props> = ({
                 setPxPerDay(preset.px);
                 setGanttRangeDaysBack(preset.back);
                 setGanttRangeDaysForward(preset.fwd);
+                setPresetScrollTick((t) => t + 1);
               }}
             >
               {preset.label}
@@ -564,13 +602,16 @@ export const ScheduleGantt: React.FC<Props> = ({
                     const a = rowGeometryByCode.get(dep.fromNodeCode);
                     const b = rowGeometryByCode.get(dep.toNodeCode);
                     if (!a || !b) return null;
-                    const violated = a.dueDate > b.dueDate;
+                    const violated = isDependencyViolated(a.rawDueDate, b.rawDueDate);
                     const x1 = a.dueX;
                     const y1 = a.cy;
                     const x2 = b.startX;
                     const y2 = b.cy;
                     const dx = Math.max(18, Math.abs(x2 - x1) * 0.45);
                     const d = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
+                    const tip = `${dep.fromNodeCode} (${a.rawDueDate || "未定日"}) → ${dep.toNodeCode} (${b.rawDueDate || "未定日"})${
+                      violated ? " · ⚠️ 前置截止晚于后续节点" : " · 前置依赖正常"
+                    }`;
                     return (
                       <path
                         key={`${dep.fromNodeCode}->${dep.toNodeCode}`}
@@ -580,7 +621,10 @@ export const ScheduleGantt: React.FC<Props> = ({
                         strokeWidth={violated ? 1.8 : 1.3}
                         strokeDasharray={violated ? undefined : "4 3"}
                         opacity={0.85}
-                      />
+                        style={{ pointerEvents: "stroke", cursor: "help" }}
+                      >
+                        <title>{tip}</title>
+                      </path>
                     );
                   })}
                 </svg>
@@ -617,10 +661,11 @@ export const ScheduleGantt: React.FC<Props> = ({
                 const pinLeftPx = ((dueMs - ganttStartMs) / 86400_000) * pxPerDay;
 
                 const waiting = isWaitingOfficial(n);
+                const overdue = !isNodeClosed(n.status) && !waiting && Boolean(n.isOverdue);
                 const l1 = isWbsL1(n);
                 const color = waiting
                   ? "var(--c-waiting)"
-                  : locked
+                  : overdue || locked
                   ? "var(--c-danger)"
                   : n.dateCertainty === "客户约定"
                   ? "var(--c-waiting)"
@@ -657,10 +702,18 @@ export const ScheduleGantt: React.FC<Props> = ({
                       <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
                         <LinearStatusGlyph status={n.status} size={12} />
                         {locked && <Lock size={10} style={{ color: "var(--c-danger)", flexShrink: 0 }} />}
+                        {overdue && (
+                          <span
+                            className="dl-chip dl-chip--r1"
+                            style={{ fontSize: 9.5, padding: "0 4px", lineHeight: "14px", flexShrink: 0 }}
+                          >
+                            逾期
+                          </span>
+                        )}
                         <span style={{ fontSize: 10.5, fontWeight: 700, color: "var(--c-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {shortCase}
                         </span>
-                        <span className="font-mono-code" style={{ fontSize: 10, color: "var(--c-text-secondary)", marginLeft: "auto" }}>
+                        <span className="font-mono-code" style={{ fontSize: 10, color: overdue ? "var(--c-danger)" : "var(--c-text-secondary)", marginLeft: "auto" }}>
                           {(n.dueDate || n.startDate || "").slice(5)}
                         </span>
                       </div>
@@ -714,8 +767,23 @@ export const ScheduleGantt: React.FC<Props> = ({
                           title="拖动调整开始日期"
                           style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: 7, cursor: "ew-resize" }}
                         />
-                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", pointerEvents: "none" }}>
-                          {barWidthPx >= 68 ? n.title : barEndYmd.slice(5)}
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", pointerEvents: "none", display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          {overdue && (
+                            <span
+                              style={{
+                                fontSize: 9.5,
+                                fontWeight: 700,
+                                padding: "0 4px",
+                                borderRadius: 3,
+                                background: locked ? "var(--c-danger)" : "rgba(0,0,0,0.22)",
+                                color: "var(--c-on-solid)",
+                                flexShrink: 0,
+                              }}
+                            >
+                              逾期
+                            </span>
+                          )}
+                          <span>{barWidthPx >= 68 ? n.title : barEndYmd.slice(5)}</span>
                         </span>
                         <span
                           onPointerDown={(ev) => startGanttPointerDrag(ev, n, "resize-end")}
