@@ -48,6 +48,8 @@ import type {
   DadaDuckIngestResult,
   DadaLegacyExportInput,
   EcosystemHealth,
+  EventAiDraftInput,
+  EventAiDraftPreview,
   EvidenceCollectionItem,
   ExportResult,
   ExtractedTaskDraft,
@@ -100,6 +102,7 @@ import type {
   UniversalSubmitInput,
   UniversalSubmitResult,
   UpdateCollectionItemInput,
+  UpdateEventInput,
   UpsertContactInput,
   UpsertOrganizerRuleInput,
   UpsertSyncTargetInput,
@@ -322,7 +325,13 @@ export const api = {
     title: string;
     detail?: string;
     eventDate?: string;
+    importance?: string;
+    localFilePath?: string;
   }) => invoke<ProcessEvent>("create_event", { input }),
+  updateEvent: (eventId: number, patch: UpdateEventInput) =>
+    invoke<ProcessEvent>("update_event", { eventId, patch }),
+  enrichEventDraftAi: (input: EventAiDraftInput) =>
+    invoke<EventAiDraftPreview>("enrich_event_draft_ai", { input }),
   listFiles: (matterCode?: string) => invoke<MatterFile[]>("list_files", { matterCode }),
   listWorkflows: () => invoke<WorkflowTemplate[]>("list_workflows"),
   applyWorkflow: (templateCode: string, matterCode: string, anchorDate: string) =>

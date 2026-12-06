@@ -18,7 +18,9 @@ use casy_next_lib::models::*;
 use casy_next_lib::organizer::{
     self, OrganizerExecuteItem, UpsertOrganizerRuleInput, UpsertSyncTargetInput,
 };
-use casy_next_lib::pocket::{self, PocketCommitItem, PocketRuleConfig, UniversalSubmitInput};
+use casy_next_lib::pocket::{
+    self, EventAiDraftInput, PocketCommitItem, PocketRuleConfig, UniversalSubmitInput,
+};
 use casy_next_lib::procedures::{self, CaseIntakeDraft, MatterProfile};
 use casy_next_lib::recommender::{
     self, AdoptRecommendationInput, LegalPlaybook, RecommendationRequest,
@@ -292,6 +294,21 @@ async fn dispatch_rpc(cmd: &str, args: Value, ctx: &Arc<BridgeContext>) -> Resul
             let input: CreateEventInput = req_typed(&args, "input", "input")?;
             let conn = db::open_conn(&cfg.db_path).map_err(err_str)?;
             to_json(db::create_event(&conn, db::today_date(), input).map_err(err_str)?)
+        }
+        "update_event" => {
+            let event_id = opt_i64(&args, "eventId", "event_id")
+                .ok_or_else(|| "缺少 eventId".to_string())?;
+            let patch: UpdateEventInput = req_typed(&args, "patch", "patch")?;
+            let conn = db::open_conn(&cfg.db_path).map_err(err_str)?;
+            to_json(db::update_event(&conn, event_id, patch).map_err(err_str)?)
+        }
+        "enrich_event_draft_ai" => {
+            let input: EventAiDraftInput = req_typed(&args, "input", "input")?;
+            to_json(
+                pocket::enrich_event_draft_ai(cfg, input)
+                    .await
+                    .map_err(err_str)?,
+            )
         }
         "list_files" => {
             let mc = opt_str(&args, "matterCode", "matter_code");
@@ -781,7 +798,8 @@ async fn dispatch_rpc(cmd: &str, args: Value, ctx: &Arc<BridgeContext>) -> Resul
         "pocket_undo_batch" => {
             let bid = req_str(&args, "batchId", "batch_id")?;
             let wb = workbench_db::open_workbench_conn(&cfg.workbench_db_path).map_err(err_str)?;
-            to_json(pocket::undo_pocket_batch(&wb, &bid).map_err(err_str)?)
+            let pepin = db::open_conn(&cfg.db_path).ok();
+            to_json(pocket::undo_pocket_batch(&wb, pepin.as_ref(), &bid).map_err(err_str)?)
         }
         "pocket_list_recent_batches" => {
             let limit = opt_u64(&args, "limit", "limit").unwrap_or(20) as usize;

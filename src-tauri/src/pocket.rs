@@ -232,6 +232,10 @@ pub struct PocketCommitItem {
     pub canonical_title: String,
     pub doc_date: String,
     pub evidence_quote: String,
+    #[serde(default)]
+    pub record_event: Option<bool>,
+    #[serde(default)]
+    pub event_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -248,6 +252,36 @@ pub struct PocketCommitResult {
     pub errors: Vec<String>,
     #[serde(default)]
     pub completable_nodes: Vec<CompletableNodeHint>,
+    #[serde(default)]
+    pub created_event_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EventAiDraftInput {
+    pub matter_code: String,
+    pub raw_text: String,
+    #[serde(default)]
+    pub event_date: Option<String>,
+    #[serde(default)]
+    pub file_paths: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventAiDraftPreview {
+    pub matter_code: String,
+    pub matter_title: String,
+    pub event_date: String,
+    pub category: String,
+    pub importance: String,
+    pub title: String,
+    pub detail: String,
+    pub local_file_path: String,
+    pub ai_used: bool,
+    pub suggested_todo_title: Option<String>,
+    pub suggested_node_title: Option<String>,
+    pub suggested_due_date: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2705,6 +2739,347 @@ pub async fn enrich_universal_input_async(
     Ok(base)
 }
 
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| haystack.contains(n))
+}
+
+pub fn build_event_draft_heuristic(
+    pepin: &Connection,
+    wb: Option<&Connection>,
+    input: &EventAiDraftInput,
+    today: NaiveDate,
+) -> Result<(EventAiDraftPreview, String)> {
+    let raw = input.raw_text.trim();
+    let all_matters = crate::db::list_matters(pepin, today, None, None, true).unwrap_or_default();
+
+    let mut matter_code = input.matter_code.trim().to_string();
+    if matter_code.is_empty() && !raw.is_empty() {
+        let matcher = MatterMatcher::from_conn(pepin)?;
+        let (mc, _) = matcher.match_text(raw);
+        if !mc.is_empty() {
+            matter_code = mc;
+        } else {
+            let clues = extract_search_clues("", "", "", raw, &[]);
+            if let Ok(cands) = retrieve_candidate_matters(pepin, wb, &clues, raw, "") {
+                if let Some(top) = cands.first() {
+                    if top.score >= 25 {
+                        matter_code = top.matter_code.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    let matched_matter = all_matters.iter().find(|m| m.matter_code == matter_code);
+    let matter_title = matched_matter.map(|m| m.title.clone()).unwrap_or_default();
+
+    let first_file = input
+        .file_paths
+        .as_ref()
+        .and_then(|v| v.first())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let file_snippet = if !first_file.is_empty() && Path::new(&first_file).is_file() {
+        extract_doc_head_text(Path::new(&first_file))
+    } else {
+        String::new()
+    };
+    let file_name = if !first_file.is_empty() {
+        Path::new(&first_file)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string()
+    } else {
+        String::new()
+    };
+
+    let combined_for_scan = format!("{raw} {file_name} {file_snippet}");
+    let (parsed_date, _parsed_time) = parse_natural_cn_datetime(&combined_for_scan, today);
+    let event_date = if raw.contains("前天") {
+        (today - Duration::days(2)).format("%Y-%m-%d").to_string()
+    } else if raw.contains("昨天") || raw.contains("昨日") {
+        (today - Duration::days(1)).format("%Y-%m-%d").to_string()
+    } else if !parsed_date.is_empty() && !raw.contains("前") && !raw.contains("之前") {
+        parsed_date.clone()
+    } else if let Some(explicit) = input.event_date.as_deref().and_then(parse_valid_ymd) {
+        explicit
+    } else {
+        today.format("%Y-%m-%d").to_string()
+    };
+
+    let category = if contains_any(
+        &combined_for_scan,
+        &[
+            "收到", "送达", "传票", "通知书", "裁定", "判决", "决定书", "受理", "电子送达",
+            "签收", "邮寄送达", "转送",
+        ],
+    ) {
+        "送达/官文"
+    } else if contains_any(
+        &combined_for_scan,
+        &["开庭", "庭审", "口审", "听证", "询问", "质证", "笔录", "合议组"],
+    ) {
+        "庭审纪要"
+    } else if contains_any(
+        &combined_for_scan,
+        &["客户", "委托人", "法务", "指示", "确认", "汇报", "和解底线", "同意"],
+    ) {
+        "客户指示"
+    } else if contains_any(
+        &combined_for_scan,
+        &["提交", "递交", "寄出", "立案", "上传", "答辩状", "代理词", "陈述意见", "补正"],
+    ) {
+        "文书递交"
+    } else if contains_any(
+        &combined_for_scan,
+        &["公证", "取证", "封存", "鉴定", "检测", "实验", "比对"],
+    ) {
+        "证据/鉴定"
+    } else {
+        "沟通记录"
+    }
+    .to_string();
+
+    let importance = if matches!(category.as_str(), "送达/官文" | "庭审纪要")
+        || contains_any(
+            &combined_for_scan,
+            &["绝限", "紧急", "撤诉", "和解", "中标", "胜诉", "驳回", "中止", "冻结"],
+        ) {
+        "key"
+    } else {
+        "normal"
+    }
+    .to_string();
+
+    let cleaned_first_line = raw
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches(|c: char| matches!(c, '今' | '昨' | '前' | '天' | '刚' | '：' | ':' | '，' | ' '))
+        .to_string();
+    let title = if cleaned_first_line.is_empty() && !file_name.is_empty() {
+        format!(
+            "{}：{}",
+            if category == "送达/官文" { "收到文书" } else { "案件记录" },
+            Path::new(&file_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&file_name)
+        )
+        .chars()
+        .take(36)
+        .collect()
+    } else if cleaned_first_line.chars().count() > 34 {
+        let short: String = cleaned_first_line.chars().take(32).collect();
+        format!("{short}…")
+    } else if cleaned_first_line.is_empty() {
+        "案件进展记录".to_string()
+    } else {
+        cleaned_first_line
+    };
+
+    let mut detail_lines = Vec::new();
+    if !raw.is_empty() {
+        detail_lines.push(format!("【事件记录】{raw}"));
+    }
+    if let Some(m) = matched_matter {
+        let mut meta = vec![format!("{} {}", m.matter_code, m.title)];
+        if !m.docket_no.trim().is_empty() {
+            meta.push(format!("案号 {}", m.docket_no.trim()));
+        }
+        if !m.forum.trim().is_empty() {
+            meta.push(format!("审理机关 {}", m.forum.trim()));
+        }
+        detail_lines.push(format!("【案件背景】{}", meta.join(" | ")));
+    }
+    if !file_name.is_empty() {
+        detail_lines.push(format!("【关联文件】{file_name}"));
+    }
+    if !file_snippet.trim().is_empty() {
+        let snip: String = file_snippet
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(180)
+            .collect();
+        detail_lines.push(format!("【文书摘要】{snip}"));
+    }
+
+    let mut suggested_due_date: Option<String> = None;
+    let mut suggested_node_title: Option<String> = None;
+    let mut suggested_todo_title: Option<String> = None;
+
+    if let Some(calc) = try_compute_inline_deadline(raw, today) {
+        suggested_due_date = Some(calc.final_due_date.clone());
+        suggested_node_title = Some(calc.suggested_title);
+    } else if !parsed_date.is_empty() && parsed_date >= today.format("%Y-%m-%d").to_string() {
+        suggested_due_date = Some(parsed_date);
+    } else if let Ok(re_days) = Regex::new(r"(\d{1,2})\s*[日天内前]") {
+        if let Some(cap) = re_days.captures(raw) {
+            if let Ok(days) = cap[1].parse::<i64>() {
+                if (1..=60).contains(&days) {
+                    if let Ok(base) = NaiveDate::parse_from_str(&event_date, "%Y-%m-%d") {
+                        suggested_due_date = Some((base + Duration::days(days)).format("%Y-%m-%d").to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    if suggested_node_title.is_none()
+        && contains_any(raw, &["答辩", "举证", "起诉", "上诉", "回执", "缴费", "开庭", "口审", "听证"])
+    {
+        suggested_node_title = Some(format!("跟进：{title}"));
+    } else if contains_any(raw, &["跟进", "回复", "提醒", "核实", "补交", "发送", "联系"]) {
+        suggested_todo_title = Some(format!("跟进：{title}"));
+    }
+
+    let preview = EventAiDraftPreview {
+        matter_code,
+        matter_title,
+        event_date,
+        category,
+        importance,
+        title,
+        detail: detail_lines.join("\n"),
+        local_file_path: first_file,
+        ai_used: false,
+        suggested_todo_title,
+        suggested_node_title,
+        suggested_due_date,
+    };
+
+    let ctx_summary = if let Some(m) = matched_matter {
+        format!(
+            "案件: {} {} (客户:{}, 案号:{}, 审理机关:{}, 当前阶段:{})\n文件摘录: {}",
+            m.matter_code,
+            m.title,
+            m.client_group,
+            m.docket_no,
+            m.forum,
+            m.stage_summary,
+            if file_snippet.is_empty() { "(无)" } else { &file_snippet }
+        )
+    } else {
+        format!(
+            "无匹配台账\n文件摘录: {}",
+            if file_snippet.is_empty() { "(无)" } else { &file_snippet }
+        )
+    };
+
+    Ok((preview, ctx_summary))
+}
+
+pub async fn enrich_event_draft_ai(
+    config: AppConfig,
+    input: EventAiDraftInput,
+) -> Result<EventAiDraftPreview> {
+    let cfg_db = config.clone();
+    let input_clone = input.clone();
+    let (mut base, ctx_summary) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let pepin = open_conn(&cfg_db.db_path)?;
+        let wb = open_workbench_conn(&cfg_db.workbench_db_path).ok();
+        build_event_draft_heuristic(&pepin, wb.as_ref(), &input_clone, today_date())
+    })
+    .await??;
+
+    if !config.is_ai_ready() || (input.raw_text.trim().is_empty() && base.local_file_path.is_empty()) {
+        return Ok(base);
+    }
+
+    let today_str = today_date().format("%Y-%m-%d").to_string();
+    let prompt = format!(
+        "请将律师输入的口语化案件动态补充润色为规范的办案过程事件记录，只返回 1 个 JSON 对象（勿带 Markdown 代码块），严禁编造未提供的案号/人名/判决结论：
+{{
+  \"eventDate\": \"YYYY-MM-DD（今天是 {today_str}；若未说明日期则用 {}）\",
+  \"category\": \"送达/官文 | 庭审纪要 | 客户指示 | 文书递交 | 证据/鉴定 | 沟通记录\",
+  \"importance\": \"key 或 normal（收到官方传票/裁定/判决/关键口审/重大客户指令用 key）\",
+  \"title\": \"规范简明标题（不超过28字，包含核心动作与文书/事项对象）\",
+  \"detail\": \"结构化详细记录（分段写清：时间与来源、核心内容要点、需注意的后续动作或期限线索）\",
+  \"suggestedTodoTitle\": \"如需要轻跟进则填写简短待办标题，否则 null\",
+  \"suggestedNodeTitle\": \"如涉及正式法定/庭审排期节点则填写标题，否则 null\",
+  \"suggestedDueDate\": \"YYYY-MM-DD，若无明确未来截止日则 null\"
+}}
+
+案件上下文:
+{ctx_summary}
+
+用户输入:
+{}
+规则兜底建议: 类别={} 标题={}",
+        base.event_date,
+        if input.raw_text.trim().is_empty() { "(用户仅上传了文件)" } else { input.raw_text.trim() },
+        base.category,
+        base.title,
+    );
+
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()?;
+    let resp = config
+        .post_chat_completions(&client)
+        .json(&config.fast_chat_payload(
+            json!([
+                {"role": "system", "content": "你是中国知产诉讼与专利法律办案助手，擅长将简短口述整理为结构化、规范化的案件大事记。"},
+                {"role": "user", "content": prompt}
+            ]),
+            0.15,
+            480,
+        ))
+        .send()
+        .await;
+
+    if let Ok(r) = resp {
+        if r.status().is_success() {
+            if let Ok(val) = crate::config::parse_json_response(r).await {
+                let content = val["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim();
+                let json_slice = content
+                    .find('{')
+                    .and_then(|s| content.rfind('}').map(|e| &content[s..=e]))
+                    .unwrap_or(content);
+                if let Ok(parsed) = serde_json::from_str::<Value>(json_slice) {
+                    if let Some(d) = parsed["eventDate"].as_str().and_then(parse_valid_ymd) {
+                        base.event_date = d;
+                    }
+                    if let Some(c) = parsed["category"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        base.category = c.to_string();
+                    }
+                    if let Some(imp) = parsed["importance"].as_str().map(str::trim) {
+                        if imp == "key" || imp == "normal" {
+                            base.importance = imp.to_string();
+                        }
+                    }
+                    if let Some(t) = parsed["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        base.title = t.to_string();
+                    }
+                    if let Some(dt) = parsed["detail"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        base.detail = dt.to_string();
+                    }
+                    if let Some(todo) = parsed["suggestedTodoTitle"].as_str().map(str::trim) {
+                        base.suggested_todo_title = if todo.is_empty() { None } else { Some(todo.to_string()) };
+                    }
+                    if let Some(node) = parsed["suggestedNodeTitle"].as_str().map(str::trim) {
+                        base.suggested_node_title = if node.is_empty() { None } else { Some(node.to_string()) };
+                    }
+                    if let Some(due) = parsed["suggestedDueDate"].as_str().and_then(parse_valid_ymd) {
+                        base.suggested_due_date = Some(due);
+                    }
+                    base.ai_used = true;
+                }
+            }
+        }
+    }
+
+    Ok(base)
+}
+
 pub async fn answer_quick_query_async(
     config: AppConfig,
     query: String,
@@ -3065,6 +3440,7 @@ pub fn execute_pocket_plan_with_connections(
     let mut errors = Vec::new();
     let mut completable_nodes: Vec<CompletableNodeHint> = Vec::new();
     let mut seen_hints: HashSet<String> = HashSet::new();
+    let mut created_event_ids: Vec<i64> = Vec::new();
 
     for c in commits {
         let src = Path::new(c.original_path.trim());
@@ -3126,11 +3502,83 @@ pub fn execute_pocket_plan_with_connections(
             target.to_string_lossy().to_string()
         };
 
+        let created_event_id: Option<i64> =
+            if !c.matter_code.trim().is_empty() && c.record_event.unwrap_or(true) {
+                let category = match safe_stage.as_str() {
+                    "01 官方文书" => "送达/官文",
+                    "02 我方与对方文书" => "文书递交",
+                    "03 证据材料" => "证据归档",
+                    "04 检测与技术分析" => "证据/鉴定",
+                    "05 沟通与底稿" => "沟通记录",
+                    _ => "文书归档",
+                }
+                .to_string();
+                let is_key_doc = safe_stage == "01 官方文书"
+                    || contains_any(
+                        &c.canonical_title,
+                        &["传票", "裁定", "判决", "决定", "受理通知", "口头审理", "听证", "应诉通知"],
+                    );
+                let clean_doc_title = if c.canonical_title.trim().is_empty() {
+                    Path::new(&final_path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("案件文件")
+                        .to_string()
+                } else {
+                    c.canonical_title.trim().to_string()
+                };
+                let event_title = if safe_stage == "01 官方文书" {
+                    format!("收到官方文书：{clean_doc_title}")
+                } else {
+                    format!("归档案件材料：{clean_doc_title}")
+                };
+                let mut detail_parts = vec![format!("归档阶段：{safe_stage}")];
+                if !c.party_role.trim().is_empty() {
+                    detail_parts.push(format!("主体/角色：{}", c.party_role.trim()));
+                }
+                if !c.evidence_no.trim().is_empty() {
+                    detail_parts.push(format!("编号/文号：{}", c.evidence_no.trim()));
+                }
+                if let Some(note) = c.event_note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    detail_parts.push(format!("补充说明：{note}"));
+                }
+                if !c.evidence_quote.trim().is_empty() {
+                    detail_parts.push(format!("文书摘要：{}", c.evidence_quote.trim()));
+                }
+                match create_event(
+                    pepin,
+                    today,
+                    CreateEventInput {
+                        matter_code: c.matter_code.trim().to_string(),
+                        node_id: None,
+                        event_date: if valid_date.is_empty() {
+                            None
+                        } else {
+                            Some(valid_date.clone())
+                        },
+                        category: Some(category),
+                        title: event_title,
+                        detail: Some(detail_parts.join("\n")),
+                        source_channel: Some("omni-pocket".into()),
+                        importance: Some(if is_key_doc { "key".into() } else { "normal".into() }),
+                        local_file_path: Some(final_path.clone()),
+                    },
+                ) {
+                    Ok(ev) => {
+                        created_event_ids.push(ev.id);
+                        Some(ev.id)
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+
         let _ = wb.execute(
             "INSERT INTO pocket_operations (
                 batch_id, action_mode, original_path, final_path, sha256,
-                matter_code, stage_folder, evidence_quote, undone, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)",
+                matter_code, stage_folder, evidence_quote, created_event_id, undone, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10)",
             params![
                 batch_id,
                 c.action_mode,
@@ -3140,6 +3588,7 @@ pub fn execute_pocket_plan_with_connections(
                 c.matter_code,
                 safe_stage,
                 c.evidence_quote,
+                created_event_id,
                 now
             ],
         );
@@ -3211,12 +3660,17 @@ pub fn execute_pocket_plan_with_connections(
         final_paths,
         errors,
         completable_nodes,
+        created_event_ids,
     })
 }
 
-pub fn undo_pocket_batch(wb: &Connection, batch_id: &str) -> Result<PocketUndoResult> {
+pub fn undo_pocket_batch(
+    wb: &Connection,
+    pepin: Option<&Connection>,
+    batch_id: &str,
+) -> Result<PocketUndoResult> {
     let mut stmt = wb.prepare(
-        "SELECT id, action_mode, original_path, final_path, undone
+        "SELECT id, action_mode, original_path, final_path, created_event_id, undone
          FROM pocket_operations
          WHERE batch_id = ?1
          ORDER BY id DESC",
@@ -3228,7 +3682,8 @@ pub fn undo_pocket_batch(wb: &Connection, batch_id: &str) -> Result<PocketUndoRe
                 r.get::<_, String>(1)?,
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
-                r.get::<_, i64>(4)? != 0,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, i64>(5)? != 0,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -3236,7 +3691,7 @@ pub fn undo_pocket_batch(wb: &Connection, batch_id: &str) -> Result<PocketUndoRe
     let mut restored_count = 0usize;
     let mut warnings = Vec::new();
 
-    for (id, mode, orig, fin, already_undone) in rows {
+    for (id, mode, orig, fin, created_event_id, already_undone) in rows {
         if already_undone {
             continue;
         }
@@ -3271,6 +3726,10 @@ pub fn undo_pocket_batch(wb: &Connection, batch_id: &str) -> Result<PocketUndoRe
         } else {
             let _ = wb.execute("DELETE FROM dossier_entries WHERE full_path = ?1", params![fin]);
             restored_count += 1;
+        }
+
+        if let (Some(eid), Some(pepin_conn)) = (created_event_id, pepin) {
+            let _ = crate::db::delete_event(pepin_conn, eid);
         }
 
         let _ = wb.execute(
@@ -3941,20 +4400,34 @@ mod tests {
                 canonical_title: plan.canonical_title.clone(),
                 doc_date: plan.doc_date.clone(),
                 evidence_quote: plan.evidence_quote.clone(),
+                record_event: Some(true),
+                event_note: None,
             }],
         )
         .unwrap();
 
         assert_eq!(commit_res.moved_count, 1);
+        assert_eq!(commit_res.created_event_ids.len(), 1);
+        let events_after_commit = crate::db::list_events(&pepin, Some("C-101"), 20).unwrap();
+        assert!(events_after_commit
+            .iter()
+            .any(|e| e.id == commit_res.created_event_ids[0]));
         assert!(!src_file.exists(), "original should have moved");
         let moved_path = PathBuf::from(commit_res.final_paths[0].clone());
         assert!(moved_path.exists());
         assert!(moved_path.to_string_lossy().contains("04 检测与技术分析"));
 
-        let undo_res = undo_pocket_batch(&wb, &commit_res.batch_id).unwrap();
+        let undo_res = undo_pocket_batch(&wb, Some(&pepin), &commit_res.batch_id).unwrap();
         assert_eq!(undo_res.restored_count, 1);
         assert!(src_file.exists(), "undo should restore original file");
         assert!(!moved_path.exists());
+        let events_after_undo = crate::db::list_events(&pepin, Some("C-101"), 20).unwrap();
+        assert!(
+            !events_after_undo
+                .iter()
+                .any(|e| e.id == commit_res.created_event_ids[0]),
+            "undo should delete auto-created pocket event"
+        );
     }
 
     #[test]
@@ -4257,6 +4730,8 @@ mod tests {
                 canonical_title: "民事一审答辩状".into(),
                 doc_date: plan.doc_date.clone(),
                 evidence_quote: plan.evidence_quote.clone(),
+                record_event: None,
+                event_note: None,
             }],
         )
         .unwrap();
@@ -4343,5 +4818,30 @@ Counsel"#;
         );
         assert_eq!(drafts[3].due_date, "2026-12-08");
         assert_eq!(drafts[3].status, "待客户确认");
+    }
+
+    #[test]
+    fn test_build_event_draft_heuristic_and_followups() {
+        let (_ptmp, pepin) = setup_test_db();
+        seed_sample_civil_case(&pepin);
+        let today = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let (preview, _ctx) = build_event_draft_heuristic(
+            &pepin,
+            None,
+            &EventAiDraftInput {
+                matter_code: "C-101".into(),
+                raw_text: "昨天收到示例知产法院电子送达的举证通知书，需在15日内提交补充证据".into(),
+                event_date: None,
+                file_paths: None,
+            },
+            today,
+        )
+        .unwrap();
+        assert_eq!(preview.matter_code, "C-101");
+        assert_eq!(preview.event_date, "2026-12-05");
+        assert_eq!(preview.category, "送达/官文");
+        assert_eq!(preview.importance, "key");
+        assert!(preview.detail.contains("C-101"));
+        assert!(preview.suggested_due_date.is_some());
     }
 }

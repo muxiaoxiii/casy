@@ -53,6 +53,8 @@ pub fn run() {
             commands::delete_nodes,
             commands::list_events,
             commands::create_event,
+            commands::update_event,
+            commands::enrich_event_draft_ai,
             commands::list_files,
             commands::list_workflows,
             commands::apply_workflow,

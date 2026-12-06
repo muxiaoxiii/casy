@@ -302,6 +302,20 @@ pub struct CreateEventInput {
     pub detail: Option<String>,
     pub source_channel: Option<String>,
     pub importance: Option<String>,
+    #[serde(default)]
+    pub local_file_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateEventInput {
+    pub matter_code: Option<String>,
+    pub event_date: Option<String>,
+    pub category: Option<String>,
+    pub title: Option<String>,
+    pub detail: Option<String>,
+    pub importance: Option<String>,
+    pub local_file_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

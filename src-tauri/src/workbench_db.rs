@@ -292,6 +292,7 @@ pub fn open_workbench_conn(path: &Path) -> Result<Connection> {
              matter_code TEXT NOT NULL DEFAULT '',
              stage_folder TEXT NOT NULL DEFAULT '',
              evidence_quote TEXT NOT NULL DEFAULT '',
+             created_event_id INTEGER,
              undone INTEGER NOT NULL DEFAULT 0,
              created_at TEXT NOT NULL
          );
@@ -405,6 +406,8 @@ pub fn open_workbench_conn(path: &Path) -> Result<Connection> {
     ] {
         ensure_wb_column(&conn, "dossier_collection_items", col, def)?;
     }
+
+    ensure_wb_column(&conn, "pocket_operations", "created_event_id", "INTEGER")?;
 
     // Idempotent column migration for existing casy_workbench.db files
     {

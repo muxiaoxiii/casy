@@ -13,7 +13,7 @@ import {
   isWbsL2,
 } from "../lib/nodeSemantics";
 import { useViewMemory } from "../lib/viewMemory";
-import type { Matter, NodeItem, ThemeId, WorkspaceSavedView } from "../lib/types";
+import type { Matter, NodeItem, ProcessEvent, QuickTodo, ThemeId, WorkspaceSavedView } from "../lib/types";
 import type { ReportsOpenPreset } from "./TodayView";
 import { ScheduleBoard, type NodeOptimisticPatch } from "./schedule/ScheduleBoard";
 import { ScheduleCalendar } from "./schedule/ScheduleCalendar";
@@ -23,6 +23,8 @@ import { ScheduleLedger } from "./schedule/ScheduleLedger";
 interface Props {
   nodes: NodeItem[];
   matters: Matter[];
+  events?: ProcessEvent[];
+  quickTodos?: QuickTodo[];
   today: string;
   initialSubTab?: "board" | "gantt" | "calendar" | "ledger" | "reports";
   theme?: ThemeId;
@@ -39,6 +41,19 @@ interface Props {
   onCompleteNode: (node: NodeItem, note?: string) => void;
   onOpenQuickCapture: (matterCode?: string) => void;
   onOpenTaskCreate?: (preset?: TaskCreatePreset) => void;
+  onOpenEventModal?: (opts?: {
+    event?: ProcessEvent | null;
+    matterCode?: string;
+    eventDate?: string;
+    rawText?: string;
+  }) => void;
+  onToggleQuickTodo?: (id: number, done: boolean) => Promise<QuickTodo>;
+  onCreateQuickTodo?: (title: string, matterCode?: string, dueDate?: string) => Promise<QuickTodo>;
+  onUpdateQuickTodo?: (
+    id: number,
+    patch: { title?: string; matterCode?: string; dueDate?: string }
+  ) => Promise<QuickTodo>;
+  onDeleteQuickTodo?: (id: number) => Promise<void>;
   onOpenReports?: (preset: ReportsOpenPreset) => void;
   onTriggerSeal: (
     title: string,
@@ -105,6 +120,8 @@ function orderNodesWithHierarchy(list: NodeItem[]): Array<{ node: NodeItem; dept
 export const ScheduleView: React.FC<Props> = ({
   nodes,
   matters,
+  events = [],
+  quickTodos = [],
   today,
   initialSubTab,
   onMutated,
@@ -115,6 +132,11 @@ export const ScheduleView: React.FC<Props> = ({
   onCompleteNode,
   onOpenQuickCapture,
   onOpenTaskCreate,
+  onOpenEventModal,
+  onToggleQuickTodo,
+  onCreateQuickTodo,
+  onUpdateQuickTodo,
+  onDeleteQuickTodo,
   onOpenReports,
   onTriggerSeal,
 }) => {
@@ -236,6 +258,40 @@ export const ScheduleView: React.FC<Props> = ({
       return true;
     });
   }, [nodes, search, filters, statutoryOnly, subTab, safeToday, matterByCode]);
+
+  const filteredEvents = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return events.filter((ev) => {
+      if (filters.matterFilter !== "全部" && ev.matterCode !== filters.matterFilter) return false;
+      if (filters.clientFilter !== "全部") {
+        const m = matterByCode.get(ev.matterCode);
+        if (!m || m.clientGroup !== filters.clientFilter) return false;
+      }
+      if (q) {
+        const m = matterByCode.get(ev.matterCode);
+        const hay = `${ev.matterCode} ${m?.title ?? ""} ${ev.category} ${ev.title} ${ev.detail}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [events, filters.matterFilter, filters.clientFilter, search, matterByCode]);
+
+  const filteredQuickTodos = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return quickTodos.filter((qt) => {
+      if (filters.matterFilter !== "全部" && qt.matterCode !== filters.matterFilter) return false;
+      if (filters.clientFilter !== "全部") {
+        if (!qt.matterCode) return false;
+        const m = matterByCode.get(qt.matterCode);
+        if (!m || m.clientGroup !== filters.clientFilter) return false;
+      }
+      if (q) {
+        const hay = `${qt.title} ${qt.matterCode} ${qt.dueDate}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [quickTodos, filters.matterFilter, filters.clientFilter, search, matterByCode]);
 
   const metrics = useMemo(() => {
     const total = filteredNodes.length;
@@ -598,7 +654,7 @@ export const ScheduleView: React.FC<Props> = ({
       />
 
       {/* Contextual Empty State (Twenty / Plane style) */}
-      {isEmptyMatch && subTab !== "ledger" ? (
+      {isEmptyMatch && subTab !== "ledger" && subTab !== "calendar" ? (
         <div className="ui-card" style={{ padding: "40px 20px", textAlign: "center", display: "flex", flexDirection: "column", alignItems: "center", gap: 10 }}>
           <div style={{ fontSize: 14, fontWeight: 700, color: "var(--c-text-heading)" }}>
             当前筛选条件下暂无排期节点
@@ -656,11 +712,19 @@ export const ScheduleView: React.FC<Props> = ({
             <ScheduleCalendar
               nodes={filteredNodes}
               matters={matters}
+              events={filteredEvents}
+              quickTodos={filteredQuickTodos}
               today={safeToday}
               matterFilter={filters.matterFilter}
               onUpdateNodeOptimistic={onUpdateNodeOptimistic}
               onInspectNode={onInspectNode}
+              onCompleteNode={onCompleteNode}
               onOpenTaskCreate={onOpenTaskCreate}
+              onOpenEventModal={onOpenEventModal}
+              onToggleQuickTodo={onToggleQuickTodo}
+              onCreateQuickTodo={onCreateQuickTodo}
+              onUpdateQuickTodo={onUpdateQuickTodo}
+              onDeleteQuickTodo={onDeleteQuickTodo}
               onTriggerSeal={onTriggerSeal}
             />
           )}

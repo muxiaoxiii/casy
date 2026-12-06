@@ -6,6 +6,7 @@ import {
   Command,
   DownloadCloud,
   ExternalLink,
+  FileText,
   FolderPlus,
   Inbox,
   Keyboard,
@@ -37,6 +38,8 @@ import {
   type MatterProcedureBundle,
   type NodeItem,
   type NodeOptimisticPatch,
+  type ProcessEvent,
+  type QuickTodo,
   type SandboxStatus,
   type ThemeId,
   type TodayRhythm,
@@ -83,6 +86,9 @@ const OmniPocketModal = React.lazy(() =>
 );
 const TaskCreateModal = React.lazy(() =>
   import("./components/TaskCreateModal").then((m) => ({ default: m.TaskCreateModal }))
+);
+const EventRecordModal = React.lazy(() =>
+  import("./components/EventRecordModal").then((m) => ({ default: m.EventRecordModal }))
 );
 
 const VIEW_TITLES: Record<ViewId, string> = {
@@ -132,6 +138,11 @@ export const App: React.FC = () => {
   const [caseIntakeSeedText, setCaseIntakeSeedText] = useState<string>("");
   const [taskCreateOpen, setTaskCreateOpen] = useState<boolean>(false);
   const [taskCreatePreset, setTaskCreatePreset] = useState<TaskCreatePreset | null>(null);
+  const [eventModalState, setEventModalState] = useState<{
+    open: boolean;
+    event?: ProcessEvent | null;
+    preset?: { matterCode?: string; eventDate?: string; rawText?: string; filePaths?: string[] };
+  }>({ open: false });
   const [settingsOpen, setSettingsOpen] = useState<boolean>(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("appearance");
   const [scheduleSubTab, setScheduleSubTab] = useState<"board" | "gantt" | "calendar" | "ledger" | "reports">("board");
@@ -148,6 +159,8 @@ export const App: React.FC = () => {
   const [rhythm, setRhythm] = useState<TodayRhythm | null>(null);
   const [matters, setMatters] = useState<Matter[]>([]);
   const [nodes, setNodes] = useState<NodeItem[]>([]);
+  const [events, setEvents] = useState<ProcessEvent[]>([]);
+  const [quickTodos, setQuickTodos] = useState<QuickTodo[]>([]);
   const [dossierEntries, setDossierEntries] = useState<DossierEntry[]>([]);
   const [dossierSummary, setDossierSummary] = useState<DossierSummary | null>(null);
   const [workbenchRevision, setWorkbenchRevision] = useState(0);
@@ -217,11 +230,13 @@ export const App: React.FC = () => {
   const refreshWorkbench = useCallback(async () => {
     setBootError(null);
     try {
-      const [d, r, m, n, dos, dosSum, bundles] = await Promise.all([
+      const [d, r, m, n, evs, qtodos, dos, dosSum, bundles] = await Promise.all([
         api.getDashboard(),
         api.getTodayRhythm().catch(() => null),
         api.listMatters({ includeArchived: false }).catch(() => [] as Matter[]),
         api.listNodes({ onlyOpen: false }).catch(() => [] as NodeItem[]),
+        api.listEvents(undefined, 600).catch(() => [] as ProcessEvent[]),
+        api.quickTodoList(true).catch(() => [] as QuickTodo[]),
         api.dossierList({ sortBy: "evidence", limit: 250 }).catch(() => [] as DossierEntry[]),
         api.dossierSummary().catch(() => null),
         api.listMatterProcedureBundles().catch(() => [] as MatterProcedureBundle[]),
@@ -230,6 +245,8 @@ export const App: React.FC = () => {
       setRhythm(r);
       setMatters(m);
       setNodes(n);
+      setEvents(evs);
+      setQuickTodos(qtodos);
       setDossierEntries(dos);
       setDossierSummary(dosSum);
       setWorkbenchRevision((v) => v + 1);
@@ -723,6 +740,68 @@ export const App: React.FC = () => {
     [focusedMatter]
   );
 
+  const handleOpenEventModal = useCallback(
+    (opts?: {
+      event?: ProcessEvent | null;
+      matterCode?: string;
+      eventDate?: string;
+      rawText?: string;
+      filePaths?: string[];
+    }) => {
+      setEventModalState({
+        open: true,
+        event: opts?.event ?? null,
+        preset: {
+          matterCode: opts?.matterCode ?? (focusedMatter || undefined),
+          eventDate: opts?.eventDate,
+          rawText: opts?.rawText,
+          filePaths: opts?.filePaths,
+        },
+      });
+    },
+    [focusedMatter]
+  );
+
+  const handleToggleQuickTodo = useCallback(
+    async (id: number, done: boolean) => {
+      const updated = await api.quickTodoToggle(id, done);
+      setQuickTodos((prev) => prev.map((t) => (t.id === id ? updated : t)));
+      if (done) playCheckChime();
+      void refreshWorkbench();
+      return updated;
+    },
+    [refreshWorkbench]
+  );
+
+  const handleCreateQuickTodo = useCallback(
+    async (title: string, matterCode = "", dueDate = "") => {
+      const created = await api.quickTodoCreate(title, matterCode, dueDate);
+      setQuickTodos((prev) => [created, ...prev]);
+      void refreshWorkbench();
+      return created;
+    },
+    [refreshWorkbench]
+  );
+
+  const handleUpdateQuickTodo = useCallback(
+    async (id: number, patch: { title?: string; matterCode?: string; dueDate?: string }) => {
+      const updated = await api.quickTodoUpdate(id, patch);
+      setQuickTodos((prev) => prev.map((t) => (t.id === id ? updated : t)));
+      void refreshWorkbench();
+      return updated;
+    },
+    [refreshWorkbench]
+  );
+
+  const handleDeleteQuickTodo = useCallback(
+    async (id: number) => {
+      await api.quickTodoDelete(id);
+      setQuickTodos((prev) => prev.filter((t) => t.id !== id));
+      void refreshWorkbench();
+    },
+    [refreshWorkbench]
+  );
+
   const handleOpenReports = useCallback((preset?: ReportsOpenPreset) => {
     setReportsPreset(preset ? { ...preset } : null);
     setActiveView("reports");
@@ -844,6 +923,17 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     className="btn-ghost"
+                    style={{ justifyContent: "flex-start", padding: "7px 10px", fontSize: 12.5, gap: 7 }}
+                    onClick={() => {
+                      setCreateMenuOpen(false);
+                      handleOpenEventModal();
+                    }}
+                  >
+                    <FileText size={13} style={{ color: "var(--c-accent)" }} /> 记录案件事件 (AI 补充预览)
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost"
                     style={{ justifyContent: "space-between", padding: "7px 10px", fontSize: 12.5 }}
                     onClick={() => {
                       setCreateMenuOpen(false);
@@ -867,6 +957,17 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     className="btn-ghost"
+                    style={{ justifyContent: "flex-start", padding: "7px 10px", fontSize: 12.5, gap: 7 }}
+                    onClick={() => {
+                      setCreateMenuOpen(false);
+                      handleOpenEventModal();
+                    }}
+                  >
+                    <FileText size={13} style={{ color: "var(--c-accent)" }} /> 记录案件事件 (AI 补充预览)
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost"
                     style={{ justifyContent: "space-between", padding: "7px 10px", fontSize: 12.5 }}
                     onClick={() => {
                       setCreateMenuOpen(false);
@@ -875,6 +976,17 @@ export const App: React.FC = () => {
                   >
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}><FolderPlus size={13} /> 一屏智能立案</span>
                     <span className="kbd-cap">⌘⇧N</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ justifyContent: "flex-start", padding: "7px 10px", fontSize: 12.5, gap: 7 }}
+                    onClick={() => {
+                      setCreateMenuOpen(false);
+                      handleOpenEventModal();
+                    }}
+                  >
+                    <FileText size={13} style={{ color: "var(--c-accent)" }} /> 记录案件事件 (AI 补充预览)
                   </button>
                   <button
                     type="button"
@@ -1120,6 +1232,7 @@ export const App: React.FC = () => {
                   onOpenCaseIntake={handleOpenCaseIntake}
                   onOpenTaskCreate={handleOpenTaskCreate}
                   onOpenPocket={(paths, mc, note) => handleOpenPocket(paths ?? [], mc, note ?? "")}
+                  onOpenEventModal={handleOpenEventModal}
                   onAskAi={handleAskAi}
                   onTriggerSeal={triggerSeal}
                 />
@@ -1148,6 +1261,8 @@ export const App: React.FC = () => {
                 <ScheduleView
                   nodes={nodes}
                   matters={matters}
+                  events={events}
+                  quickTodos={quickTodos}
                   today={dashboard?.today || localTodayYmd()}
                   initialSubTab={scheduleSubTab}
                   theme={theme}
@@ -1161,6 +1276,11 @@ export const App: React.FC = () => {
                   onCompleteNode={handleCompleteNodeWithUndo}
                   onOpenQuickCapture={handleOpenQuickCapture}
                   onOpenTaskCreate={handleOpenTaskCreate}
+                  onOpenEventModal={handleOpenEventModal}
+                  onToggleQuickTodo={handleToggleQuickTodo}
+                  onCreateQuickTodo={handleCreateQuickTodo}
+                  onUpdateQuickTodo={handleUpdateQuickTodo}
+                  onDeleteQuickTodo={handleDeleteQuickTodo}
                   onOpenReports={handleOpenReports}
                   onTriggerSeal={triggerSeal}
                 />
@@ -1271,6 +1391,7 @@ export const App: React.FC = () => {
           onOpenPocket={() => handleOpenPocket([])}
           onOpenCaseIntake={() => handleOpenCaseIntake("")}
           onOpenTaskCreate={(mode) => handleOpenTaskCreate({ mode: mode ?? "single" })}
+          onOpenEventCreate={() => handleOpenEventModal()}
           onOpenSettings={() => {
             setSettingsInitialTab("appearance");
             setSettingsOpen(true);
@@ -1459,6 +1580,19 @@ export const App: React.FC = () => {
           onCreated={() => {
             markMutated();
           }}
+          onTriggerSeal={triggerSeal}
+        />
+
+        <EventRecordModal
+          open={eventModalState.open}
+          matters={matters}
+          initialEvent={eventModalState.event}
+          preset={eventModalState.preset}
+          onClose={() => setEventModalState({ open: false })}
+          onSaved={() => {
+            markMutated();
+          }}
+          onInspectNode={(code) => setInspectingNodeCode(code)}
           onTriggerSeal={triggerSeal}
         />
 

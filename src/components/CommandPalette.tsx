@@ -38,6 +38,7 @@ interface Props {
   onOpenPocket: () => void;
   onOpenCaseIntake: () => void;
   onOpenTaskCreate?: (mode?: "single" | "extract") => void;
+  onOpenEventCreate?: () => void;
   onOpenSettings: () => void;
   onOpenAiSettings?: () => void;
   onOpenReportsTab: () => void;
@@ -72,6 +73,7 @@ export const CommandPalette: React.FC<Props> = ({
   onOpenPocket,
   onOpenCaseIntake,
   onOpenTaskCreate,
+  onOpenEventCreate,
   onOpenSettings,
   onOpenAiSettings,
   onOpenReportsTab,
@@ -133,6 +135,21 @@ export const CommandPalette: React.FC<Props> = ({
               onExecute: () => {
                 onClose();
                 onOpenTaskCreate("extract");
+              },
+            },
+          ]
+        : []),
+      ...(onOpenEventCreate
+        ? [
+            {
+              key: "act-event-create",
+              section: "高频动作",
+              icon: <FileText size={14} style={{ color: "var(--c-accent)" }} />,
+              title: <strong>记录案件过程事件（送达文书 / 沟通 / 庭审 · AI 补充细节预览）</strong>,
+              searchText: "记录案件事件 过程动态 送达 文书 ai 补充预览 event",
+              onExecute: () => {
+                onClose();
+                onOpenEventCreate();
               },
             },
           ]

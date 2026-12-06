@@ -2015,6 +2015,7 @@ pub fn adopt_recommendations(
                 detail: Some(detail),
                 source_channel: Some("Casy 流程引擎".into()),
                 importance: Some("重要".into()),
+                ..Default::default()
             },
         )
         .is_ok()

@@ -865,6 +865,7 @@ pub fn ingest_item_with_connections(
                 detail: Some(detail),
                 source_channel: Some("小达鸭 DadaDuck".into()),
                 importance: Some("重要".into()),
+                ..Default::default()
             },
         )
         .is_ok()

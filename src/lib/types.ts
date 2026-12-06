@@ -318,6 +318,38 @@ export interface ProcessEvent {
   createdAt: string;
 }
 
+export interface UpdateEventInput {
+  matterCode?: string;
+  eventDate?: string;
+  category?: string;
+  title?: string;
+  detail?: string;
+  importance?: string;
+  localFilePath?: string;
+}
+
+export interface EventAiDraftInput {
+  matterCode: string;
+  rawText: string;
+  eventDate?: string;
+  filePaths?: string[];
+}
+
+export interface EventAiDraftPreview {
+  matterCode: string;
+  matterTitle: string;
+  eventDate: string;
+  category: string;
+  importance: "key" | "normal" | string;
+  title: string;
+  detail: string;
+  localFilePath: string;
+  aiUsed: boolean;
+  suggestedTodoTitle?: string | null;
+  suggestedNodeTitle?: string | null;
+  suggestedDueDate?: string | null;
+}
+
 export interface MatterFile {
   id: number;
   matterId: number;
@@ -1174,6 +1206,8 @@ export interface PocketCommitItem {
   canonicalTitle: string;
   docDate: string;
   evidenceQuote: string;
+  recordEvent?: boolean;
+  eventNote?: string;
 }
 
 export interface PocketCommitResult {
@@ -1187,6 +1221,7 @@ export interface PocketCommitResult {
   primaryMatterCode?: string | null;
   errors: string[];
   completableNodes?: CompletableNodeHint[];
+  createdEventIds?: number[];
 }
 
 // ─── 4-Track IP Procedure & Case Intake Types (v2.0) ───

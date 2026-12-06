@@ -144,6 +144,7 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
   const [batchMatterCode, setBatchMatterCode] = useState("");
   const [batchStageFolder, setBatchStageFolder] = useState("");
   const [batchActionMode, setBatchActionMode] = useState("");
+  const [autoRecordEvent, setAutoRecordEvent] = useState(true);
   const { shouldRender, state } = useAnimatedPresence(open, 170);
 
   useOverlayEscape(open, onClose);
@@ -274,6 +275,7 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
           canonicalTitle: it.canonicalTitle,
           docDate: it.docDate,
           evidenceQuote: it.evidenceQuote,
+          recordEvent: autoRecordEvent,
         }))
       );
       if (res.errors.length > 0) {
@@ -286,11 +288,15 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
       onMutated();
       loadRecentBatches();
       await onRefreshWorkbench();
+      const eventHint =
+        res.createdEventIds && res.createdEventIds.length > 0
+          ? ` · 已记入 ${res.createdEventIds.length} 条过程事件`
+          : "";
       onTriggerSeal(
         `大口袋已分拣归位 ${res.committedCount} 份材料`,
-        res.primaryMatterCode
+        (res.primaryMatterCode
           ? `主归属 ${res.primaryMatterCode}（批次 ${res.batchId}）`
-          : `批次 ${res.batchId}`,
+          : `批次 ${res.batchId}`) + eventHint,
         "gold",
         {
           label: "撤销本次归位",
@@ -302,7 +308,7 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
                 await onRefreshWorkbench();
                 onTriggerSeal(
                   "已撤销大口袋归位",
-                  `已恢复 ${u.restoredCount} 份原文件状态`,
+                  `已恢复 ${u.restoredCount} 份原文件并联动回撤事件`,
                   "oxblood"
                 );
               })
@@ -1063,11 +1069,32 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
               justifyContent: "space-between",
               alignItems: "center",
               gap: 10,
+              flexWrap: "wrap",
             }}
           >
-            <span style={{ fontSize: 11.5, color: "var(--c-text-secondary)" }}>
-              防覆盖后缀 · 不伪造日期 · 支持一键撤销批操作
-            </span>
+            <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+              <label
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  fontSize: 12,
+                  fontWeight: 600,
+                  color: "var(--c-text-main)",
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={autoRecordEvent}
+                  onChange={(e) => setAutoRecordEvent(e.target.checked)}
+                />
+                <span>归档后自动记入案件过程事件（支持随批次撤回）</span>
+              </label>
+              <span style={{ fontSize: 11.5, color: "var(--c-text-secondary)" }}>
+                防覆盖后缀 · 不伪造日期
+              </span>
+            </div>
             <div style={{ display: "flex", gap: 8 }}>
               <button type="button" className="btn-secondary" onClick={onClose}>
                 关闭

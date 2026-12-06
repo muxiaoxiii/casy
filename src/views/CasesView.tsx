@@ -56,6 +56,7 @@ import type {
   NodeItem,
   NodeOptimisticPatch,
   ProcedureTrackDef,
+  ProcessEvent,
   WorkflowPreviewResult,
   WorkflowTemplate,
 } from "../lib/types";
@@ -77,6 +78,7 @@ interface Props {
   onOpenCaseIntake?: (seedText?: string) => void;
   onOpenTaskCreate?: (preset?: TaskCreatePreset) => void;
   onOpenPocket?: (paths?: string[], matterCode?: string, note?: string) => void;
+  onOpenEventModal?: (opts: { event?: ProcessEvent | null; matterCode?: string; eventDate?: string }) => void;
   onAskAi: (prompt: string, matterCode?: string) => void;
   onTriggerSeal: (
     title: string,
@@ -118,6 +120,7 @@ export const CasesView: React.FC<Props> = ({
   onOpenCaseIntake,
   onOpenTaskCreate,
   onOpenPocket,
+  onOpenEventModal,
   onAskAi,
   onTriggerSeal,
 }) => {
@@ -1869,6 +1872,7 @@ export const CasesView: React.FC<Props> = ({
                     onRefreshDetail={() => loadDetail(detail.matter.matterCode)}
                     onMutated={onMutated}
                     onInspectNode={onInspectNode}
+                    onEditEvent={onOpenEventModal ? (ev) => onOpenEventModal({ event: ev }) : undefined}
                     onTriggerSeal={onTriggerSeal}
                   />
                 </div>

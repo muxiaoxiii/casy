@@ -438,3 +438,127 @@ export function isJournalNoteDirty(
 ): boolean {
   return current.text !== saved.text || current.mood !== saved.mood;
 }
+
+// ─── Multi-Scale Calendar Zoom & Viewport Companion List Helpers ───
+
+export type CalendarScale = "year" | "month" | "two_week" | "week" | "day";
+
+export const CALENDAR_SCALES_ORDERED: CalendarScale[] = [
+  "year",
+  "month",
+  "two_week",
+  "week",
+  "day",
+];
+
+/**
+ * Steps between calendar zoom levels.
+ * "in" zooms closer toward "day"; "out" zooms out toward "year".
+ */
+export function stepCalendarScale(
+  current: CalendarScale,
+  direction: "in" | "out"
+): CalendarScale {
+  const idx = CALENDAR_SCALES_ORDERED.indexOf(current);
+  const safeIdx = idx === -1 ? 1 : idx;
+  if (direction === "in") {
+    return CALENDAR_SCALES_ORDERED[Math.min(CALENDAR_SCALES_ORDERED.length - 1, safeIdx + 1)];
+  }
+  return CALENDAR_SCALES_ORDERED[Math.max(0, safeIdx - 1)];
+}
+
+/**
+ * Accumulates trackpad pinch / Ctrl+Wheel deltaY until crossing threshold.
+ * Negative deltaY means zoom in (pinch open); positive deltaY means zoom out.
+ */
+export function accumulateWheelZoom(
+  accDelta: number,
+  deltaY: number,
+  threshold = 75
+): { nextAcc: number; step: "in" | "out" | null } {
+  if (!Number.isFinite(deltaY) || deltaY === 0) {
+    return { nextAcc: accDelta, step: null };
+  }
+  const sameSign = (accDelta >= 0 && deltaY > 0) || (accDelta <= 0 && deltaY < 0);
+  const combined = sameSign ? accDelta + deltaY : deltaY;
+  if (combined <= -threshold) {
+    return { nextAcc: 0, step: "in" };
+  }
+  if (combined >= threshold) {
+    return { nextAcc: 0, step: "out" };
+  }
+  return { nextAcc: combined, step: null };
+}
+
+function getMondayOfWeekYmd(anchorYmd: string): string {
+  const clean = (anchorYmd || "").slice(0, 10);
+  const d = new Date(`${clean}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return clean;
+  const monDelta = -((d.getUTCDay() + 6) % 7);
+  return addCalendarDays(clean, monDelta);
+}
+
+/**
+ * Computes inclusive [startYmd, endYmd] viewport bounds and header label for a given calendar scale.
+ */
+export function computeCalendarViewportRange(
+  scale: CalendarScale,
+  calMonth: { year: number; month: number },
+  anchorYmd: string
+): { startYmd: string; endYmd: string; label: string } {
+  const y = calMonth.year;
+  const m = calMonth.month; // 0..11
+  const mm = String(m + 1).padStart(2, "0");
+
+  if (scale === "year") {
+    return {
+      startYmd: `${y}-01-01`,
+      endYmd: `${y}-12-31`,
+      label: `${y} 年全景`,
+    };
+  }
+  if (scale === "month") {
+    const lastDay = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+    return {
+      startYmd: `${y}-${mm}-01`,
+      endYmd: `${y}-${mm}-${String(lastDay).padStart(2, "0")}`,
+      label: `${y} 年 ${m + 1} 月`,
+    };
+  }
+  if (scale === "two_week") {
+    const startYmd = getMondayOfWeekYmd(anchorYmd);
+    const endYmd = addCalendarDays(startYmd, 13);
+    return {
+      startYmd,
+      endYmd,
+      label: `${startYmd} 至 ${endYmd}`,
+    };
+  }
+  if (scale === "week") {
+    const startYmd = getMondayOfWeekYmd(anchorYmd);
+    const endYmd = addCalendarDays(startYmd, 6);
+    return {
+      startYmd,
+      endYmd,
+      label: `${startYmd} 至 ${endYmd} 周视图`,
+    };
+  }
+  const day = (anchorYmd || `${y}-${mm}-01`).slice(0, 10);
+  return {
+    startYmd: day,
+    endYmd: day,
+    label: `${day} 单日详情`,
+  };
+}
+
+/**
+ * Unscheduled pool collapses automatically whenever the current viewport/day has scheduled items,
+ * unless manually toggled by the user (`manualOpen`). When 0 scheduled items exist, it auto-expands.
+ */
+export function shouldAutoCollapseUnscheduled(
+  scheduledCount: number,
+  manualOpen: boolean | null
+): boolean {
+  if (manualOpen !== null) return !manualOpen;
+  return scheduledCount > 0;
+}

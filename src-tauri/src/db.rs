@@ -1330,6 +1330,39 @@ pub fn update_matter(
     Ok(get_matter_detail(conn, today, &m.matter_code)?.matter)
 }
 
+pub fn get_event_by_id(conn: &Connection, event_id: i64) -> Result<ProcessEvent> {
+    conn.query_row(
+        "SELECT e.id, e.matter_id, m.matter_code, e.node_id, e.event_date, e.category,
+                e.title, e.detail, e.local_file_path, e.external_url, e.maiia_folder_path,
+                e.myna_doc_id, e.source_channel, e.importance, e.created_at
+         FROM process_events e
+         JOIN matters m ON m.id = e.matter_id
+         WHERE e.id = ?1",
+        params![event_id],
+        |row| {
+            Ok(ProcessEvent {
+                id: row.get(0)?,
+                matter_id: row.get(1)?,
+                matter_code: row.get(2)?,
+                node_id: row.get(3)?,
+                event_date: row.get(4)?,
+                category: row.get(5)?,
+                title: row.get(6)?,
+                detail: row.get(7)?,
+                local_file_path: row.get(8)?,
+                external_url: row.get(9)?,
+                maiia_folder_path: row.get(10)?,
+                myna_doc_id: row.get(11)?,
+                source_channel: row.get(12)?,
+                importance: row.get(13)?,
+                created_at: row.get(14)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| anyhow!("未找到过程动态 #{event_id}"))
+}
+
 pub fn create_event(conn: &Connection, today: NaiveDate, input: CreateEventInput) -> Result<ProcessEvent> {
     let matter_id: i64 = conn
         .query_row(
@@ -1339,6 +1372,11 @@ pub fn create_event(conn: &Connection, today: NaiveDate, input: CreateEventInput
         )
         .optional()?
         .ok_or_else(|| anyhow!("未找到案件: {}", input.matter_code))?;
+
+    let title = input.title.trim();
+    if title.is_empty() {
+        return Err(anyhow!("事件标题不能为空"));
+    }
 
     let now = now_iso();
     let event_date = input
@@ -1351,14 +1389,15 @@ pub fn create_event(conn: &Connection, today: NaiveDate, input: CreateEventInput
             matter_id, node_id, event_date, category, title, detail,
             local_file_path, external_url, maiia_folder_path, myna_doc_id,
             created_at, file_id, source_channel, importance
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, '', '', '', '', ?7, NULL, ?8, ?9)",
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', '', '', ?8, NULL, ?9, ?10)",
         params![
             matter_id,
             input.node_id,
             event_date,
             input.category.unwrap_or_else(|| "沟通记录".into()),
-            input.title.trim(),
+            title,
             input.detail.unwrap_or_default(),
+            input.local_file_path.unwrap_or_default().trim(),
             now,
             input.source_channel.unwrap_or_else(|| "casy-next".into()),
             input.importance.unwrap_or_else(|| "normal".into()),
@@ -1370,10 +1409,71 @@ pub fn create_event(conn: &Connection, today: NaiveDate, input: CreateEventInput
     )?;
 
     let last_id = conn.last_insert_rowid();
-    list_events(conn, None, 200)?
-        .into_iter()
-        .find(|e| e.id == last_id)
-        .ok_or_else(|| anyhow!("事件插入后读取失败"))
+    get_event_by_id(conn, last_id)
+}
+
+pub fn update_event(conn: &Connection, event_id: i64, patch: UpdateEventInput) -> Result<ProcessEvent> {
+    let existing = get_event_by_id(conn, event_id)?;
+    let matter_id: i64 = if let Some(mc) = patch.matter_code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        conn.query_row(
+            "SELECT id FROM matters WHERE matter_code = ?1",
+            params![mc],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| anyhow!("未找到案件: {mc}"))?
+    } else {
+        existing.matter_id
+    };
+
+    let event_date = patch
+        .event_date
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(existing.event_date);
+    let category = patch
+        .category
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(existing.category);
+    let title = patch
+        .title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(existing.title);
+    let detail = patch.detail.unwrap_or(existing.detail);
+    let importance = match patch.importance.as_deref() {
+        Some("key") => "key".to_string(),
+        Some("normal") => "normal".to_string(),
+        _ => existing.importance,
+    };
+    let local_file_path = patch
+        .local_file_path
+        .map(|s| s.trim().to_string())
+        .unwrap_or(existing.local_file_path);
+
+    let now = now_iso();
+    conn.execute(
+        "UPDATE process_events
+         SET matter_id = ?1, event_date = ?2, category = ?3, title = ?4,
+             detail = ?5, importance = ?6, local_file_path = ?7
+         WHERE id = ?8",
+        params![
+            matter_id,
+            event_date,
+            category,
+            title,
+            detail,
+            importance,
+            local_file_path,
+            event_id
+        ],
+    )?;
+    conn.execute(
+        "UPDATE matters SET updated_at = ?1 WHERE id = ?2",
+        params![now, matter_id],
+    )?;
+    get_event_by_id(conn, event_id)
 }
 
 pub fn promote_event_to_node(
@@ -2469,11 +2569,29 @@ pub mod tests {
                 matter_code: "T-01".into(),
                 title: "与合议庭沟通口审时间".into(),
                 detail: Some("需提交委托书补充件".into()),
+                local_file_path: Some("/tmp/mock-service.pdf".into()),
                 ..Default::default()
             },
         )
         .unwrap();
-        update_event_importance(&conn, ev.id, "key").unwrap();
+        assert_eq!(ev.local_file_path, "/tmp/mock-service.pdf");
+        let updated_ev = update_event(
+            &conn,
+            ev.id,
+            UpdateEventInput {
+                event_date: Some("2026-12-05".into()),
+                category: Some("送达/官文".into()),
+                title: Some("收到合议庭口审时间通知".into()),
+                detail: Some("已确认需补交授权委托书".into()),
+                importance: Some("key".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(updated_ev.event_date, "2026-12-05");
+        assert_eq!(updated_ev.category, "送达/官文");
+        assert_eq!(updated_ev.importance, "key");
+        assert_eq!(updated_ev.title, "收到合议庭口审时间通知");
         let promoted = promote_event_to_node(&conn, today, ev.id, Some("2026-12-18".into()), None).unwrap();
         assert_eq!(promoted.matter_code, "T-01");
         assert!(promote_event_to_node(&conn, today, ev.id, None, None).is_err());

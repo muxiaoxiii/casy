@@ -17,9 +17,9 @@ use crate::organizer::{
     SyncExecuteResult, SyncPreviewResult, UpsertOrganizerRuleInput, UpsertSyncTargetInput,
 };
 use crate::pocket::{
-    self, PocketAnalyzeResult, PocketCommitItem, PocketCommitResult, PocketOperationRecord,
-    PocketRuleConfig, PocketUndoResult, QuickQueryAnswer, UniversalInputPreview,
-    UniversalSubmitInput, UniversalSubmitResult,
+    self, EventAiDraftInput, EventAiDraftPreview, PocketAnalyzeResult, PocketCommitItem,
+    PocketCommitResult, PocketOperationRecord, PocketRuleConfig, PocketUndoResult,
+    QuickQueryAnswer, UniversalInputPreview, UniversalSubmitInput, UniversalSubmitResult,
 };
 use crate::procedures::{
     self, CaseIntakeDraft, CreateCaseIntakeResult, MatterProcedureBundle, MatterProfile,
@@ -312,6 +312,28 @@ pub fn create_event(state: State<'_, AppState>, input: CreateEventInput) -> Resu
     let cfg = state.config_snapshot();
     let conn = db::open_conn(&cfg.db_path).map_err(err_str)?;
     db::create_event(&conn, db::today_date(), input).map_err(err_str)
+}
+
+#[tauri::command]
+pub fn update_event(
+    state: State<'_, AppState>,
+    event_id: i64,
+    patch: UpdateEventInput,
+) -> Result<ProcessEvent, String> {
+    let cfg = state.config_snapshot();
+    let conn = db::open_conn(&cfg.db_path).map_err(err_str)?;
+    db::update_event(&conn, event_id, patch).map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn enrich_event_draft_ai(
+    state: State<'_, AppState>,
+    input: EventAiDraftInput,
+) -> Result<EventAiDraftPreview, String> {
+    let cfg = state.config_snapshot();
+    pocket::enrich_event_draft_ai(cfg, input)
+        .await
+        .map_err(err_str)
 }
 
 #[tauri::command]
@@ -1355,7 +1377,8 @@ pub fn pocket_undo_batch(
 ) -> Result<PocketUndoResult, String> {
     let cfg = state.config_snapshot();
     let wb = workbench_db::open_workbench_conn(&cfg.workbench_db_path).map_err(err_str)?;
-    pocket::undo_pocket_batch(&wb, &batch_id).map_err(err_str)
+    let pepin = db::open_conn(&cfg.db_path).ok();
+    pocket::undo_pocket_batch(&wb, pepin.as_ref(), &batch_id).map_err(err_str)
 }
 
 #[tauri::command]
