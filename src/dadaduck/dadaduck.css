@@ -123,8 +123,7 @@
 .dadaduck-scope .checkbox-label input { accent-color: var(--primary); }
 .dadaduck-scope .caution-tag { padding: 0 5px; border-radius: 4px; font-size: 11px; }
 .dadaduck-scope .select-input, .dadaduck-scope .text-input { min-width: 0; border: 1px solid var(--border); border-radius: 6px; background: white; padding: 6px 9px; }
-.dadaduck-scope dialog.modal-card { max-height: 85dvh; color: var(--text); }
-.dadaduck-scope dialog::backdrop { background: #152d2480; }
+.dadaduck-scope .modal-card { max-height: 85dvh; overflow-y: auto; color: var(--text); }
 .dadaduck-scope .preview-note { margin: 12px 0 0; background: var(--surface-subtle); padding: 10px; border-radius: 6px; }
 .dadaduck-scope .queue-item.running { background: #f7faf5; border-color: #9cba9d; }
 .dadaduck-scope .progress-track .progress-fill { background: var(--primary); }
@@ -682,7 +681,7 @@
   color: var(--text-secondary);
   font-size: 12px;
 }
-.dadaduck-scope dialog.about-dialog {
+.dadaduck-scope .modal-card.about-dialog {
   width: min(360px, calc(100% - 28px));
   padding: 18px;
 }

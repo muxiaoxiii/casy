@@ -26,8 +26,9 @@ import {
   type BriefingCategory,
   type PersonalReportKind,
 } from "../lib/briefingStyles";
-import { api, localTodayYmd } from "../lib/ipc";
+import { api, isBackendAvailable, localTodayYmd } from "../lib/ipc";
 import { formatShortCaseName, isNodeClosed, isWaitingOfficial } from "../lib/nodeSemantics";
+import { useViewMemory } from "../lib/viewMemory";
 import type {
   ExportResult,
   Matter,
@@ -42,6 +43,7 @@ import type {
 } from "../lib/types";
 import { KeepsakeBlockEditor, type KeepsakeCustomBlock } from "./reports/KeepsakeBlockEditor";
 import { DEFAULT_PRO_BLOCK_ORDER, ProReportBlockEditor } from "./reports/ProReportBlockEditor";
+import { serializeKeepsakeMarkdown } from "./reports/reportHelpers";
 import type { ReportsOpenPreset } from "./TodayView";
 
 interface Props {
@@ -130,8 +132,11 @@ export const ReportsView: React.FC<Props> = ({
   const [lastProExport, setLastProExport] = useState<ExportResult | null>(null);
   const [xlsxExportMsg, setXlsxExportMsg] = useState<string | null>(null);
   const [proLeftTab, setProLeftTab] = useState<"scope" | "composer">("scope");
-  const [proHiddenBlocks, setProHiddenBlocks] = useState<string[]>([]);
-  const [proBlockOrder, setProBlockOrder] = useState<string[]>(DEFAULT_PRO_BLOCK_ORDER);
+  const [proHiddenBlocks, setProHiddenBlocks] = useViewMemory<string[]>("reports.proHiddenBlocks", []);
+  const [proBlockOrder, setProBlockOrder] = useViewMemory<string[]>(
+    "reports.proBlockOrder",
+    DEFAULT_PRO_BLOCK_ORDER
+  );
   const [proBlockTitles, setProBlockTitles] = useState<Record<string, string>>({});
   const [proCustomBlocks, setProCustomBlocks] = useState<ReportCustomBlock[]>([]);
   const [proMatterOverrides, setProMatterOverrides] = useState<Record<string, MatterReportOverride>>({});
@@ -338,22 +343,43 @@ export const ReportsView: React.FC<Props> = ({
     ]
   );
 
+  const proPreviewSeqRef = useRef(0);
+
   const loadProPreview = useCallback(() => {
     if (checkedNodeCodes.length === 0) {
+      proPreviewSeqRef.current += 1;
       setProPreview(null);
+      setProLoading(false);
       return;
     }
+    const seq = ++proPreviewSeqRef.current;
     setProLoading(true);
     api
       .previewProfessionalReport(currentReq)
-      .then(setProPreview)
-      .catch(() => setProPreview(null))
-      .finally(() => setProLoading(false));
+      .then((res) => {
+        if (seq === proPreviewSeqRef.current) setProPreview(res);
+      })
+      .catch(() => {
+        if (seq === proPreviewSeqRef.current) setProPreview(null);
+      })
+      .finally(() => {
+        if (seq === proPreviewSeqRef.current) setProLoading(false);
+      });
   }, [currentReq, checkedNodeCodes.length]);
 
   useEffect(() => {
-    if (section === "pro") loadProPreview();
-  }, [section, loadProPreview]);
+    if (section !== "pro") return;
+    if (checkedNodeCodes.length === 0) {
+      proPreviewSeqRef.current += 1;
+      setProPreview(null);
+      setProLoading(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      loadProPreview();
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [section, loadProPreview, checkedNodeCodes.length]);
 
   const handleExportPro = async (format: "pdf" | "html" | "png") => {
     if (checkedNodeCodes.length === 0) {
@@ -415,6 +441,10 @@ export const ReportsView: React.FC<Props> = ({
   const [keepsakeHiddenBlocks, setKeepsakeHiddenBlocks] = useState<string[]>([]);
   const [keepsakeCustomBlocks, setKeepsakeCustomBlocks] = useState<KeepsakeCustomBlock[]>([]);
   const [keepsakeDirty, setKeepsakeDirty] = useState(false);
+  const [pendingKeepsakeSwitch, setPendingKeepsakeSwitch] = useState<{
+    kind?: PersonalReportKind;
+    date?: string;
+  } | null>(null);
   const [loadingBrief, setLoadingBrief] = useState(false);
   const [noteDraft, setNoteDraft] = useState("");
   const [polishedNarrative, setPolishedNarrative] = useState("");
@@ -464,7 +494,8 @@ export const ReportsView: React.FC<Props> = ({
   const handleSavePersonalNote = async () => {
     try {
       await api.saveJournalNote(personalKind, anchorDate, "从容", noteDraft);
-      loadPersonalBrief();
+      setBriefPayload((prev) => (prev ? { ...prev, journalNote: noteDraft } : prev));
+      setEditedBriefPayload((prev) => (prev ? { ...prev, journalNote: noteDraft } : prev));
       onTriggerSeal("手记已保存并同步报告", `${anchorDate} · ${personalKind}`, "gold");
     } catch (e) {
       onTriggerSeal("保存手记失败", String(e), "oxblood");
@@ -530,33 +561,89 @@ export const ReportsView: React.FC<Props> = ({
     }
   };
 
-  const handleDownloadStandaloneHtml = () => {
+  const requestSwitchPersonalKind = (nextKind: PersonalReportKind) => {
+    if (nextKind === personalKind) return;
+    if (keepsakeDirty) {
+      setPendingKeepsakeSwitch({ kind: nextKind });
+      return;
+    }
+    setPendingKeepsakeSwitch(null);
+    setPersonalKind(nextKind);
+  };
+
+  const requestSwitchAnchorDate = (nextDate: string) => {
+    if (!nextDate || nextDate === anchorDate) return;
+    if (keepsakeDirty) {
+      setPendingKeepsakeSwitch({ date: nextDate });
+      return;
+    }
+    setPendingKeepsakeSwitch(null);
+    setAnchorDate(nextDate);
+  };
+
+  const confirmPendingKeepsakeSwitch = () => {
+    if (!pendingKeepsakeSwitch) return;
+    const target = pendingKeepsakeSwitch;
+    setPendingKeepsakeSwitch(null);
+    setKeepsakeDirty(false);
+    if (target.kind) setPersonalKind(target.kind);
+    if (target.date) setAnchorDate(target.date);
+  };
+
+  const handleDownloadStandaloneHtml = async () => {
     if (!sheetRef.current || !activeBriefPayload) return;
-    const html = buildStandaloneBriefingHtml(
+    const rawHtml = buildStandaloneBriefingHtml(
       sheetRef.current.outerHTML,
       activeBriefPayload.headline,
       styleId
     );
-    const blob = new Blob([html], { type: "text/html;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `casy-${personalKind}-${anchorDate}-${styleId}.html`;
-    a.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    onTriggerSeal("已下载独立 HTML 手账", `${styleId}.html`, "gold");
+    const stem = `casy-${personalKind}-${anchorDate}-${styleId}`;
+    setExportingSnapshot(true);
+    try {
+      if (isBackendAvailable()) {
+        const res = await api.exportHtmlSnapshotToHtml(stem, rawHtml);
+        setLastKeepsakeExport(res);
+        onTriggerSeal("典藏手账独立 HTML 已生成", `${stem}.html · 离线资源已内嵌`, "gold");
+        return;
+      }
+      let finalHtml = rawHtml;
+      try {
+        finalHtml = await api.hydrateKeepsakeHtml(rawHtml);
+      } catch {
+        // Browser-only fallback without backend
+      }
+      const blob = new Blob([finalHtml], { type: "text/html;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${stem}.html`;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      onTriggerSeal("已下载独立 HTML 手账", `${stem}.html`, "gold");
+    } catch (e) {
+      onTriggerSeal("导出独立 HTML 失败", String(e), "oxblood");
+    } finally {
+      setExportingSnapshot(false);
+    }
   };
 
   const handleCopyMarkdown = async () => {
     if (!activeBriefPayload) return;
-    const text = [
-      activeBriefPayload.markdown,
-      polishedNarrative ? `\n## AI 润色手记\n${polishedNarrative}` : "",
-    ]
-      .filter(Boolean)
-      .join("\n");
-    await navigator.clipboard.writeText(text);
-    onTriggerSeal("已复制 Markdown 原文", `${activeBriefPayload.kind} · ${activeBriefPayload.date}`, "gold");
+    try {
+      const text = serializeKeepsakeMarkdown(activeBriefPayload, {
+        hiddenBlocks: keepsakeHiddenBlocks,
+        customBlocks: keepsakeCustomBlocks,
+        polishedNarrative,
+      });
+      await navigator.clipboard.writeText(text);
+      onTriggerSeal(
+        "已复制实时编辑 Markdown 原文",
+        `${activeBriefPayload.kind} · ${activeBriefPayload.date}`,
+        "gold"
+      );
+    } catch (e) {
+      onTriggerSeal("复制 Markdown 失败", String(e), "oxblood");
+    }
   };
 
   return (
@@ -707,7 +794,10 @@ export const ReportsView: React.FC<Props> = ({
           </div>
 
           {/* 2-Pane: Explicit Confirmation Checklist Left + Live Preview & Export Right */}
-          <div style={{ display: "grid", gridTemplateColumns: "minmax(340px, 430px) minmax(0, 1fr)", gap: 14, alignItems: "start" }}>
+          <div
+            className="casy-responsive-2col"
+            style={{ display: "grid", gridTemplateColumns: "minmax(340px, 430px) minmax(0, 1fr)", gap: 14, alignItems: "start" }}
+          >
             {/* Explicit Selection Confirmation & Block Composer Panel */}
             <div className="ui-card" style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
@@ -932,10 +1022,28 @@ export const ReportsView: React.FC<Props> = ({
                   </span>
                   {lastProExport && (
                     <div style={{ display: "flex", gap: 6 }}>
-                      <button type="button" className="btn-ghost" style={{ fontSize: 11, padding: "2px 6px" }} onClick={() => void api.openLocalPath(lastProExport.path, false)}>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ fontSize: 11, padding: "2px 6px" }}
+                        onClick={() =>
+                          void api
+                            .openLocalPath(lastProExport.path, false)
+                            .catch((e) => onTriggerSeal("打开导出文件失败", String(e), "oxblood"))
+                        }
+                      >
                         打开文件
                       </button>
-                      <button type="button" className="btn-ghost" style={{ fontSize: 11, padding: "2px 6px" }} onClick={() => void api.openLocalPath(lastProExport.path, true)}>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ fontSize: 11, padding: "2px 6px" }}
+                        onClick={() =>
+                          void api
+                            .openLocalPath(lastProExport.path, true)
+                            .catch((e) => onTriggerSeal("定位导出目录失败", String(e), "oxblood"))
+                        }
+                      >
                         <FolderOpen size={11} /> Finder
                       </button>
                     </div>
@@ -978,7 +1086,7 @@ export const ReportsView: React.FC<Props> = ({
                   key={m.id}
                   type="button"
                   className="ui-card"
-                  onClick={() => setPersonalKind(m.id)}
+                  onClick={() => requestSwitchPersonalKind(m.id)}
                   style={{
                     padding: "10px 13px",
                     textAlign: "left",
@@ -999,7 +1107,48 @@ export const ReportsView: React.FC<Props> = ({
             })}
           </div>
 
-          <div style={{ display: "grid", gridTemplateColumns: "minmax(340px, 410px) minmax(0, 1fr)", gap: 14, alignItems: "start" }}>
+          {pendingKeepsakeSwitch && (
+            <div
+              className="ui-card"
+              style={{
+                padding: "9px 12px",
+                border: "1.5px solid var(--c-warning)",
+                background: "var(--c-warning-light)",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 8,
+                flexWrap: "wrap",
+              }}
+            >
+              <span style={{ fontSize: 12, fontWeight: 600, color: "var(--c-warning)" }}>
+                当前手账有未保存的版块编排或改字，切换类型/日期将丢失这些改动。确认切换吗？
+              </span>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  style={{ fontSize: 11.5, padding: "4px 10px" }}
+                  onClick={confirmPendingKeepsakeSwitch}
+                >
+                  确认丢弃并切换
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ fontSize: 11.5, padding: "4px 10px" }}
+                  onClick={() => setPendingKeepsakeSwitch(null)}
+                >
+                  留在当前编辑
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div
+            className="casy-responsive-2col"
+            style={{ display: "grid", gridTemplateColumns: "minmax(340px, 410px) minmax(0, 1fr)", gap: 14, alignItems: "start" }}
+          >
             {/* Left Controls: Theme Switcher vs Keepsake Block Editor */}
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <div className="ui-card" style={{ padding: 8, display: "flex", gap: 6 }}>
@@ -1059,7 +1208,7 @@ export const ReportsView: React.FC<Props> = ({
                           className="input-token font-mono-code"
                           style={{ fontSize: 11.5 }}
                           value={anchorDate}
-                          onChange={(e) => setAnchorDate(e.target.value)}
+                          onChange={(e) => requestSwitchAnchorDate(e.target.value)}
                         />
                         <button type="button" className="btn-ghost" style={{ padding: 4 }} onClick={loadPersonalBrief} title="刷新报告数据">
                           <RefreshCw size={13} className={loadingBrief ? "icon-spin" : undefined} />
@@ -1181,7 +1330,7 @@ export const ReportsView: React.FC<Props> = ({
                   <button type="button" className="btn-secondary" style={{ fontSize: 12 }} onClick={() => void handleCopyMarkdown()} disabled={!activeBriefPayload}>
                     <Copy size={12} /> 复制 MD
                   </button>
-                  <button type="button" className="btn-secondary" style={{ fontSize: 12 }} onClick={handleDownloadStandaloneHtml} disabled={!activeBriefPayload}>
+                  <button type="button" className="btn-secondary" style={{ fontSize: 12 }} onClick={() => void handleDownloadStandaloneHtml()} disabled={exportingSnapshot || !activeBriefPayload}>
                     下载 HTML
                   </button>
                   <button type="button" className="btn-secondary" style={{ fontSize: 12 }} onClick={() => void handleExportSnapshotPng()} disabled={exportingSnapshot || !activeBriefPayload}>
@@ -1197,10 +1346,28 @@ export const ReportsView: React.FC<Props> = ({
                 <div style={{ padding: "7px 10px", borderRadius: 7, background: "var(--c-bg-page)", border: "1px solid var(--c-border-light)", display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5 }}>
                   <span>已保存：{lastKeepsakeExport.path}</span>
                   <div style={{ display: "flex", gap: 6 }}>
-                    <button type="button" className="btn-ghost" style={{ fontSize: 11 }} onClick={() => void api.openLocalPath(lastKeepsakeExport.path, false)}>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ fontSize: 11 }}
+                      onClick={() =>
+                        void api
+                          .openLocalPath(lastKeepsakeExport.path, false)
+                          .catch((e) => onTriggerSeal("打开导出文件失败", String(e), "oxblood"))
+                      }
+                    >
                       打开
                     </button>
-                    <button type="button" className="btn-ghost" style={{ fontSize: 11 }} onClick={() => void api.openLocalPath(lastKeepsakeExport.path, true)}>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ fontSize: 11 }}
+                      onClick={() =>
+                        void api
+                          .openLocalPath(lastKeepsakeExport.path, true)
+                          .catch((e) => onTriggerSeal("定位导出目录失败", String(e), "oxblood"))
+                      }
+                    >
                       Finder
                     </button>
                   </div>

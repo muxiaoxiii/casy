@@ -1,18 +1,49 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import type { ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { useOverlayEscape } from "../lib/keyboard";
 
-export function Dialog({ title, children, onClose, className = "" }: {
-  title: string; children: ReactNode; onClose: () => void; className?: string;
+export function Dialog({
+  title,
+  children,
+  onClose,
+  className = "",
+}: {
+  title: string;
+  children: ReactNode;
+  onClose: () => void;
+  className?: string;
 }) {
-  const ref = useRef<HTMLDialogElement>(null);
   useOverlayEscape(true, onClose);
-  useEffect(() => {
-    const dialog = ref.current;
-    dialog?.showModal();
-    return () => dialog?.close();
-  }, []);
-  return <dialog ref={ref} aria-label={title} className={`modal-card ${className}`} onCancel={event => {
-    event.preventDefault();
-    onClose();
-  }}>{children}</dialog>;
+
+  const overlay = (
+    <div
+      className="dadaduck-scope casy-backdrop"
+      style={{
+        position: "fixed",
+        inset: 0,
+        zIndex: 132,
+        background: "var(--c-overlay)",
+        display: "grid",
+        placeItems: "center",
+        padding: 18,
+      }}
+      onClick={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        className={`modal-card casy-dialog ${className}`.trim()}
+        style={{ maxHeight: "85dvh", overflowY: "auto" }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        {children}
+      </div>
+    </div>
+  );
+
+  if (typeof document !== "undefined") {
+    return createPortal(overlay, document.body);
+  }
+  return overlay;
 }

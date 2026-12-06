@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { invokeCmd, isBackendAvailable, subscribeEvent } from "../lib/ipc";
+import { api, isBackendAvailable, subscribeEvent } from "../lib/ipc";
 import "../dadaduck/dadaduck.css";
 import { FallbackControlBar } from "../dadaduck/components/FallbackControlBar";
 import { ProfilesDialog } from "../dadaduck/components/ProfilesDialog";
@@ -121,16 +121,20 @@ export const DadaDuckBackgroundHost: React.FC<Props> = ({
       }
     };
 
-    invokeCmd<AppSettings>("dadaduck_get_settings")
+    api
+      .dadaduckGetSettings()
       .then((s) => alive && setSettings(s))
       .catch(() => {});
-    invokeCmd<boolean>("dadaduck_supports_embedded_fallback")
+    api
+      .dadaduckSupportsEmbeddedFallback()
       .then((ok) => alive && setSupportsEmbeddedFallback(ok))
       .catch(() => {});
-    invokeCmd<FallbackSessionSnapshot | null>("dadaduck_get_fallback_session")
+    api
+      .dadaduckGetFallbackSession()
       .then((fb) => alive && setFallbackSession(fb))
       .catch(() => {});
-    invokeCmd<QueueSnapshot>("dadaduck_get_queue_snapshot")
+    api
+      .dadaduckGetQueueSnapshot()
       .then((snap) => handleSnapshot(snap, true))
       .catch(() => {});
 
@@ -182,11 +186,7 @@ export const DadaDuckBackgroundHost: React.FC<Props> = ({
     setVerifySubmitting(true);
     setVerifyError(null);
     try {
-      await invokeCmd("dadaduck_submit_identity", {
-        taskId: verifyTarget.id,
-        method: verifyMethod,
-        tail: cleaned,
-      });
+      await api.dadaduckSubmitIdentity(verifyTarget.id, verifyMethod, cleaned);
       setVerifyTail("");
       setVerifyTargetId(null);
     } catch (err) {
@@ -200,11 +200,11 @@ export const DadaDuckBackgroundHost: React.FC<Props> = ({
     e.preventDefault();
     setProfileError(null);
     try {
-      const updated = await invokeCmd<AppSettings>("dadaduck_save_lawyer_profile", {
-        name: profileName,
-        mobileLast4: profileMobile4,
-        idLast4: profileId4.trim() || null,
-      });
+      const updated = await api.dadaduckSaveLawyerProfile(
+        profileName,
+        profileMobile4,
+        profileId4.trim() || null
+      );
       setSettings(updated);
       setProfileName("");
       setProfileMobile4("");
@@ -217,10 +217,7 @@ export const DadaDuckBackgroundHost: React.FC<Props> = ({
   const handleBulkImport = async () => {
     setProfileError(null);
     try {
-      const [updated] = await invokeCmd<[AppSettings, number]>(
-        "dadaduck_batch_save_lawyer_profiles",
-        { rawText: bulkProfilesText }
-      );
+      const [updated] = await api.dadaduckBatchSaveLawyerProfiles(bulkProfilesText);
       setSettings(updated);
       setBulkProfilesText("");
       setShowBulkImport(false);
@@ -241,7 +238,7 @@ export const DadaDuckBackgroundHost: React.FC<Props> = ({
         delivery={deliveryEgg}
         onDismiss={() => setDeliveryEgg(null)}
         onSendToPocket={onSendDeliveredToPocket}
-        onOpenOutputDir={() => void invokeCmd("dadaduck_open_output_dir").catch(() => {})}
+        onOpenOutputDir={() => void api.dadaduckOpenOutputDir().catch(() => {})}
       />
 
       {hasInteractiveDuckUi && (
@@ -251,16 +248,16 @@ export const DadaDuckBackgroundHost: React.FC<Props> = ({
               <FallbackControlBar
                 session={fallbackSession}
                 onFillCode={(code) =>
-                  void invokeCmd("dadaduck_fill_fallback_code", { code }).catch(() => {})
+                  void api.dadaduckFillFallbackCode(code).catch(() => {})
                 }
                 onScanDocs={() =>
-                  void invokeCmd("dadaduck_scan_fallback_documents").catch(() => {})
+                  void api.dadaduckScanFallbackDocuments().catch(() => {})
                 }
                 onFocusWindow={() =>
-                  void invokeCmd("dadaduck_focus_fallback_window").catch(() => {})
+                  void api.dadaduckFocusFallbackWindow().catch(() => {})
                 }
                 onCloseWindow={() =>
-                  void invokeCmd("dadaduck_close_fallback_window").catch(() => {})
+                  void api.dadaduckCloseFallbackWindow().catch(() => {})
                 }
               />
             </div>
@@ -282,10 +279,10 @@ export const DadaDuckBackgroundHost: React.FC<Props> = ({
               onSubmit={handleSubmitVerify}
               supportsEmbeddedFallback={supportsEmbeddedFallback}
               onOpenFallback={(taskId) =>
-                void invokeCmd("dadaduck_open_fallback_browser", { taskId }).catch(() => {})
+                void api.dadaduckOpenFallbackBrowser(taskId).catch(() => {})
               }
               onOpenBrowser={(url) =>
-                void invokeCmd("dadaduck_open_external_url", { url }).catch(() => {})
+                void api.dadaduckOpenExternalUrl(url).catch(() => {})
               }
               onClose={() => {
                 setDismissedVerifyIds((p) => ({ ...p, [verifyTarget.id]: true }));
@@ -298,11 +295,11 @@ export const DadaDuckBackgroundHost: React.FC<Props> = ({
             <ReceiptDecisionDialog
               prompt={snapshot.receiptPrompt}
               onDecide={async (submit, remember) => {
-                const updated = await invokeCmd<AppSettings>("dadaduck_respond_to_receipt", {
-                  promptId: snapshot.receiptPrompt!.id,
+                const updated = await api.dadaduckRespondToReceipt(
+                  snapshot.receiptPrompt!.id,
                   submit,
-                  remember,
-                });
+                  remember
+                );
                 setSettings(updated);
               }}
             />
@@ -330,7 +327,8 @@ export const DadaDuckBackgroundHost: React.FC<Props> = ({
               onSaveProfile={handleSaveProfile}
               onBulkImport={handleBulkImport}
               onDeleteProfile={(profileId) =>
-                void invokeCmd<AppSettings>("dadaduck_delete_lawyer_profile", { profileId })
+                void api
+                  .dadaduckDeleteLawyerProfile(profileId)
                   .then(setSettings)
                   .catch(() => {})
               }

@@ -19,11 +19,15 @@ import {
   Lock,
   Mail,
   Palette,
+  Pause,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   Settings,
   Sparkles,
+  Square,
   Trash2,
   UploadCloud,
   UserCheck,
@@ -31,9 +35,26 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
+import "../dadaduck/dadaduck.css";
+import { QueueItemCard } from "../dadaduck/components/QueueItemCard";
+import type {
+  AppSettings as DadaAppSettings,
+  FallbackSessionSnapshot as DadaFallbackSessionSnapshot,
+  QueueSnapshot as DadaQueueSnapshot,
+  ReceiptPreference as DadaReceiptPreference,
+  RenameTemplate as DadaRenameTemplate,
+  SubdirMode as DadaSubdirMode,
+} from "../dadaduck/types";
+import {
+  buildFilenamePreview,
+  PLACEHOLDER_TOKENS,
+  RENAME_PRESETS,
+  SUBDIR_OPTIONS,
+} from "../dadaduck/utils/format";
+import { validatePositiveCustomAmount } from "./agent/copilotHelpers";
 import { CustomSelect } from "./ui/Primitives";
-import { api, localTodayYmd } from "../lib/ipc";
-import { useOverlayEscape } from "../lib/keyboard";
+import { api, localTodayYmd, subscribeEvent } from "../lib/ipc";
+import { isImeComposing, useOverlayEscape } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
 import { isSoundEnabled, setSoundEnabled } from "../lib/sound";
 import { APP_IDENTIFIER, APP_VERSION } from "../lib/version";
@@ -199,12 +220,11 @@ export const SettingsModal: React.FC<Props> = ({
   const [sandboxMsg, setSandboxMsg] = useState<string | null>(null);
   const { shouldRender, state } = useAnimatedPresence(open, 170);
 
-  useOverlayEscape(open, onClose);
-
   // Feishu bidirectional sync local config
   const [feishuStatus, setFeishuStatus] = useState<FeishuConfigStatus | null>(null);
   const [fsAppId, setFsAppId] = useState("");
   const [fsAppSecret, setFsAppSecret] = useState("");
+  const [fsShowSecret, setFsShowSecret] = useState(false);
   const [fsTokenOrUrl, setFsTokenOrUrl] = useState("");
   const [fsBusy, setFsBusy] = useState<"save" | "pull" | "push" | null>(null);
   const [fsError, setFsError] = useState<string | null>(null);
@@ -220,6 +240,7 @@ export const SettingsModal: React.FC<Props> = ({
   const [wdAutoAudit, setWdAutoAudit] = useState(true);
   const [wdMappings, setWdMappings] = useState<Record<string, string>>({});
   const [wdRoots, setWdRoots] = useState<DossierRoot[]>([]);
+  const [wdRootDrafts, setWdRootDrafts] = useState<Record<number, { syncKey: string; cloudProvider: string }>>({});
   const [wdBusy, setWdBusy] = useState<"save" | "test" | "push" | "pull" | "root" | null>(null);
   const [wdError, setWdError] = useState<string | null>(null);
   const [wdTestRes, setWdTestRes] = useState<WebDavTestResult | null>(null);
@@ -240,11 +261,31 @@ export const SettingsModal: React.FC<Props> = ({
   const [ruleId, setRuleId] = useState("patent_invalid_response_1m");
   const [baseDate, setBaseDate] = useState(() => localTodayYmd());
   const [customAmount, setCustomAmount] = useState("");
+  const [customAmountError, setCustomAmountError] = useState<string | null>(null);
   const [deadlineRes, setDeadlineRes] = useState<DeadlineResult | null>(null);
   const [targetMatter, setTargetMatter] = useState(matters[0]?.matterCode || "");
   const [mails, setMails] = useState<MailItem[]>([]);
   const [mailOnline, setMailOnline] = useState(false);
   const [loadingMail, setLoadingMail] = useState(false);
+  const [mailQuery, setMailQuery] = useState("");
+  const [mailError, setMailError] = useState<string | null>(null);
+  const [readingMail, setReadingMail] = useState(false);
+  const [selectedMailDetail, setSelectedMailDetail] = useState<Record<string, unknown> | null>(null);
+
+  // DadaDuck 12368 live queue & archive settings
+  const [duckSettingsDraft, setDuckSettingsDraft] = useState<DadaAppSettings | null>(null);
+  const [duckSnapshot, setDuckSnapshot] = useState<DadaQueueSnapshot | null>(null);
+  const [duckSupportsFallback, setDuckSupportsFallback] = useState(false);
+  const [duckFallbackSession, setDuckFallbackSession] = useState<DadaFallbackSessionSnapshot | null>(null);
+  const [duckArchivePreview, setDuckArchivePreview] = useState("");
+  const [duckBusy, setDuckBusy] = useState(false);
+  const [duckError, setDuckError] = useState<string | null>(null);
+  const [duckEditingCaseId, setDuckEditingCaseId] = useState<string | null>(null);
+  const [duckEditingCaseValue, setDuckEditingCaseValue] = useState("");
+  const [duckExpandedDocs, setDuckExpandedDocs] = useState<Record<string, boolean>>({});
+  const [duckConfirmDeleteKey, setDuckConfirmDeleteKey] = useState<string | null>(null);
+
+  useOverlayEscape(open && !duckEditingCaseId, onClose);
 
   useEffect(() => {
     if (sandboxStatus) setLocalSandbox(sandboxStatus);
@@ -263,14 +304,47 @@ export const SettingsModal: React.FC<Props> = ({
   const [aiError, setAiError] = useState<string | null>(null);
   const [aiTestResult, setAiTestResult] = useState<AiTestResult | null>(null);
 
+  const syncWdRoots = (roots: DossierRoot[]) => {
+    setWdRoots(roots);
+    setWdRootDrafts(() => {
+      const next: Record<number, { syncKey: string; cloudProvider: string }> = {};
+      for (const rt of roots) {
+        next[rt.id] = { syncKey: rt.syncKey || "", cloudProvider: rt.cloudProvider || "" };
+      }
+      return next;
+    });
+  };
+
+  const refreshDadaDuckState = () => {
+    api
+      .dadaduckGetSettings()
+      .then((s) => setDuckSettingsDraft(s))
+      .catch((e) => setDuckError(String(e)));
+    api
+      .dadaduckGetQueueSnapshot()
+      .then(setDuckSnapshot)
+      .catch((e) => setDuckError(String(e)));
+    api
+      .dadaduckSupportsEmbeddedFallback()
+      .then(setDuckSupportsFallback)
+      .catch(() => {});
+    api
+      .dadaduckGetFallbackSession()
+      .then(setDuckFallbackSession)
+      .catch(() => {});
+  };
+
   useEffect(() => {
     if (!open) return;
     setTab(initialTab ?? "appearance");
     setFsError(null);
+    setFsShowSecret(false);
     setSandboxMsg(null);
     setAiError(null);
     setAiTestResult(null);
     setAiShowKey(false);
+    setMailError(null);
+    setDuckError(null);
     api
       .aiGetConfigStatus()
       .then((st) => {
@@ -312,7 +386,7 @@ export const SettingsModal: React.FC<Props> = ({
       .catch(() => {});
     api
       .dossierSummary()
-      .then((s) => setWdRoots(s.roots || []))
+      .then((s) => syncWdRoots(s.roots || []))
       .catch(() => {});
     api.pocketGetRules().then(setRules).catch(() => {});
     api
@@ -326,7 +400,41 @@ export const SettingsModal: React.FC<Props> = ({
       })
       .catch(() => {});
     api.listDeadlineRules().then(setDeadlineRules).catch(() => {});
+    refreshDadaDuckState();
   }, [open, initialTab]);
+
+  useEffect(() => {
+    if (!open) return;
+    const unsubQueue = subscribeEvent<DadaQueueSnapshot>("dadaduck-queue-updated", (snap) => {
+      setDuckSnapshot(snap);
+    });
+    const unsubFallback = subscribeEvent<DadaFallbackSessionSnapshot | null>(
+      "dadaduck-fallback-updated",
+      (fb) => {
+        setDuckFallbackSession(fb);
+      }
+    );
+    return () => {
+      unsubQueue.then((fn) => fn()).catch(() => {});
+      unsubFallback.then((fn) => fn()).catch(() => {});
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || tab !== "dadaduck" || !duckSettingsDraft) return;
+    api
+      .dadaduckPreviewArchivePath({
+        subdirMode: duckSettingsDraft.subdirMode,
+        renameTemplate: duckSettingsDraft.renameTemplate,
+        customTemplate: duckSettingsDraft.customTemplate,
+        prefixIndex: duckSettingsDraft.prefixIndex,
+        outputDir: duckSettingsDraft.outputDir,
+        androidStorageMode: duckSettingsDraft.androidStorageMode ?? null,
+        androidTreeLabel: duckSettingsDraft.androidTreeLabel ?? null,
+      })
+      .then(setDuckArchivePreview)
+      .catch(() => setDuckArchivePreview(buildFilenamePreview(duckSettingsDraft)));
+  }, [open, tab, duckSettingsDraft]);
 
   useEffect(() => {
     if (!targetMatter && matters[0]?.matterCode) {
@@ -336,20 +444,75 @@ export const SettingsModal: React.FC<Props> = ({
 
   useEffect(() => {
     if (!open || !baseDate) return;
-    const customNum = customAmount.trim() ? Number(customAmount) : undefined;
-    api.calculateDeadline(ruleId, baseDate, customNum).then(setDeadlineRes).catch(() => {});
+    const validation = validatePositiveCustomAmount(customAmount);
+    if (!validation.valid) {
+      setCustomAmountError(validation.error ?? "自定义天数必须大于 0");
+      return;
+    }
+    setCustomAmountError(null);
+    api.calculateDeadline(ruleId, baseDate, validation.value).then(setDeadlineRes).catch(() => {});
   }, [open, ruleId, baseDate, customAmount]);
 
   if (!shouldRender) return null;
 
   const loadMail = async () => {
     setLoadingMail(true);
+    setMailError(null);
     try {
       const res = await api.maiiaDigest(15, false);
-      setMailOnline(Boolean(res.online));
+      const online = Boolean(res.online);
+      setMailOnline(online);
       setMails(Array.isArray(res.items) ? (res.items as MailItem[]) : []);
+      if (!online && res.error) {
+        setMailError(String(res.error));
+      } else if (!online) {
+        setMailError("Maiia 邮件服务当前离线或未启动，仅展示本机已缓存/只读摘要。");
+      }
+    } catch (e) {
+      setMailOnline(false);
+      setMailError(`拉取 Maiia 邮件失败：${String(e)}`);
     } finally {
       setLoadingMail(false);
+    }
+  };
+
+  const handleSearchMail = async () => {
+    const q = mailQuery.trim();
+    if (!q) {
+      await loadMail();
+      return;
+    }
+    setLoadingMail(true);
+    setMailError(null);
+    try {
+      const res = await api.maiiaSearch(q, 20);
+      const online = res.online === undefined ? true : Boolean(res.online);
+      setMailOnline(online);
+      setMails(Array.isArray(res.items) ? (res.items as MailItem[]) : []);
+      if (res.error) {
+        setMailError(String(res.error));
+      }
+    } catch (e) {
+      setMailError(`搜索 Maiia 邮件失败：${String(e)}`);
+    } finally {
+      setLoadingMail(false);
+    }
+  };
+
+  const handleReadMail = async (folderPath?: string) => {
+    if (!folderPath) {
+      setMailError("该邮件条目缺少 folder_path，无法读取正文。");
+      return;
+    }
+    setReadingMail(true);
+    setMailError(null);
+    try {
+      const detail = await api.maiiaReadEmail(folderPath);
+      setSelectedMailDetail(detail);
+    } catch (e) {
+      setMailError(`读取邮件正文失败：${String(e)}`);
+    } finally {
+      setReadingMail(false);
     }
   };
 
@@ -525,7 +688,7 @@ export const SettingsModal: React.FC<Props> = ({
       const refreshed = await api.webdavGetStatus().catch(() => saved);
       setWdStatus(refreshed);
       const rootsSum = await api.dossierSummary().catch(() => null);
-      if (rootsSum) setWdRoots(rootsSum.roots);
+      if (rootsSum) syncWdRoots(rootsSum.roots);
       setWdSyncMsg(
         dir === "push"
           ? `推送成功：${res.manifest.mattersCount} 宗案件 · ${res.manifest.nodesCount} 项节点 (${Math.round(res.bytes / 1024)} KB)`
@@ -669,6 +832,27 @@ export const SettingsModal: React.FC<Props> = ({
                     </div>
                   </div>
                 </div>
+
+                {localSandbox?.sandboxMode && (
+                  <div
+                    style={{
+                      padding: "9px 12px",
+                      borderRadius: 8,
+                      background: "var(--c-warning-light)",
+                      border: "1px solid var(--c-warning)",
+                      color: "var(--c-warning)",
+                      fontSize: 12,
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 7,
+                    }}
+                  >
+                    <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                    <span>
+                      当前处于<strong>沙盒隔离模式</strong>：AI 接口与模型配置将写入沙盒目录（~/.casy-next/sandbox/ai_config.json），不会修改真实生产环境的 AI 配置。
+                    </span>
+                  </div>
+                )}
 
                 {/* Live status strip */}
                 <div
@@ -1163,6 +1347,27 @@ export const SettingsModal: React.FC<Props> = ({
                   )}
                 </div>
 
+                {localSandbox?.sandboxMode && (
+                  <div
+                    style={{
+                      padding: "9px 12px",
+                      borderRadius: 8,
+                      background: "var(--c-warning-light)",
+                      border: "1px solid var(--c-warning)",
+                      color: "var(--c-warning)",
+                      fontSize: 12,
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 7,
+                    }}
+                  >
+                    <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                    <span>
+                      当前处于<strong>沙盒隔离模式</strong>：飞书远程拉取、推送与覆盖配置均已物理阻断，不会写入线上多维表或真实台账。
+                    </span>
+                  </div>
+                )}
+
                 <div
                   className="ui-panel-subtle"
                   style={{
@@ -1218,13 +1423,25 @@ export const SettingsModal: React.FC<Props> = ({
                       <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)", marginBottom: 4 }}>
                         App Secret {feishuStatus?.hasAppSecret ? `（已存：${feishuStatus.maskedSecret}）` : ""}
                       </div>
-                      <input
-                        type="password"
-                        className="input-token font-mono-code"
-                        placeholder={feishuStatus?.hasAppSecret ? "留空则保留当前已存 Secret" : "粘贴 App Secret"}
-                        value={fsAppSecret}
-                        onChange={(e) => setFsAppSecret(e.target.value)}
-                      />
+                      <div style={{ display: "flex", gap: 4 }}>
+                        <input
+                          type={fsShowSecret ? "text" : "password"}
+                          className="input-token font-mono-code"
+                          style={{ flex: 1 }}
+                          placeholder={feishuStatus?.hasAppSecret ? "留空则保留当前已存 Secret" : "粘贴 App Secret"}
+                          value={fsAppSecret}
+                          onChange={(e) => setFsAppSecret(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ padding: "5px 8px" }}
+                          onClick={() => setFsShowSecret((v) => !v)}
+                          title={fsShowSecret ? "隐藏 App Secret" : "明文预览 App Secret"}
+                        >
+                          {fsShowSecret ? <EyeOff size={13} /> : <Eye size={13} />}
+                        </button>
+                      </div>
                     </div>
                   </div>
 
@@ -1298,6 +1515,27 @@ export const SettingsModal: React.FC<Props> = ({
                     通过 WebDAV 同步 Pepin + Workbench 完整 SQLite 状态快照（含 VACUUM 零锁快照、Pull 前自动备份与完整性校验），大附件由 iCloud / 坚果云 / OneDrive 网盘直接承接。
                   </div>
                 </div>
+
+                {localSandbox?.sandboxMode && (
+                  <div
+                    style={{
+                      padding: "9px 12px",
+                      borderRadius: 8,
+                      background: "var(--c-warning-light)",
+                      border: "1px solid var(--c-warning)",
+                      color: "var(--c-warning)",
+                      fontSize: 12,
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 7,
+                    }}
+                  >
+                    <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                    <span>
+                      当前处于<strong>沙盒隔离模式</strong>：WebDAV 同步与网盘映射仅作用于沙盒目录，不会影响真实工作台库或生产网盘映射。
+                    </span>
+                  </div>
+                )}
 
                 {/* Preset Servers */}
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -1479,77 +1717,104 @@ export const SettingsModal: React.FC<Props> = ({
                     <div style={{ fontSize: 12, color: "var(--c-text-secondary)" }}>暂无已挂载卷宗目录，请在案卷库挂载后配置。</div>
                   ) : (
                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                      {wdRoots.map((rt) => (
-                        <div
-                          key={rt.id}
-                          style={{
-                            padding: "8px 10px",
-                            borderRadius: 8,
-                            border: "1px solid var(--c-border-light)",
-                            background: "var(--c-bg-page)",
-                            display: "grid",
-                            gridTemplateColumns: "minmax(120px, 1.1fr) 120px 110px auto",
-                            gap: 6,
-                            alignItems: "center",
-                          }}
-                        >
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontSize: 12, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                              {rt.label}
-                            </div>
-                            <div className="font-mono-code" style={{ fontSize: 10.5, color: "var(--c-text-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={rt.rootPath}>
-                              {rt.rootPath}
-                            </div>
-                          </div>
-                          <input
-                            className="input-token font-mono-code"
-                            style={{ fontSize: 11 }}
-                            placeholder="syncKey 如 team-ip"
-                            defaultValue={rt.syncKey || ""}
-                            id={`wd-key-${rt.id}`}
-                          />
-                          <select
-                            className="input-token"
-                            style={{ fontSize: 11 }}
-                            defaultValue={rt.cloudProvider || ""}
-                            id={`wd-prov-${rt.id}`}
-                          >
-                            <option value="">本地磁盘</option>
-                            <option value="icloud">iCloud 云盘</option>
-                            <option value="nutstore">坚果云</option>
-                            <option value="onedrive">OneDrive</option>
-                            <option value="baidupan">百度网盘</option>
-                            <option value="synology">群晖 Drive</option>
-                          </select>
-                          <button
-                            type="button"
-                            className="btn-secondary"
-                            style={{ fontSize: 11, padding: "4px 8px" }}
-                            disabled={wdBusy !== null}
-                            onClick={async () => {
-                              const keyEl = document.getElementById(`wd-key-${rt.id}`) as HTMLInputElement | null;
-                              const provEl = document.getElementById(`wd-prov-${rt.id}`) as HTMLSelectElement | null;
-                              const syncKeyVal = keyEl?.value.trim() || "";
-                              const provVal = provEl?.value.trim() || "";
-                              setWdBusy("root");
-                              try {
-                                const updatedRoot = await api.dossierConfigureCloudRoot(rt.id, syncKeyVal, provVal);
-                                setWdRoots((prev) => prev.map((x) => (x.id === rt.id ? updatedRoot : x)));
-                                if (syncKeyVal) {
-                                  setWdMappings((prev) => ({ ...prev, [syncKeyVal]: updatedRoot.rootPath }));
-                                }
-                                onTriggerSeal("网盘同步键已绑定", `${updatedRoot.label} · ${syncKeyVal || "本地"}`, "gold");
-                              } catch (e) {
-                                setWdError(String(e));
-                              } finally {
-                                setWdBusy(null);
-                              }
+                      {wdRoots.map((rt) => {
+                        const draft = wdRootDrafts[rt.id] ?? {
+                          syncKey: rt.syncKey || "",
+                          cloudProvider: rt.cloudProvider || "",
+                        };
+                        return (
+                          <div
+                            key={rt.id}
+                            style={{
+                              padding: "8px 10px",
+                              borderRadius: 8,
+                              border: "1px solid var(--c-border-light)",
+                              background: "var(--c-bg-page)",
+                              display: "grid",
+                              gridTemplateColumns: "minmax(120px, 1.1fr) 120px 128px auto",
+                              gap: 6,
+                              alignItems: "center",
                             }}
                           >
-                            绑定
-                          </button>
-                        </div>
-                      ))}
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontSize: 12, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {rt.label}
+                              </div>
+                              <div className="font-mono-code" style={{ fontSize: 10.5, color: "var(--c-text-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }} title={rt.rootPath}>
+                                {rt.rootPath}
+                              </div>
+                            </div>
+                            <input
+                              className="input-token font-mono-code"
+                              style={{ fontSize: 11 }}
+                              placeholder="syncKey 如 team-ip"
+                              value={draft.syncKey}
+                              onChange={(e) =>
+                                setWdRootDrafts((prev) => ({
+                                  ...prev,
+                                  [rt.id]: { ...draft, syncKey: e.target.value },
+                                }))
+                              }
+                            />
+                            <CustomSelect
+                              compact
+                              width="100%"
+                              value={draft.cloudProvider}
+                              onChange={(val) =>
+                                setWdRootDrafts((prev) => ({
+                                  ...prev,
+                                  [rt.id]: { ...draft, cloudProvider: val },
+                                }))
+                              }
+                              options={[
+                                { value: "", label: "本地磁盘" },
+                                { value: "icloud", label: "iCloud 云盘" },
+                                { value: "nutstore", label: "坚果云" },
+                                { value: "onedrive", label: "OneDrive" },
+                                { value: "baidupan", label: "百度网盘" },
+                                { value: "synology", label: "群晖 Drive" },
+                              ]}
+                            />
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              style={{ fontSize: 11, padding: "4px 8px" }}
+                              disabled={wdBusy !== null}
+                              onClick={async () => {
+                                const syncKeyVal = draft.syncKey.trim();
+                                const provVal = draft.cloudProvider.trim();
+                                setWdBusy("root");
+                                setWdError(null);
+                                try {
+                                  const updatedRoot = await api.dossierConfigureCloudRoot(
+                                    rt.id,
+                                    syncKeyVal,
+                                    provVal
+                                  );
+                                  setWdRoots((prev) => prev.map((x) => (x.id === rt.id ? updatedRoot : x)));
+                                  setWdRootDrafts((prev) => ({
+                                    ...prev,
+                                    [rt.id]: {
+                                      syncKey: updatedRoot.syncKey || "",
+                                      cloudProvider: updatedRoot.cloudProvider || "",
+                                    },
+                                  }));
+                                  if (syncKeyVal) {
+                                    setWdMappings((prev) => ({ ...prev, [syncKeyVal]: updatedRoot.rootPath }));
+                                  }
+                                  onTriggerSeal("网盘同步键已绑定", `${updatedRoot.label} · ${syncKeyVal || "本地"}`, "gold");
+                                } catch (e) {
+                                  setWdError(String(e));
+                                } finally {
+                                  setWdBusy(null);
+                                }
+                              }}
+                            >
+                              绑定
+                            </button>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
 
@@ -1578,9 +1843,13 @@ export const SettingsModal: React.FC<Props> = ({
                             className="btn-secondary"
                             style={{ fontSize: 11 }}
                             onClick={async () => {
-                              const picked = await api.pickLocalPaths(true, false);
-                              if (picked[0]) {
-                                setWdMappings((prev) => ({ ...prev, [cr.syncKey]: picked[0] }));
+                              try {
+                                const picked = await api.pickLocalPaths(true, false);
+                                if (picked[0]) {
+                                  setWdMappings((prev) => ({ ...prev, [cr.syncKey]: picked[0] }));
+                                }
+                              } catch (e) {
+                                setWdError(`选择本地映射目录失败：${String(e)}`);
                               }
                             }}
                           >
@@ -1616,8 +1885,12 @@ export const SettingsModal: React.FC<Props> = ({
                         type="button"
                         className="btn-secondary"
                         onClick={async () => {
-                          const picked = await api.pickLocalPaths(true, false);
-                          if (picked[0]) setRules({ ...rules, archiveRoot: picked[0] });
+                          try {
+                            const picked = await api.pickLocalPaths(true, false);
+                            if (picked[0]) setRules({ ...rules, archiveRoot: picked[0] });
+                          } catch (e) {
+                            onTriggerSeal("选择归档根目录失败", String(e), "oxblood");
+                          }
                         }}
                       >
                         选择目录
@@ -1664,6 +1937,8 @@ export const SettingsModal: React.FC<Props> = ({
                           const saved = await api.pocketSaveRules(rules);
                           setRules(saved);
                           onTriggerSeal("大口袋归档公式已更新", saved.archiveRoot, "gold");
+                        } catch (e) {
+                          onTriggerSeal("保存归档公式失败", String(e), "oxblood");
                         } finally {
                           setSavingRules(false);
                         }
@@ -1732,13 +2007,17 @@ export const SettingsModal: React.FC<Props> = ({
                         style={{ padding: 4 }}
                         title="恢复内置剧本"
                         onClick={async () => {
-                          const list = await api.resetPlaybooks();
-                          setPlaybooks(list);
-                          if (list[0]) {
-                            setSelectedPbId(list[0].id);
-                            setPbDraft(JSON.parse(JSON.stringify(list[0])) as LegalPlaybook);
+                          try {
+                            const list = await api.resetPlaybooks();
+                            setPlaybooks(list);
+                            if (list[0]) {
+                              setSelectedPbId(list[0].id);
+                              setPbDraft(JSON.parse(JSON.stringify(list[0])) as LegalPlaybook);
+                            }
+                            onTriggerSeal("已恢复内置法律剧本库", "~/.casy-next/legal_playbooks.json", "gold");
+                          } catch (e) {
+                            onTriggerSeal("恢复内置剧本失败", String(e), "oxblood");
                           }
-                          onTriggerSeal("已恢复内置法律剧本库", "~/.casy-next/legal_playbooks.json", "gold");
                         }}
                       >
                         <RotateCcw size={12} />
@@ -1786,11 +2065,19 @@ export const SettingsModal: React.FC<Props> = ({
                             className="btn-ghost"
                             style={{ color: "var(--c-danger)", fontSize: 11.5 }}
                             onClick={async () => {
-                              const list = await api.deletePlaybook(pbDraft.id);
-                              setPlaybooks(list);
-                              if (list[0]) {
-                                setSelectedPbId(list[0].id);
-                                setPbDraft(JSON.parse(JSON.stringify(list[0])) as LegalPlaybook);
+                              try {
+                                const list = await api.deletePlaybook(pbDraft.id);
+                                setPlaybooks(list);
+                                if (list[0]) {
+                                  setSelectedPbId(list[0].id);
+                                  setPbDraft(JSON.parse(JSON.stringify(list[0])) as LegalPlaybook);
+                                } else {
+                                  setSelectedPbId("");
+                                  setPbDraft(null);
+                                }
+                                onTriggerSeal("剧本已删除", pbDraft.name, "gold");
+                              } catch (e) {
+                                onTriggerSeal("删除剧本失败", String(e), "oxblood");
                               }
                             }}
                           >
@@ -1807,6 +2094,8 @@ export const SettingsModal: React.FC<Props> = ({
                                 const list = await api.upsertPlaybook(pbDraft);
                                 setPlaybooks(list);
                                 onTriggerSeal("剧本规则已保存", pbDraft.name, "gold");
+                              } catch (e) {
+                                onTriggerSeal("保存剧本失败", String(e), "oxblood");
                               } finally {
                                 setPbSaving(false);
                               }
@@ -1843,6 +2132,38 @@ export const SettingsModal: React.FC<Props> = ({
                         onChange={(e) => setPbDraft({ ...pbDraft, legalBasis: e.target.value })}
                         placeholder="法律依据"
                       />
+                      <div style={{ display: "flex", gap: 14, flexWrap: "wrap", padding: "4px 2px", fontSize: 12 }}>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+                          <input
+                            type="checkbox"
+                            checked={pbDraft.requiresServiceGate}
+                            onChange={(e) =>
+                              setPbDraft({ ...pbDraft, requiresServiceGate: e.target.checked })
+                            }
+                          />
+                          <span>需先核对送达日 (requiresServiceGate)</span>
+                        </label>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+                          <input
+                            type="checkbox"
+                            checked={pbDraft.allowForeignExtension}
+                            onChange={(e) =>
+                              setPbDraft({ ...pbDraft, allowForeignExtension: e.target.checked })
+                            }
+                          />
+                          <span>涉外无住所顺延 (allowForeignExtension)</span>
+                        </label>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+                          <input
+                            type="checkbox"
+                            checked={pbDraft.allowPostalGrace}
+                            onChange={(e) =>
+                              setPbDraft({ ...pbDraft, allowPostalGrace: e.target.checked })
+                            }
+                          />
+                          <span>邮路 15 日推定送达 (allowPostalGrace)</span>
+                        </label>
+                      </div>
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 4 }}>
                         <span style={{ fontSize: 11.5, fontWeight: 700, color: "var(--c-text-secondary)" }}>
                           剧本推演步骤（共 {pbDraft.steps.length} 步，可增删改序）
@@ -2000,6 +2321,34 @@ export const SettingsModal: React.FC<Props> = ({
                                   placeholder="承办角色"
                                 />
                               </div>
+                              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, alignItems: "center", paddingLeft: 28 }}>
+                                <CustomSelect
+                                  compact
+                                  width="100%"
+                                  value={step.statutoryRuleId ?? ""}
+                                  onChange={(v) =>
+                                    updateStep({ statutoryRuleId: v || null })
+                                  }
+                                  options={[
+                                    { value: "", label: "不绑定法定顺延规则" },
+                                    ...deadlineRules.map((r) => ({ value: r.id, label: r.label })),
+                                  ]}
+                                />
+                                <input
+                                  className="input-token"
+                                  style={{ fontSize: 11.5, padding: "3px 6px" }}
+                                  value={(step.dedupKeywords || []).join(", ")}
+                                  onChange={(e) =>
+                                    updateStep({
+                                      dedupKeywords: e.target.value
+                                        .split(",")
+                                        .map((x) => x.trim())
+                                        .filter(Boolean),
+                                    })
+                                  }
+                                  placeholder="去重关键词（逗号分隔）"
+                                />
+                              </div>
                             </div>
                           );
                         })}
@@ -2013,31 +2362,489 @@ export const SettingsModal: React.FC<Props> = ({
             {/* 4. DadaDuck 12368 */}
             {tab === "dadaduck" && (
               <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-                <h3 style={{ margin: 0, fontSize: 15 }}>12368 电子送达静默引擎（小达鸭后台守护）</h3>
-                <div className="ui-panel-subtle" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
-                  <div style={{ fontSize: 12.5, lineHeight: 1.7 }}>
-                    只需把法院/最高院电子送达短信直接粘贴到工作台<strong>万能输入栏</strong>，Casy 会在后台自动完成最高法
-                    <code style={{ margin: "0 4px" }}>zxfw</code> 与湖北移动微法院静默下载、PDF/OFD 校验；遇到身份验证自动尝试已配置主办律师手机号/证件尾号，下载完毕后弹出小达鸭送达彩蛋并一键转入大口袋归档。
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                  <div>
+                    <h3 style={{ margin: 0, fontSize: 15 }}>12368 电子送达静默引擎（小达鸭后台守护）</h3>
+                    <div style={{ fontSize: 12, color: "var(--c-text-secondary)", marginTop: 2 }}>
+                      粘贴送达短信至万能输入栏自动排队；此处可实时管控队列、重试失败项、配置归档命名模板或运行离线演示。
+                    </div>
                   </div>
-                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ fontSize: 11.5 }}
+                    onClick={refreshDadaDuckState}
+                    disabled={duckBusy}
+                    title="刷新小达鸭队列与设置"
+                  >
+                    <RefreshCw size={13} /> 刷新状态
+                  </button>
+                </div>
+
+                <div className="ui-panel-subtle" style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, fontSize: 12 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <strong>
+                        队列状态：
+                        {duckSnapshot?.isRunning
+                          ? duckSnapshot.isPaused
+                            ? "已暂停"
+                            : "运行中"
+                          : "空闲"}
+                      </strong>
+                      <span className="font-mono-code" style={{ color: "var(--c-text-secondary)" }}>
+                        共 {duckSnapshot?.totalCount ?? 0} 项 · 完成 {duckSnapshot?.completedCount ?? 0} · 失败 {duckSnapshot?.failedCount ?? 0} · 待核验 {duckSnapshot?.needsIdentityCount ?? 0}
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        style={{ fontSize: 11.5, padding: "4px 9px" }}
+                        onClick={onOpenDuckProfiles}
+                      >
+                        <UserCheck size={13} /> 主办律师尾号预设
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ fontSize: 11.5, padding: "4px 9px" }}
+                        onClick={() => void api.dadaduckOpenOutputDir().catch((e) => setDuckError(String(e)))}
+                      >
+                        <FolderOpen size={13} /> 打开下载目录
+                      </button>
+                    </div>
+                  </div>
+
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {!duckSnapshot?.isRunning ? (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ fontSize: 11.5 }}
+                        disabled={duckBusy || (duckSnapshot?.pendingCount ?? 0) === 0}
+                        onClick={async () => {
+                          setDuckBusy(true);
+                          setDuckError(null);
+                          try {
+                            await api.dadaduckStartQueue();
+                            refreshDadaDuckState();
+                          } catch (e) {
+                            setDuckError(String(e));
+                          } finally {
+                            setDuckBusy(false);
+                          }
+                        }}
+                      >
+                        <Play size={12} /> 启动队列
+                      </button>
+                    ) : duckSnapshot.isPaused ? (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ fontSize: 11.5 }}
+                        disabled={duckBusy}
+                        onClick={async () => {
+                          setDuckBusy(true);
+                          setDuckError(null);
+                          try {
+                            await api.dadaduckResumeQueue();
+                            refreshDadaDuckState();
+                          } catch (e) {
+                            setDuckError(String(e));
+                          } finally {
+                            setDuckBusy(false);
+                          }
+                        }}
+                      >
+                        <Play size={12} /> 继续队列
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ fontSize: 11.5 }}
+                        disabled={duckBusy}
+                        onClick={async () => {
+                          setDuckBusy(true);
+                          setDuckError(null);
+                          try {
+                            await api.dadaduckPauseQueue();
+                            refreshDadaDuckState();
+                          } catch (e) {
+                            setDuckError(String(e));
+                          } finally {
+                            setDuckBusy(false);
+                          }
+                        }}
+                      >
+                        <Pause size={12} /> 暂停
+                      </button>
+                    )}
                     <button
                       type="button"
-                      className="btn-primary"
-                      onClick={() => {
-                        onOpenDuckProfiles();
+                      className="btn-secondary"
+                      style={{ fontSize: 11.5, color: "var(--c-danger)" }}
+                      disabled={duckBusy || !duckSnapshot?.isRunning}
+                      onClick={async () => {
+                        setDuckBusy(true);
+                        setDuckError(null);
+                        try {
+                          await api.dadaduckCancelQueue();
+                          refreshDadaDuckState();
+                        } catch (e) {
+                          setDuckError(String(e));
+                        } finally {
+                          setDuckBusy(false);
+                        }
                       }}
                     >
-                      <UserCheck size={14} /> 管理主办律师尾号预设
+                      <Square size={12} /> 取消队列
                     </button>
                     <button
                       type="button"
                       className="btn-secondary"
-                      onClick={() => void api.dadaduckOpenOutputDir().catch(() => {})}
+                      style={{ fontSize: 11.5 }}
+                      disabled={duckBusy || (duckSnapshot?.failedCount ?? 0) === 0}
+                      onClick={async () => {
+                        setDuckBusy(true);
+                        setDuckError(null);
+                        try {
+                          await api.dadaduckRetryFailed();
+                          refreshDadaDuckState();
+                          onTriggerSeal("已重新排队失败项", "小达鸭正在后台重试", "gold");
+                        } catch (e) {
+                          setDuckError(String(e));
+                        } finally {
+                          setDuckBusy(false);
+                        }
+                      }}
                     >
-                      <FolderOpen size={14} /> 打开 12368 默认下载目录
+                      <RotateCcw size={12} /> 重试失败项
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ fontSize: 11.5 }}
+                      disabled={duckBusy || (duckSnapshot?.items.length ?? 0) === 0}
+                      onClick={async () => {
+                        setDuckBusy(true);
+                        setDuckError(null);
+                        try {
+                          await api.dadaduckClearFinished();
+                          refreshDadaDuckState();
+                        } catch (e) {
+                          setDuckError(String(e));
+                        } finally {
+                          setDuckBusy(false);
+                        }
+                      }}
+                    >
+                      <Trash2 size={12} /> 清理已结束
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ fontSize: 11.5 }}
+                      disabled={duckBusy}
+                      onClick={async () => {
+                        setDuckBusy(true);
+                        setDuckError(null);
+                        try {
+                          const doc = await api.dadaduckArchiveDemoDocument();
+                          refreshDadaDuckState();
+                          onTriggerSeal("离线演示送达文书已归档", doc.fileName || doc.savedPath, "gold");
+                        } catch (e) {
+                          setDuckError(String(e));
+                        } finally {
+                          setDuckBusy(false);
+                        }
+                      }}
+                    >
+                      <FlaskConical size={12} /> 离线演示归档
                     </button>
                   </div>
+
+                  {duckError && (
+                    <div style={{ padding: "7px 10px", borderRadius: 7, background: "var(--c-danger-light)", color: "var(--c-danger)", fontSize: 12 }}>
+                      {duckError}
+                    </div>
+                  )}
+
+                  {/* Live Queue Items */}
+                  {duckSnapshot && duckSnapshot.items.length > 0 ? (
+                    <div className="dadaduck-scope" style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 260, overflowY: "auto" }}>
+                      {duckSnapshot.items.map((item, idx) => (
+                        <QueueItemCard
+                          key={item.id}
+                          item={item}
+                          index={idx}
+                          isMobile={false}
+                          supportsEmbeddedFallback={duckSupportsFallback}
+                          activeFallbackTaskId={duckFallbackSession?.taskId ?? null}
+                          isEditingCase={duckEditingCaseId === item.id}
+                          editingCaseValue={duckEditingCaseValue}
+                          onStartEditCase={(taskId, cur) => {
+                            setDuckEditingCaseId(taskId);
+                            setDuckEditingCaseValue(cur);
+                          }}
+                          onChangeEditCase={setDuckEditingCaseValue}
+                          onSaveEditCase={async (taskId) => {
+                            try {
+                              await api.dadaduckUpdateItemCaseNumber(taskId, duckEditingCaseValue.trim() || null);
+                              setDuckEditingCaseId(null);
+                              refreshDadaDuckState();
+                            } catch (e) {
+                              setDuckError(String(e));
+                            }
+                          }}
+                          onCancelEditCase={() => setDuckEditingCaseId(null)}
+                          expandedDocs={duckExpandedDocs}
+                          onToggleExpandDoc={(key) =>
+                            setDuckExpandedDocs((prev) => ({ ...prev, [key]: !prev[key] }))
+                          }
+                          docActionErrors={{}}
+                          confirmDeleteKey={duckConfirmDeleteKey}
+                          onSetConfirmDeleteKey={setDuckConfirmDeleteKey}
+                          onCopySmsCode={async (code) => {
+                            try {
+                              await navigator.clipboard.writeText(code);
+                              onTriggerSeal("已复制短信提取码", code, "gold");
+                            } catch (e) {
+                              setDuckError(String(e));
+                            }
+                          }}
+                          onOpenVerify={() => {
+                            onTriggerSeal("请在弹出的身份核验卡片输入尾号", "若已关闭弹窗可先点预设补充律师尾号", "gold");
+                            onOpenDuckProfiles();
+                          }}
+                          onOpenFallback={(taskId) =>
+                            void api.dadaduckOpenFallbackBrowser(taskId).catch((e) => setDuckError(String(e)))
+                          }
+                          onImportLocalDocs={async (taskId) => {
+                            try {
+                              const picked = await api.pickLocalPaths(false, true);
+                              if (picked.length > 0) {
+                                const res = await api.dadaduckImportTaskDocuments(taskId, picked);
+                                refreshDadaDuckState();
+                                onTriggerSeal("已导入本地文书", `成功 ${res.imported} 份`, "gold");
+                              }
+                            } catch (e) {
+                              setDuckError(String(e));
+                            }
+                          }}
+                          onOpenBrowser={(url) =>
+                            void api.dadaduckOpenExternalUrl(url).catch((e) => setDuckError(String(e)))
+                          }
+                          onRequestSigning={() => {
+                            if (item.url) {
+                              void api.dadaduckOpenExternalUrl(item.url).catch((e) => setDuckError(String(e)));
+                            }
+                          }}
+                          onRemoveItem={async (taskId) => {
+                            try {
+                              await api.dadaduckRemoveQueueItem(taskId);
+                              refreshDadaDuckState();
+                            } catch (e) {
+                              setDuckError(String(e));
+                            }
+                          }}
+                          onOpenDoc={(taskId, docIdx, reveal) =>
+                            void api.dadaduckOpenDownload(taskId, docIdx, reveal).catch((e) => setDuckError(String(e)))
+                          }
+                          onShareDoc={() => {}}
+                          onRetrySaveDoc={async (taskId, docIdx) => {
+                            try {
+                              await api.dadaduckRetrySaveDocument(taskId, docIdx);
+                              refreshDadaDuckState();
+                            } catch (e) {
+                              setDuckError(String(e));
+                            }
+                          }}
+                          onConfirmDeleteDocFile={async (taskId, docIdx) => {
+                            try {
+                              await api.dadaduckRemoveDownloadedFile(taskId, docIdx);
+                              setDuckConfirmDeleteKey(null);
+                              refreshDadaDuckState();
+                            } catch (e) {
+                              setDuckError(String(e));
+                            }
+                          }}
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: 12, color: "var(--c-text-secondary)", padding: "6px 2px" }}>
+                      当前 12368 队列为空。可粘贴法院短信至万能输入栏，或点击上方「离线演示归档」测试流程。
+                    </div>
+                  )}
                 </div>
+
+                {/* Inline Archive Naming & Storage Settings */}
+                {duckSettingsDraft && (
+                  <div className="ui-panel-subtle" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
+                    <div style={{ fontWeight: 700, fontSize: 13 }}>12368 送达文书归档命名与目录设置</div>
+                    <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                      <input
+                        className="input-token font-mono-code"
+                        style={{ flex: 1, fontSize: 12 }}
+                        value={duckSettingsDraft.outputDir}
+                        onChange={(e) =>
+                          setDuckSettingsDraft({ ...duckSettingsDraft, outputDir: e.target.value })
+                        }
+                        placeholder="默认保存目录"
+                      />
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={async () => {
+                          try {
+                            const picked = await api.pickLocalPaths(true, false);
+                            if (picked[0]) {
+                              setDuckSettingsDraft({ ...duckSettingsDraft, outputDir: picked[0] });
+                            }
+                          } catch (e) {
+                            setDuckError(String(e));
+                          }
+                        }}
+                      >
+                        <FolderOpen size={13} /> 选择目录
+                      </button>
+                    </div>
+
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
+                      <div>
+                        <div style={{ fontSize: 11, color: "var(--c-text-secondary)", marginBottom: 4 }}>目录归类</div>
+                        <CustomSelect
+                          compact
+                          width="100%"
+                          value={duckSettingsDraft.subdirMode}
+                          onChange={(val) =>
+                            setDuckSettingsDraft({
+                              ...duckSettingsDraft,
+                              subdirMode: val as DadaSubdirMode,
+                              createCaseSubdir: val !== "none",
+                            })
+                          }
+                          options={SUBDIR_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+                        />
+                      </div>
+                      <div>
+                        <div style={{ fontSize: 11, color: "var(--c-text-secondary)", marginBottom: 4 }}>命名格式</div>
+                        <CustomSelect
+                          compact
+                          width="100%"
+                          value={duckSettingsDraft.renameTemplate}
+                          onChange={(val) =>
+                            setDuckSettingsDraft({
+                              ...duckSettingsDraft,
+                              renameTemplate: val as DadaRenameTemplate,
+                            })
+                          }
+                          options={RENAME_PRESETS.map((p) => ({ value: p.value, label: p.label }))}
+                        />
+                      </div>
+                      <div>
+                        <div style={{ fontSize: 11, color: "var(--c-text-secondary)", marginBottom: 4 }}>统一送达签收回执</div>
+                        <CustomSelect
+                          compact
+                          width="100%"
+                          value={duckSettingsDraft.receiptPreference}
+                          onChange={(val) =>
+                            setDuckSettingsDraft({
+                              ...duckSettingsDraft,
+                              receiptPreference: val as DadaReceiptPreference,
+                            })
+                          }
+                          options={[
+                            { value: "ask", label: "下载前询问" },
+                            { value: "download_only", label: "仅下载" },
+                            { value: "submit", label: "自动提交回执" },
+                          ]}
+                        />
+                      </div>
+                    </div>
+
+                    {duckSettingsDraft.renameTemplate === "custom" && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                        <input
+                          className="input-token font-mono-code"
+                          style={{ fontSize: 12 }}
+                          value={duckSettingsDraft.customTemplate}
+                          placeholder="{case_no}_{title}_{date}"
+                          onChange={(e) =>
+                            setDuckSettingsDraft({ ...duckSettingsDraft, customTemplate: e.target.value })
+                          }
+                        />
+                        <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                          {PLACEHOLDER_TOKENS.map((t) => (
+                            <button
+                              key={t.token}
+                              type="button"
+                              className="pill-btn"
+                              style={{ fontSize: 10.5, padding: "2px 6px" }}
+                              onClick={() =>
+                                setDuckSettingsDraft({
+                                  ...duckSettingsDraft,
+                                  customTemplate: `${duckSettingsDraft.customTemplate}${
+                                    duckSettingsDraft.customTemplate &&
+                                    !duckSettingsDraft.customTemplate.endsWith("_")
+                                      ? "_"
+                                      : ""
+                                  }${t.token}`,
+                                })
+                              }
+                            >
+                              {t.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                      {duckSettingsDraft.renameTemplate !== "index_title" ? (
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
+                          <input
+                            type="checkbox"
+                            checked={duckSettingsDraft.prefixIndex}
+                            onChange={(e) =>
+                              setDuckSettingsDraft({ ...duckSettingsDraft, prefixIndex: e.target.checked })
+                            }
+                          />
+                          多份文书自动加两位序号前缀（01_、02_）
+                        </label>
+                      ) : (
+                        <span />
+                      )}
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        style={{ fontSize: 12 }}
+                        disabled={duckBusy}
+                        onClick={async () => {
+                          setDuckBusy(true);
+                          setDuckError(null);
+                          try {
+                            const updated = await api.dadaduckUpdateSettings(duckSettingsDraft);
+                            setDuckSettingsDraft(updated);
+                            onTriggerSeal("12368 归档设置已保存", updated.outputDir, "gold");
+                          } catch (e) {
+                            setDuckError(String(e));
+                          } finally {
+                            setDuckBusy(false);
+                          }
+                        }}
+                      >
+                        <Check size={13} /> 保存 12368 归档设置
+                      </button>
+                    </div>
+
+                    <div className="font-mono-code" style={{ fontSize: 11, color: "var(--c-text-secondary)", background: "var(--c-bg-page)", padding: "6px 9px", borderRadius: 6, border: "1px solid var(--c-border-light)", wordBreak: "break-all" }}>
+                      路径预览：{duckArchivePreview || buildFilenamePreview(duckSettingsDraft)}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -2063,13 +2870,19 @@ export const SettingsModal: React.FC<Props> = ({
                     />
                     <input
                       type="number"
+                      min={1}
                       className="input-token"
                       placeholder="天数"
                       value={customAmount}
                       onChange={(e) => setCustomAmount(e.target.value)}
                     />
                   </div>
-                  {deadlineRes && (
+                  {customAmountError && (
+                    <div style={{ fontSize: 11.5, color: "var(--c-danger)", display: "flex", alignItems: "center", gap: 5 }}>
+                      <AlertTriangle size={12} /> {customAmountError}
+                    </div>
+                  )}
+                  {deadlineRes && !customAmountError && (
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
                       <div>
                         <div style={{ fontSize: 13 }}>
@@ -2096,19 +2909,23 @@ export const SettingsModal: React.FC<Props> = ({
                             className="btn-primary"
                             style={{ fontSize: 12 }}
                             onClick={async () => {
-                              const title = deadlineRes.ruleLabel.split("｜")[1] || deadlineRes.ruleLabel;
-                              await api.createNode({
-                                matterCode: targetMatter,
-                                title,
-                                nodeKind: deadlineRes.defaultNodeKind,
-                                dateCertainty: "正式日期",
-                                dueDate: deadlineRes.finalDueDate,
-                                sourceRef: deadlineRes.basis.slice(0, 60),
-                                status: "未开始",
-                                reviewStatus: "✅ 已核对",
-                              });
-                              onMutated();
-                              onTriggerSeal("已写入法定排期节点", `${targetMatter} · ${deadlineRes.finalDueDate}`, "gold");
+                              try {
+                                const title = deadlineRes.ruleLabel.split("｜")[1] || deadlineRes.ruleLabel;
+                                await api.createNode({
+                                  matterCode: targetMatter,
+                                  title,
+                                  nodeKind: deadlineRes.defaultNodeKind,
+                                  dateCertainty: "正式日期",
+                                  dueDate: deadlineRes.finalDueDate,
+                                  sourceRef: deadlineRes.basis.slice(0, 60),
+                                  status: "未开始",
+                                  reviewStatus: "✅ 已核对",
+                                });
+                                onMutated();
+                                onTriggerSeal("已写入法定排期节点", `${targetMatter} · ${deadlineRes.finalDueDate}`, "gold");
+                              } catch (e) {
+                                onTriggerSeal("写入排期节点失败", String(e), "oxblood");
+                              }
                             }}
                           >
                             <Plus size={12} /> 建入排期
@@ -2120,27 +2937,157 @@ export const SettingsModal: React.FC<Props> = ({
                 </div>
 
                 <div className="ui-panel-subtle" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 8 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <div style={{ fontWeight: 700, fontSize: 13.5, display: "flex", alignItems: "center", gap: 6 }}>
                       <Mail size={14} style={{ color: "var(--c-primary)" }} />
-                      Maiia 邮件巡检 ({mailOnline ? "在线" : "本地只读"})
+                      Maiia 邮件巡检 ({mailOnline ? "在线" : "离线/本地只读"})
                     </div>
-                    <button type="button" className="btn-secondary" style={{ fontSize: 11.5 }} onClick={() => void loadMail()}>
-                      <RefreshCw size={12} /> {loadingMail ? "刷新中…" : "拉取近期往来邮件"}
-                    </button>
+                    <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                      <input
+                        className="input-token"
+                        style={{ width: 170, fontSize: 11.5, padding: "4px 8px" }}
+                        placeholder="搜索主题/发件人/案号…"
+                        value={mailQuery}
+                        onChange={(e) => setMailQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (isImeComposing(e)) return;
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void handleSearchMail();
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ fontSize: 11.5 }}
+                        disabled={loadingMail}
+                        onClick={() => void handleSearchMail()}
+                      >
+                        <Search size={12} /> 搜索
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ fontSize: 11.5 }}
+                        disabled={loadingMail}
+                        onClick={() => {
+                          setMailQuery("");
+                          void loadMail();
+                        }}
+                      >
+                        <RefreshCw size={12} /> {loadingMail ? "刷新中…" : "拉取近期往来邮件"}
+                      </button>
+                    </div>
                   </div>
+                  {mailError && (
+                    <div
+                      style={{
+                        padding: "7px 10px",
+                        borderRadius: 7,
+                        background: "var(--c-danger-light)",
+                        color: "var(--c-danger)",
+                        fontSize: 12,
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                      }}
+                    >
+                      <AlertTriangle size={13} /> <span>{mailError}</span>
+                    </div>
+                  )}
                   {mails.length === 0 ? (
                     <div style={{ fontSize: 12, color: "var(--c-text-secondary)" }}>暂无读取的本地 Maiia 邮件摘要</div>
                   ) : (
-                    <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 190, overflowY: "auto" }}>
-                      {mails.slice(0, 8).map((m, i) => (
-                        <div key={`${m.folder_path || i}`} style={{ padding: "6px 8px", borderBottom: "1px solid var(--c-border-light)", fontSize: 12 }}>
-                          <div style={{ fontWeight: 600 }}>{m.subject || "(无主题)"}</div>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 4, maxHeight: 190, overflowY: "auto" }}>
+                      {mails.slice(0, 12).map((m, i) => (
+                        <button
+                          key={`${m.folder_path || i}`}
+                          type="button"
+                          onClick={() => void handleReadMail(m.folder_path)}
+                          style={{
+                            textAlign: "left",
+                            padding: "7px 9px",
+                            border: 0,
+                            borderBottom: "1px solid var(--c-border-light)",
+                            borderRadius: 6,
+                            background:
+                              selectedMailDetail && selectedMailDetail.folder_path === m.folder_path
+                                ? "var(--c-bg-selected)"
+                                : "transparent",
+                            cursor: m.folder_path ? "pointer" : "default",
+                            fontSize: 12,
+                          }}
+                        >
+                          <div style={{ fontWeight: 600, color: "var(--c-text-heading)" }}>{m.subject || "(无主题)"}</div>
                           <div style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>
                             {m.sender} · {m.date} {m.case_tag ? `· [${m.case_tag}]` : ""}
                           </div>
-                        </div>
+                          {m.snippet && (
+                            <div style={{ fontSize: 11, color: "var(--c-text-muted)", marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {m.snippet}
+                            </div>
+                          )}
+                        </button>
                       ))}
+                    </div>
+                  )}
+                  {(readingMail || selectedMailDetail) && (
+                    <div
+                      style={{
+                        marginTop: 4,
+                        padding: 10,
+                        borderRadius: 8,
+                        background: "var(--c-bg-card)",
+                        border: "1px solid var(--c-border)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 6,
+                      }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                        <strong style={{ fontSize: 12.5 }}>
+                          {readingMail
+                            ? "正在读取邮件正文…"
+                            : String(selectedMailDetail?.subject || "(无主题)")}
+                        </strong>
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{ padding: 2 }}
+                          onClick={() => setSelectedMailDetail(null)}
+                        >
+                          <X size={13} />
+                        </button>
+                      </div>
+                      {!readingMail && selectedMailDetail && (
+                        <>
+                          <div style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>
+                            {String(selectedMailDetail.sender || "")} · {String(selectedMailDetail.date || "")}
+                            {selectedMailDetail.case_tag ? ` · [${String(selectedMailDetail.case_tag)}]` : ""}
+                          </div>
+                          <pre
+                            style={{
+                              margin: 0,
+                              whiteSpace: "pre-wrap",
+                              wordBreak: "break-word",
+                              fontSize: 12,
+                              lineHeight: 1.55,
+                              maxHeight: 180,
+                              overflowY: "auto",
+                              fontFamily: "inherit",
+                            }}
+                          >
+                            {String(
+                              selectedMailDetail.body ||
+                                selectedMailDetail.text ||
+                                selectedMailDetail.content ||
+                                selectedMailDetail.snippet ||
+                                JSON.stringify(selectedMailDetail, null, 2)
+                            )}
+                          </pre>
+                        </>
+                      )}
                     </div>
                   )}
                 </div>

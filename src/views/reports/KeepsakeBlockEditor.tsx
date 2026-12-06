@@ -37,6 +37,21 @@ const FIXED_BLOCKS = [
   { id: "colophon", label: "底部典藏跋文与条码" },
 ];
 
+export const KEEPSAKE_LEGAL_NOTE_PRESETS: Array<{ label: string; title: string; subtitle: string; body: string }> = [
+  {
+    label: "+ 保密与对外口径声明",
+    title: "保密与对外口径声明",
+    subtitle: "CONFIDENTIALITY NOTICE",
+    body: "本手账所涉案件进度与策略备忘仅供团队内部复盘参考，对外发送客户或第三方前请切换为脱敏对外口径。",
+  },
+  {
+    label: "+ 法定期间核对提示",
+    title: "法定期间核对提示",
+    subtitle: "STATUTORY DEADLINE CHECK",
+    body: "标示 [待核对] 或涉及跨年节假日、邮路送达的法定期限，请于今日收工前复核原件与官方送达回证。",
+  },
+];
+
 export const KeepsakeBlockEditor: React.FC<Props> = ({
   payload,
   onChangePayload,
@@ -115,14 +130,14 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
     });
   };
 
-  const addCustomBlock = () => {
+  const addCustomBlock = (preset?: { title: string; subtitle?: string; body: string }) => {
     onChangeCustomBlocks([
       ...customBlocks,
       {
-        id: `kb-${Date.now().toString(36)}`,
-        title: "今日特别提醒与备忘",
-        subtitle: "CUSTOM NOTE",
-        body: "在这里写入想要留存到典藏手账的额外随笔或项目备忘…",
+        id: `kb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+        title: preset?.title ?? "今日特别提醒与备忘",
+        subtitle: preset?.subtitle ?? "CUSTOM NOTE",
+        body: preset?.body ?? "在这里写入想要留存到典藏手账的额外随笔或项目备忘…",
       },
     ]);
   };
@@ -477,10 +492,24 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
           type="button"
           className="btn-secondary"
           style={{ fontSize: 11.5, justifyContent: "center" }}
-          onClick={addCustomBlock}
+          onClick={() => addCustomBlock()}
         >
           <Plus size={12} /> 插入自定义手账板块
         </button>
+        <div style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }}>
+          <span style={{ fontSize: 10.5, color: "var(--c-text-secondary)" }}>快捷法律提示：</span>
+          {KEEPSAKE_LEGAL_NOTE_PRESETS.map((preset) => (
+            <button
+              key={preset.title}
+              type="button"
+              className="pill-btn"
+              style={{ fontSize: 10.5, padding: "2px 7px" }}
+              onClick={() => addCustomBlock(preset)}
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
       </div>
     </div>
   );

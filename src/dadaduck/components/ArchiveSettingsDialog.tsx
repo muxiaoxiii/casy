@@ -1,4 +1,5 @@
 import { FolderOpen, X } from "lucide-react";
+import { CustomSelect } from "../../components/ui/Primitives";
 import { Dialog } from "../Dialog";
 import type { AppSettings, ReceiptPreference, RenameTemplate, SubdirMode } from "../types";
 import {
@@ -102,46 +103,38 @@ export function ArchiveSettingsDialog({
           )}
         </div>
 
-        <label className="field-inline">
+        <div className="field-inline">
           <span>目录归类</span>
-          <select
-            className="select-input"
+          <CustomSelect
+            width="100%"
+            disabled={busy}
             value={draft.subdirMode}
-            onChange={(e) =>
+            onChange={(val) =>
               onChangeDraft({
                 ...draft,
-                subdirMode: e.target.value as SubdirMode,
-                createCaseSubdir: e.target.value !== "none",
+                subdirMode: val as SubdirMode,
+                createCaseSubdir: val !== "none",
               })
             }
-          >
-            {SUBDIR_OPTIONS.map((opt) => (
-              <option key={opt.value} value={opt.value}>
-                {opt.label}
-              </option>
-            ))}
-          </select>
-        </label>
+            options={SUBDIR_OPTIONS.map((opt) => ({ value: opt.value, label: opt.label }))}
+          />
+        </div>
 
-        <label className="field-inline">
+        <div className="field-inline">
           <span>命名格式</span>
-          <select
-            className="select-input"
+          <CustomSelect
+            width="100%"
+            disabled={busy}
             value={draft.renameTemplate}
-            onChange={(e) =>
+            onChange={(val) =>
               onChangeDraft({
                 ...draft,
-                renameTemplate: e.target.value as RenameTemplate,
+                renameTemplate: val as RenameTemplate,
               })
             }
-          >
-            {RENAME_PRESETS.map((preset) => (
-              <option key={preset.value} value={preset.value}>
-                {preset.label}
-              </option>
-            ))}
-          </select>
-        </label>
+            options={RENAME_PRESETS.map((preset) => ({ value: preset.value, label: preset.label }))}
+          />
+        </div>
 
         {draft.renameTemplate === "custom" && (
           <div className="custom-template-box">
@@ -198,19 +191,23 @@ export function ArchiveSettingsDialog({
         )}
 
         <div>
-          <label className="input-label" htmlFor="receipt-preference">全国统一送达的签收回执</label>
-          <select
-            id="receipt-preference"
-            value={draft.receiptPreference}
+          <div className="input-label">全国统一送达的签收回执</div>
+          <CustomSelect
+            width="100%"
             disabled={busy}
-            onChange={(event) => onChangeDraft({
-              ...draft, receiptPreference: event.currentTarget.value as ReceiptPreference,
-            })}
-          >
-            <option value="ask">下载前询问（默认）</option>
-            <option value="download_only">仅下载</option>
-            <option value="submit">自动提交回执后下载</option>
-          </select>
+            value={draft.receiptPreference}
+            onChange={(val) =>
+              onChangeDraft({
+                ...draft,
+                receiptPreference: val as ReceiptPreference,
+              })
+            }
+            options={[
+              { value: "ask", label: "下载前询问（默认）" },
+              { value: "download_only", label: "仅下载" },
+              { value: "submit", label: "自动提交回执后下载" },
+            ]}
+          />
           <p className="hint-text">提交回执会向法院确认签收。</p>
         </div>
 

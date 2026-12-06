@@ -1,5 +1,6 @@
 import React from "react";
 import { CheckCircle2, ExternalLink, Globe, Search } from "lucide-react";
+import { CustomSelect } from "../../components/ui/Primitives";
 import { Dialog } from "../Dialog";
 import type { AppSettings, LawyerProfile, QueueItem } from "../types";
 
@@ -97,20 +98,22 @@ export function VerifyIdentityDialog({
           </div>
         )}
 
-        <label className="field-inline">
+        <div className="field-inline">
           <span>核验方式</span>
-          <select
-            className="select-input"
+          <CustomSelect
+            width="100%"
+            disabled={verifySubmitting}
             value={verifyMethod}
-            onChange={(e) => {
-              onMethodChange(e.target.value as "sjhm" | "zjhm");
+            onChange={(val) => {
+              onMethodChange(val as "sjhm" | "zjhm");
               onTailChange("");
             }}
-          >
-            <option value="sjhm">手机号后四位</option>
-            <option value="zjhm">证件号后四位</option>
-          </select>
-        </label>
+            options={[
+              { value: "sjhm", label: "手机号后四位" },
+              { value: "zjhm", label: "证件号后四位" },
+            ]}
+          />
+        </div>
 
         <input
           className="text-input"

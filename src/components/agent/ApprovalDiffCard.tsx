@@ -6,6 +6,7 @@ interface Props {
   approval: ApprovalRequestEvent;
   onApprove: () => void;
   onReject: () => void;
+  busy?: boolean;
   onOpenMatter?: (matterCode: string) => void;
   onInspectNode?: (nodeCode: string) => void;
 }
@@ -74,6 +75,7 @@ export const ApprovalDiffCard: React.FC<Props> = ({
   approval: apr,
   onApprove,
   onReject,
+  busy = false,
   onOpenMatter,
   onInspectNode,
 }) => {
@@ -83,6 +85,16 @@ export const ApprovalDiffCard: React.FC<Props> = ({
     apr.toolName === "pepin_add_nodes_batch" && Array.isArray((apr.args as { items?: unknown }).items)
       ? ((apr.args as { items: Array<Record<string, unknown>> }).items ?? [])
       : null;
+
+  const isDoneNodes = apr.toolName === "pepin_done_nodes";
+  const isDeleteNodes = apr.toolName === "pepin_delete_nodes";
+  const isFeishuSync = apr.toolName.startsWith("feishu_sync");
+
+  const targetNodeCodes = Array.isArray((apr.args as { node_codes?: unknown }).node_codes)
+    ? ((apr.args as { node_codes: unknown[] }).node_codes ?? []).map((x) => String(x))
+    : Array.isArray((apr.args as { nodeCodes?: unknown }).nodeCodes)
+    ? ((apr.args as { nodeCodes: unknown[] }).nodeCodes ?? []).map((x) => String(x))
+    : [];
 
   const beforeObj =
     apr.beforeSnapshot && typeof apr.beforeSnapshot === "object"
@@ -196,6 +208,83 @@ export const ApprovalDiffCard: React.FC<Props> = ({
             </tbody>
           </table>
         </div>
+      ) : (isDoneNodes || isDeleteNodes) && targetNodeCodes.length > 0 ? (
+        <div style={{ background: "var(--c-bg-card)", borderRadius: 7, padding: "8px 10px", marginBottom: 8, display: "flex", flexDirection: "column", gap: 6 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <span style={{ fontSize: 11.5, fontWeight: 700, color: isDeleteNodes ? "var(--c-danger)" : "var(--c-success)" }}>
+              {isDeleteNodes ? `拟删除排期节点 (${targetNodeCodes.length} 项)` : `拟办结排期节点 (${targetNodeCodes.length} 项)`}
+            </span>
+            {Object.prototype.hasOwnProperty.call(afterObj, "sync_feishu") && (
+              <span className="dl-chip" style={{ fontSize: 10.5 }}>
+                飞书同步：{afterObj.sync_feishu ? "是" : "否"}
+              </span>
+            )}
+          </div>
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+            {targetNodeCodes.map((code) =>
+              onInspectNode ? (
+                <button
+                  key={code}
+                  type="button"
+                  className={isDeleteNodes ? "dl-chip dl-chip--r1 font-mono-code" : "dl-chip dl-chip--r4 font-mono-code"}
+                  style={{ border: 0, cursor: "pointer", padding: "2px 7px", fontSize: 11 }}
+                  onClick={() => onInspectNode(code)}
+                >
+                  {code}
+                </button>
+              ) : (
+                <span
+                  key={code}
+                  className={isDeleteNodes ? "dl-chip dl-chip--r1 font-mono-code" : "dl-chip dl-chip--r4 font-mono-code"}
+                  style={{ padding: "2px 7px", fontSize: 11 }}
+                >
+                  {code}
+                </span>
+              )
+            )}
+          </div>
+          {typeof afterObj.note === "string" && afterObj.note.trim() && (
+            <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)", borderTop: "1px solid var(--c-border-light)", paddingTop: 5 }}>
+              <strong>办结备注：</strong>{afterObj.note}
+            </div>
+          )}
+          {isDeleteNodes && (
+            <div style={{ fontSize: 11, color: "var(--c-danger)" }}>
+              删除后节点将从台账与日程中移除，请确认节点编码无误。
+            </div>
+          )}
+        </div>
+      ) : isFeishuSync ? (
+        <div style={{ background: "var(--c-bg-card)", borderRadius: 7, padding: "8px 10px", marginBottom: 8, display: "flex", flexDirection: "column", gap: 6 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+            <span className="dl-chip dl-chip--r2" style={{ fontSize: 11, fontWeight: 700 }}>
+              {apr.toolName.includes("push")
+                ? "方向：本地台账 → 推送飞书"
+                : apr.toolName.includes("pull")
+                ? "方向：飞书多维表 → 拉取本地"
+                : "飞书多维表同步操作"}
+            </span>
+            <span className="font-mono-code" style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>
+              {apr.toolName}
+            </span>
+          </div>
+          {diffKeys.length > 0 && (
+            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 11.5 }}>
+              <tbody>
+                {diffKeys.map((key) => (
+                  <tr key={key} style={{ borderBottom: "1px solid var(--c-border-light)" }}>
+                    <td style={{ padding: "4px 6px", fontWeight: 600, color: "var(--c-text-secondary)", width: 100, whiteSpace: "nowrap" }}>
+                      {labelForKey(key)}
+                    </td>
+                    <td style={{ padding: "4px 6px", fontWeight: 500, wordBreak: "break-word" }}>
+                      {renderEntityValue(key, afterObj[key])}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
       ) : (
         <div style={{ background: "var(--c-bg-card)", borderRadius: 7, padding: "6px 8px", marginBottom: 8 }}>
           <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 11.5 }}>
@@ -285,14 +374,16 @@ export const ApprovalDiffCard: React.FC<Props> = ({
         <button
           type="button"
           className="btn-primary"
+          disabled={busy}
           onClick={onApprove}
           style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", gap: 5 }}
         >
-          <CheckCircle2 size={14} /> 同意执行
+          <CheckCircle2 size={14} /> {busy ? "提交中..." : "同意执行"}
         </button>
         <button
           type="button"
           className="btn-secondary"
+          disabled={busy}
           onClick={onReject}
           style={{ flex: 1, color: "var(--c-danger)", display: "flex", alignItems: "center", justifyContent: "center", gap: 5 }}
         >

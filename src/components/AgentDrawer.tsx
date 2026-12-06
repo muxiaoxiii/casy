@@ -4,12 +4,16 @@ import {
   AtSign,
   Bot,
   Brain,
+  Check,
   ChevronDown,
   ChevronUp,
+  Copy,
   ListOrdered,
   Minimize2,
   Maximize2,
+  Pencil,
   Plus,
+  RotateCcw,
   Send,
   Settings,
   Slash,
@@ -26,6 +30,7 @@ import { useAnimatedPresence } from "../lib/motion";
 import { isNodeClosed } from "../lib/nodeSemantics";
 import type { ReportsOpenPreset } from "../views/TodayView";
 import { ApprovalDiffCard } from "./agent/ApprovalDiffCard";
+import { wrapPopoverIndex } from "./agent/copilotHelpers";
 import { RichMarkdown } from "./agent/RichMarkdown";
 import type { TaskCreatePreset } from "./TaskCreateModal";
 import { CustomSelect } from "./ui/Primitives";
@@ -128,7 +133,7 @@ export const AgentDrawer: React.FC<Props> = ({
   const [sessions, setSessions] = useState<AgentSessionMeta[]>([]);
   const [activeSessionId, setActiveSessionId] = useState<string>("");
   const [messages, setMessages] = useState<SessionMessage[]>([]);
-  const [model, setModel] = useState<string>("mimo-v2.6-pro");
+  const [model, setModel] = useState<string>("");
   const [aiStatus, setAiStatus] = useState<AiConfigStatus | null>(null);
   const [input, setInput] = useState<string>("");
   const [running, setRunning] = useState<boolean>(false);
@@ -140,21 +145,28 @@ export const AgentDrawer: React.FC<Props> = ({
   const [liveTools, setLiveTools] = useState<LiveToolChip[]>([]);
   const [expandedToolIds, setExpandedToolIds] = useState<Record<string, boolean>>({});
   const [approvals, setApprovals] = useState<ApprovalRequestEvent[]>([]);
+  const [resolvingApprovalIds, setResolvingApprovalIds] = useState<Record<string, boolean>>({});
+  const [resolvingAllApprovals, setResolvingAllApprovals] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState<string>("");
+  const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const [userScrolledUp, setUserScrolledUp] = useState(false);
   const [attachedRefs, setAttachedRefs] = useState<AttachedRef[]>([]);
   const [mentionOpen, setMentionOpen] = useState(false);
   const [mentionQuery, setMentionQuery] = useState("");
+  const [mentionIndex, setMentionIndex] = useState(0);
   const [slashOpen, setSlashOpen] = useState(false);
   const [slashQuery, setSlashQuery] = useState("");
+  const [slashIndex, setSlashIndex] = useState(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const stickToBottomRef = useRef(true);
   const activeSessionRef = useRef<string>("");
   const { shouldRender, state } = useAnimatedPresence(open, 200);
 
-  useOverlayEscape(open && !mentionOpen && !slashOpen, onClose);
+  useOverlayEscape(open && !mentionOpen && !slashOpen && !renamingSessionId, onClose);
 
   const matterCodeSet = useMemo(() => new Set(matters.map((m) => m.matterCode)), [matters]);
   const nodeCodeSet = useMemo(() => new Set(nodes.map((n) => n.nodeCode)), [nodes]);
@@ -174,6 +186,35 @@ export const AgentDrawer: React.FC<Props> = ({
     return { matterHits, nodeHits, docHits };
   }, [mentionQuery, matters, nodes, dossierEntries]);
 
+  const flatMentionRefs = useMemo<AttachedRef[]>(() => {
+    const items: AttachedRef[] = [];
+    for (const m of mentionCandidates.matterHits) {
+      items.push({
+        kind: "matter",
+        id: m.matterCode,
+        label: `案件 ${m.matterCode}`,
+        contextLine: `案件 ${m.matterCode}（${m.title}，健康度：${m.healthStatus}）`,
+      });
+    }
+    for (const n of mentionCandidates.nodeHits) {
+      items.push({
+        kind: "node",
+        id: n.nodeCode,
+        label: `节点 ${n.nodeCode}`,
+        contextLine: `节点 ${n.nodeCode} [${n.matterCode}]：${n.title}（截止：${n.dueDate || "待定"}，状态：${n.status}）`,
+      });
+    }
+    for (const d of mentionCandidates.docHits) {
+      items.push({
+        kind: "doc",
+        id: String(d.id),
+        label: `卷宗 ${d.originalName.slice(0, 14)}`,
+        contextLine: `卷宗文件 #${d.id} [${d.matterCode || "未归案"}]：${d.originalName}（路径：${d.fullPath}）`,
+      });
+    }
+    return items;
+  }, [mentionCandidates]);
+
   const filteredSlashSkills = useMemo(() => {
     const q = slashQuery.trim().toLowerCase();
     if (!q) return SLASH_SKILLS;
@@ -183,43 +224,79 @@ export const AgentDrawer: React.FC<Props> = ({
   }, [slashQuery]);
 
   useEffect(() => {
+    setMentionIndex(0);
+  }, [mentionOpen, mentionQuery]);
+
+  useEffect(() => {
+    setSlashIndex(0);
+  }, [slashOpen, slashQuery]);
+
+  useEffect(() => {
     activeSessionRef.current = activeSessionId;
   }, [activeSessionId]);
 
-  const refreshSessionsAndLoad = async (preferId?: string) => {
+  const resolveModelForStatus = (candidateModel: string | undefined, st: AiConfigStatus | null) => {
+    const allowed = st?.availableModels ?? [];
+    if (candidateModel) {
+      if (allowed.length === 0 || allowed.includes(candidateModel)) {
+        return candidateModel;
+      }
+      return st?.defaultModel || allowed[0] || candidateModel;
+    }
+    return st?.defaultModel || allowed[0] || "mimo-v2.6-pro";
+  };
+
+  const refreshSessionsAndLoad = async (preferId?: string, statusOverride?: AiConfigStatus | null) => {
+    const effectiveStatus = statusOverride !== undefined ? statusOverride : aiStatus;
     const list = await api.agentListSessions();
     if (list.length === 0) {
-      const created = await api.agentCreateSession("今日法务协作", model);
+      const initialModel = resolveModelForStatus(model || undefined, effectiveStatus);
+      const created = await api.agentCreateSession("今日法务协作", initialModel);
       activeSessionRef.current = created.id;
       setSessions([created]);
       setActiveSessionId(created.id);
       setMessages([]);
       setApprovals([]);
+      setQueuedItems([]);
+      setModel(resolveModelForStatus(created.model, effectiveStatus));
       return created.id;
     }
     setSessions(list);
     const chosen = preferId && list.some((s) => s.id === preferId) ? preferId : list[0].id;
     activeSessionRef.current = chosen;
     setActiveSessionId(chosen);
-    const [loaded, pending] = await Promise.all([
+    const [loaded, pending, queueList] = await Promise.all([
       api.agentLoadSession(chosen),
       api.agentListApprovals(chosen).catch(() => [] as ApprovalRequestEvent[]),
+      api.agentManageQueue(chosen, "list").catch(() => [] as AgentQueueItem[]),
     ]);
     setMessages(loaded.messages);
     setApprovals(pending);
-    if (loaded.meta.model) {
-      const allowed = aiStatus?.availableModels ?? [];
-      if (allowed.length === 0 || allowed.includes(loaded.meta.model)) {
-        setModel(loaded.meta.model);
-      } else {
-        setModel(aiStatus?.defaultModel || allowed[0]);
-      }
-    }
+    setQueuedItems(queueList);
+    setModel(resolveModelForStatus(loaded.meta.model, effectiveStatus));
     return chosen;
   };
 
   useEffect(() => {
-    refreshSessionsAndLoad();
+    let cancelled = false;
+    (async () => {
+      try {
+        const st = await api.aiGetConfigStatus().catch(() => null);
+        if (cancelled) return;
+        if (st) {
+          setAiStatus(st);
+          setModel((prev) => resolveModelForStatus(prev || undefined, st));
+        }
+        await refreshSessionsAndLoad(undefined, st);
+      } catch (e) {
+        if (!cancelled) {
+          setErrorMsg(String(e));
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
@@ -516,6 +593,15 @@ export const AgentDrawer: React.FC<Props> = ({
     }
   }, [open, pendingPrompt, running]);
 
+  const lastUserMessage = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i].role === "user" && messages[i].content.trim()) {
+        return messages[i].content;
+      }
+    }
+    return null;
+  }, [messages]);
+
   const handleSelectSession = async (id: string) => {
     if (running) return;
     activeSessionRef.current = id;
@@ -523,48 +609,138 @@ export const AgentDrawer: React.FC<Props> = ({
     setErrorMsg(null);
     setLiveTools([]);
     setStreamingText("");
+    setStreamingReasoning("");
+    setQueuedItems([]);
     setConfirmDeleteId(null);
-    const [loaded, pending] = await Promise.all([
-      api.agentLoadSession(id),
-      api.agentListApprovals(id).catch(() => [] as ApprovalRequestEvent[]),
-    ]);
-    setMessages(loaded.messages);
-    setApprovals(pending);
-    if (loaded.meta.model) {
-      const allowed = aiStatus?.availableModels ?? [];
-      if (allowed.length === 0 || allowed.includes(loaded.meta.model)) {
-        setModel(loaded.meta.model);
-      } else {
-        setModel(aiStatus?.defaultModel || allowed[0]);
-      }
+    setRenamingSessionId(null);
+    try {
+      const [loaded, pending, queueList] = await Promise.all([
+        api.agentLoadSession(id),
+        api.agentListApprovals(id).catch(() => [] as ApprovalRequestEvent[]),
+        api.agentManageQueue(id, "list").catch(() => [] as AgentQueueItem[]),
+      ]);
+      setMessages(loaded.messages);
+      setApprovals(pending);
+      setQueuedItems(queueList);
+      setModel(resolveModelForStatus(loaded.meta.model, aiStatus));
+    } catch (e) {
+      setErrorMsg(`切换会话失败：${String(e)}`);
     }
   };
 
   const handleNewSession = async () => {
     if (running) return;
-    const created = await api.agentCreateSession("新法务协作对话", model);
-    activeSessionRef.current = created.id;
-    await refreshSessionsAndLoad(created.id);
-    setApprovals([]);
     setErrorMsg(null);
+    try {
+      const targetModel = resolveModelForStatus(model || undefined, aiStatus);
+      const created = await api.agentCreateSession("新法务协作对话", targetModel);
+      activeSessionRef.current = created.id;
+      await refreshSessionsAndLoad(created.id);
+      setApprovals([]);
+      setQueuedItems([]);
+      setStreamingReasoning("");
+      setLiveTools([]);
+    } catch (e) {
+      setErrorMsg(`新建会话失败：${String(e)}`);
+    }
   };
 
   const handleDeleteSession = async (id: string) => {
     if (running) return;
     setConfirmDeleteId(null);
-    await api.agentDeleteSession(id);
-    await refreshSessionsAndLoad();
+    setErrorMsg(null);
+    try {
+      await api.agentDeleteSession(id);
+      await refreshSessionsAndLoad();
+    } catch (e) {
+      setErrorMsg(`删除会话失败：${String(e)}`);
+    }
   };
 
   const handleCompact = async () => {
     if (running || !activeSessionId) return;
-    const compacted = await api.agentCompactSession(activeSessionId);
-    setMessages(compacted.messages);
+    setErrorMsg(null);
+    try {
+      const compacted = await api.agentCompactSession(activeSessionId);
+      setMessages(compacted.messages);
+    } catch (e) {
+      setErrorMsg(`压缩上下文失败：${String(e)}`);
+    }
+  };
+
+  const startRenameSession = () => {
+    if (running || !activeSessionId) return;
+    const current = sessions.find((s) => s.id === activeSessionId);
+    setRenamingSessionId(activeSessionId);
+    setRenameDraft(current?.title ?? "");
+  };
+
+  const commitRenameSession = async () => {
+    const sid = renamingSessionId;
+    if (!sid) return;
+    const trimmed = renameDraft.trim();
+    if (!trimmed) {
+      setRenamingSessionId(null);
+      return;
+    }
+    setErrorMsg(null);
+    try {
+      const updated = await api.agentRenameSession(sid, trimmed);
+      setSessions((prev) => prev.map((s) => (s.id === sid ? updated : s)));
+      setRenamingSessionId(null);
+    } catch (e) {
+      setErrorMsg(`重命名会话失败：${String(e)}`);
+    }
   };
 
   const handleApprovalDecision = async (approvalId: string, approved: boolean) => {
-    setApprovals((prev) => prev.filter((a) => a.approvalId !== approvalId));
-    await api.agentResolveApproval(approvalId, approved);
+    if (resolvingApprovalIds[approvalId]) return;
+    setErrorMsg(null);
+    setResolvingApprovalIds((prev) => ({ ...prev, [approvalId]: true }));
+    try {
+      await api.agentResolveApproval(approvalId, approved);
+      setApprovals((prev) => prev.filter((a) => a.approvalId !== approvalId));
+    } catch (e) {
+      setErrorMsg(`提交审批决定失败：${String(e)}`);
+    } finally {
+      setResolvingApprovalIds((prev) => {
+        const next = { ...prev };
+        delete next[approvalId];
+        return next;
+      });
+    }
+  };
+
+  const handleResolveAllApprovals = async (approved: boolean) => {
+    if (resolvingAllApprovals || approvals.length === 0) return;
+    setErrorMsg(null);
+    setResolvingAllApprovals(true);
+    try {
+      await api.agentResolveAllApprovals(activeSessionId || undefined, approved);
+      setApprovals([]);
+    } catch (e) {
+      setErrorMsg(`批量审批失败：${String(e)}`);
+    } finally {
+      setResolvingAllApprovals(false);
+    }
+  };
+
+  const handleCopyMessage = async (msgId: string, content: string) => {
+    try {
+      await navigator.clipboard.writeText(content);
+      setCopiedMsgId(msgId);
+      window.setTimeout(() => {
+        setCopiedMsgId((cur) => (cur === msgId ? null : cur));
+      }, 1500);
+    } catch (e) {
+      setErrorMsg(`复制回复失败：${String(e)}`);
+    }
+  };
+
+  const handleRetryLastTurn = () => {
+    if (running || !lastUserMessage) return;
+    setErrorMsg(null);
+    void sendText(lastUserMessage, undefined, "steer");
   };
 
   if (!shouldRender) return null;
@@ -692,15 +868,73 @@ export const AgentDrawer: React.FC<Props> = ({
           gap: 6,
         }}
       >
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <CustomSelect
-            compact
-            width="100%"
-            value={activeSessionId}
-            onChange={handleSelectSession}
-            options={sessions.map((s) => ({ value: s.id, label: `${s.title} (${s.messageCount})` }))}
-          />
-        </div>
+        {renamingSessionId === activeSessionId ? (
+          <div style={{ flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: 4 }}>
+            <input
+              autoFocus
+              className="input-token"
+              style={{ flex: 1, minWidth: 0, padding: "4px 8px", fontSize: 12 }}
+              value={renameDraft}
+              onChange={(e) => setRenameDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (isImeComposing(e)) return;
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  void commitRenameSession();
+                } else if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setRenamingSessionId(null);
+                }
+              }}
+              placeholder="输入会话标题…"
+            />
+            <button
+              type="button"
+              className="btn-primary"
+              style={{ padding: "4px 7px", fontSize: 11 }}
+              onClick={() => void commitRenameSession()}
+              title="保存会话标题"
+            >
+              <Check size={12} />
+            </button>
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ padding: "4px 6px", fontSize: 11 }}
+              onClick={() => setRenamingSessionId(null)}
+              title="取消重命名"
+            >
+              <X size={12} />
+            </button>
+          </div>
+        ) : (
+          <>
+            <div
+              style={{ flex: 1, minWidth: 0 }}
+              onDoubleClick={startRenameSession}
+              title="双击或点击右侧铅笔按钮重命名当前会话"
+            >
+              <CustomSelect
+                compact
+                width="100%"
+                value={activeSessionId}
+                onChange={handleSelectSession}
+                options={sessions.map((s) => ({ value: s.id, label: `${s.title} (${s.messageCount})` }))}
+              />
+            </div>
+            <button
+              type="button"
+              className="btn-secondary"
+              style={{ padding: "4px 7px", fontSize: 11.5 }}
+              onClick={startRenameSession}
+              disabled={running || !activeSessionId}
+              title="重命名当前会话"
+            >
+              <Pencil size={12} />
+            </button>
+          </>
+        )}
         <button
           type="button"
           className="btn-secondary"
@@ -943,6 +1177,41 @@ export const AgentDrawer: React.FC<Props> = ({
                         ⚡ 已于此停顿并接收插队引导
                       </div>
                     )}
+                    {(m.content.trim().length > 0 || (isLastVisible && (m.interrupted || Boolean(errorMsg)) && lastUserMessage)) && (
+                      <div
+                        style={{
+                          marginTop: 7,
+                          display: "flex",
+                          justifyContent: "flex-end",
+                          alignItems: "center",
+                          gap: 6,
+                        }}
+                      >
+                        {isLastVisible && (m.interrupted || Boolean(errorMsg)) && lastUserMessage && !running && (
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            style={{ fontSize: 11, padding: "2px 7px", color: "var(--c-warning)" }}
+                            onClick={handleRetryLastTurn}
+                            title="重新发送上一条提问"
+                          >
+                            <RotateCcw size={11} /> 重试
+                          </button>
+                        )}
+                        {m.content.trim().length > 0 && (
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            style={{ fontSize: 11, padding: "2px 7px", color: copiedMsgId === m.id ? "var(--c-success)" : "var(--c-text-secondary)" }}
+                            onClick={() => void handleCopyMessage(m.id, m.content)}
+                            title="复制本条 Markdown 回复"
+                          >
+                            {copiedMsgId === m.id ? <Check size={11} /> : <Copy size={11} />}
+                            {copiedMsgId === m.id ? "已复制" : "复制回复"}
+                          </button>
+                        )}
+                      </div>
+                    )}
                     {showRecoveryButton && (
                       <div
                         style={{
@@ -1029,22 +1298,18 @@ export const AgentDrawer: React.FC<Props> = ({
               <button
                 type="button"
                 className="btn-primary"
+                disabled={resolvingAllApprovals}
                 style={{ fontSize: 11.5, padding: "4px 9px" }}
-                onClick={async () => {
-                  setApprovals([]);
-                  await api.agentResolveAllApprovals(activeSessionId || undefined, true);
-                }}
+                onClick={() => void handleResolveAllApprovals(true)}
               >
-                ✓ 一键批准全部
+                {resolvingAllApprovals ? "处理中..." : "✓ 一键批准全部"}
               </button>
               <button
                 type="button"
                 className="btn-secondary"
+                disabled={resolvingAllApprovals}
                 style={{ fontSize: 11.5, padding: "4px 9px", color: "var(--c-danger)" }}
-                onClick={async () => {
-                  setApprovals([]);
-                  await api.agentResolveAllApprovals(activeSessionId || undefined, false);
-                }}
+                onClick={() => void handleResolveAllApprovals(false)}
               >
                 全部拒绝
               </button>
@@ -1057,8 +1322,9 @@ export const AgentDrawer: React.FC<Props> = ({
           <ApprovalDiffCard
             key={apr.approvalId}
             approval={apr}
-            onApprove={() => handleApprovalDecision(apr.approvalId, true)}
-            onReject={() => handleApprovalDecision(apr.approvalId, false)}
+            busy={Boolean(resolvingApprovalIds[apr.approvalId]) || resolvingAllApprovals}
+            onApprove={() => void handleApprovalDecision(apr.approvalId, true)}
+            onReject={() => void handleApprovalDecision(apr.approvalId, false)}
             onOpenMatter={onOpenMatter}
             onInspectNode={onInspectNode}
           />
@@ -1135,16 +1401,29 @@ export const AgentDrawer: React.FC<Props> = ({
               <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
               <span>{errorMsg}</span>
             </div>
-            {onOpenAiSettings && (
-              <button
-                type="button"
-                className="btn-secondary"
-                style={{ padding: "2px 8px", fontSize: 11, flexShrink: 0 }}
-                onClick={onOpenAiSettings}
-              >
-                配置 AI
-              </button>
-            )}
+            <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+              {lastUserMessage && !running && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ padding: "2px 8px", fontSize: 11, display: "inline-flex", alignItems: "center", gap: 3 }}
+                  onClick={handleRetryLastTurn}
+                  title="重新发送上一条提问"
+                >
+                  <RotateCcw size={11} /> 重试
+                </button>
+              )}
+              {onOpenAiSettings && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ padding: "2px 8px", fontSize: 11 }}
+                  onClick={onOpenAiSettings}
+                >
+                  配置 AI
+                </button>
+              )}
+            </div>
           </div>
         )}
       </div>
@@ -1213,7 +1492,7 @@ export const AgentDrawer: React.FC<Props> = ({
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 }}>
               <span style={{ fontSize: 11, fontWeight: 700, color: "var(--c-primary)" }}>
-                @ 引用案件 / 排期节点 / 案卷材料
+                @ 引用案件 / 排期节点 / 案卷材料（↑↓选择 · Enter/Tab插入）
               </span>
               <input
                 className="input-token"
@@ -1221,6 +1500,26 @@ export const AgentDrawer: React.FC<Props> = ({
                 placeholder="筛选编码或文件名…"
                 value={mentionQuery}
                 onChange={(e) => setMentionQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (isImeComposing(e)) return;
+                  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                    if (flatMentionRefs.length > 0) {
+                      e.preventDefault();
+                      setMentionIndex((prev) =>
+                        wrapPopoverIndex(prev, e.key === "ArrowDown" ? 1 : -1, flatMentionRefs.length)
+                      );
+                    }
+                  } else if ((e.key === "Enter" || e.key === "Tab") && flatMentionRefs.length > 0) {
+                    e.preventDefault();
+                    const picked = flatMentionRefs[Math.min(mentionIndex, flatMentionRefs.length - 1)];
+                    if (picked) attachContextRef(picked);
+                  } else if (e.key === "Escape") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setMentionOpen(false);
+                    textareaRef.current?.focus();
+                  }
+                }}
               />
               <button
                 type="button"
@@ -1231,29 +1530,37 @@ export const AgentDrawer: React.FC<Props> = ({
                 <X size={12} />
               </button>
             </div>
+            {flatMentionRefs.length === 0 && (
+              <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)", padding: "4px 6px" }}>
+                未找到匹配的案件、节点或案卷
+              </div>
+            )}
             {mentionCandidates.matterHits.length > 0 && (
               <div>
                 <div style={{ fontSize: 10.5, fontWeight: 700, color: "var(--c-text-muted)", marginBottom: 3 }}>案件</div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                  {mentionCandidates.matterHits.map((m) => (
-                    <button
-                      key={m.matterCode}
-                      type="button"
-                      className="btn-ghost"
-                      style={{ justifyContent: "flex-start", fontSize: 11.5, padding: "3px 6px" }}
-                      onClick={() =>
-                        attachContextRef({
-                          kind: "matter",
-                          id: m.matterCode,
-                          label: `案件 ${m.matterCode}`,
-                          contextLine: `案件 ${m.matterCode}（${m.title}，健康度：${m.healthStatus}）`,
-                        })
-                      }
-                    >
-                      <span className="font-mono-code" style={{ color: "var(--c-primary)", fontWeight: 700 }}>{m.matterCode}</span>
-                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{m.title}</span>
-                    </button>
-                  ))}
+                  {mentionCandidates.matterHits.map((m, idx) => {
+                    const flatIdx = idx;
+                    const active = flatIdx === mentionIndex;
+                    return (
+                      <button
+                        key={m.matterCode}
+                        type="button"
+                        className="btn-ghost"
+                        style={{
+                          justifyContent: "flex-start",
+                          fontSize: 11.5,
+                          padding: "3px 6px",
+                          background: active ? "var(--c-bg-selected)" : undefined,
+                        }}
+                        onMouseEnter={() => setMentionIndex(flatIdx)}
+                        onClick={() => attachContextRef(flatMentionRefs[flatIdx])}
+                      >
+                        <span className="font-mono-code" style={{ color: "var(--c-primary)", fontWeight: 700 }}>{m.matterCode}</span>
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{m.title}</span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -1261,25 +1568,28 @@ export const AgentDrawer: React.FC<Props> = ({
               <div>
                 <div style={{ fontSize: 10.5, fontWeight: 700, color: "var(--c-text-muted)", marginBottom: 3 }}>排期节点</div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                  {mentionCandidates.nodeHits.map((n) => (
-                    <button
-                      key={n.nodeCode}
-                      type="button"
-                      className="btn-ghost"
-                      style={{ justifyContent: "flex-start", fontSize: 11.5, padding: "3px 6px" }}
-                      onClick={() =>
-                        attachContextRef({
-                          kind: "node",
-                          id: n.nodeCode,
-                          label: `节点 ${n.nodeCode}`,
-                          contextLine: `节点 ${n.nodeCode} [${n.matterCode}]：${n.title}（截止：${n.dueDate || "待定"}，状态：${n.status}）`,
-                        })
-                      }
-                    >
-                      <span className="font-mono-code" style={{ color: "var(--c-primary)", fontWeight: 700 }}>{n.nodeCode}</span>
-                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{n.title}</span>
-                    </button>
-                  ))}
+                  {mentionCandidates.nodeHits.map((n, idx) => {
+                    const flatIdx = mentionCandidates.matterHits.length + idx;
+                    const active = flatIdx === mentionIndex;
+                    return (
+                      <button
+                        key={n.nodeCode}
+                        type="button"
+                        className="btn-ghost"
+                        style={{
+                          justifyContent: "flex-start",
+                          fontSize: 11.5,
+                          padding: "3px 6px",
+                          background: active ? "var(--c-bg-selected)" : undefined,
+                        }}
+                        onMouseEnter={() => setMentionIndex(flatIdx)}
+                        onClick={() => attachContextRef(flatMentionRefs[flatIdx])}
+                      >
+                        <span className="font-mono-code" style={{ color: "var(--c-primary)", fontWeight: 700 }}>{n.nodeCode}</span>
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{n.title}</span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -1287,25 +1597,29 @@ export const AgentDrawer: React.FC<Props> = ({
               <div>
                 <div style={{ fontSize: 10.5, fontWeight: 700, color: "var(--c-text-muted)", marginBottom: 3 }}>案卷材料</div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                  {mentionCandidates.docHits.map((d) => (
-                    <button
-                      key={d.id}
-                      type="button"
-                      className="btn-ghost"
-                      style={{ justifyContent: "flex-start", fontSize: 11.5, padding: "3px 6px" }}
-                      onClick={() =>
-                        attachContextRef({
-                          kind: "doc",
-                          id: String(d.id),
-                          label: `卷宗 ${d.originalName.slice(0, 14)}`,
-                          contextLine: `卷宗文件 #${d.id} [${d.matterCode || "未归案"}]：${d.originalName}（路径：${d.fullPath}）`,
-                        })
-                      }
-                    >
-                      <span className="font-mono-code" style={{ color: "var(--c-text-secondary)" }}>#{d.id}</span>
-                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{d.originalName}</span>
-                    </button>
-                  ))}
+                  {mentionCandidates.docHits.map((d, idx) => {
+                    const flatIdx =
+                      mentionCandidates.matterHits.length + mentionCandidates.nodeHits.length + idx;
+                    const active = flatIdx === mentionIndex;
+                    return (
+                      <button
+                        key={d.id}
+                        type="button"
+                        className="btn-ghost"
+                        style={{
+                          justifyContent: "flex-start",
+                          fontSize: 11.5,
+                          padding: "3px 6px",
+                          background: active ? "var(--c-bg-selected)" : undefined,
+                        }}
+                        onMouseEnter={() => setMentionIndex(flatIdx)}
+                        onClick={() => attachContextRef(flatMentionRefs[flatIdx])}
+                      >
+                        <span className="font-mono-code" style={{ color: "var(--c-text-secondary)" }}>#{d.id}</span>
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{d.originalName}</span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
             )}
@@ -1333,7 +1647,7 @@ export const AgentDrawer: React.FC<Props> = ({
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 2 }}>
               <span style={{ fontSize: 11, fontWeight: 700, color: "var(--c-primary)" }}>
-                / 确定性快捷技能
+                / 确定性快捷技能（↑↓选择 · Enter/Tab触发）
               </span>
               <button
                 type="button"
@@ -1344,34 +1658,44 @@ export const AgentDrawer: React.FC<Props> = ({
                 <X size={12} />
               </button>
             </div>
-            {filteredSlashSkills.map((sk) => (
-              <div key={sk.cmd} style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  style={{ flex: 1, justifyContent: "flex-start", fontSize: 12, padding: "5px 8px" }}
-                  onClick={() => triggerSlashSkill(sk)}
-                >
-                  <span className="font-mono-code" style={{ color: "var(--c-primary)", fontWeight: 700, minWidth: 88, textAlign: "left" }}>
-                    {sk.title}
-                  </span>
-                  <span style={{ fontSize: 11.5, color: "var(--c-text-secondary)" }}>{sk.desc}</span>
-                </button>
-                {sk.cmd === "/生成晨晚报" && onOpenReports && (
+            {filteredSlashSkills.map((sk, idx) => {
+              const active = idx === slashIndex;
+              return (
+                <div key={sk.cmd} style={{ display: "flex", alignItems: "center", gap: 6 }}>
                   <button
                     type="button"
-                    className="btn-secondary"
-                    style={{ fontSize: 10.5, padding: "3px 7px", flexShrink: 0 }}
-                    onClick={() => {
-                      setSlashOpen(false);
-                      onOpenReports({ tab: "keepsake" });
+                    className="btn-ghost"
+                    style={{
+                      flex: 1,
+                      justifyContent: "flex-start",
+                      fontSize: 12,
+                      padding: "5px 8px",
+                      background: active ? "var(--c-bg-selected)" : undefined,
                     }}
+                    onMouseEnter={() => setSlashIndex(idx)}
+                    onClick={() => triggerSlashSkill(sk)}
                   >
-                    打开战报页
+                    <span className="font-mono-code" style={{ color: "var(--c-primary)", fontWeight: 700, minWidth: 88, textAlign: "left" }}>
+                      {sk.title}
+                    </span>
+                    <span style={{ fontSize: 11.5, color: "var(--c-text-secondary)" }}>{sk.desc}</span>
                   </button>
-                )}
-              </div>
-            ))}
+                  {sk.cmd === "/生成晨晚报" && onOpenReports && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ fontSize: 10.5, padding: "3px 7px", flexShrink: 0 }}
+                      onClick={() => {
+                        setSlashOpen(false);
+                        onOpenReports({ tab: "keepsake" });
+                      }}
+                    >
+                      打开战报页
+                    </button>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
 
@@ -1467,7 +1791,10 @@ export const AgentDrawer: React.FC<Props> = ({
                       style={{ fontSize: 10.5, padding: "1px 5px", color: "var(--c-warning)" }}
                       onClick={() => {
                         if (activeSessionId) {
-                          void api.agentManageQueue(activeSessionId, "promote_to_steer", qi.id).then(setQueuedItems);
+                          void api
+                            .agentManageQueue(activeSessionId, "promote_to_steer", qi.id)
+                            .then(setQueuedItems)
+                            .catch((err) => setErrorMsg(`队列插队失败：${String(err)}`));
                         }
                       }}
                       title="立即中断当前步骤优先执行"
@@ -1481,7 +1808,10 @@ export const AgentDrawer: React.FC<Props> = ({
                     style={{ fontSize: 10.5, padding: "1px 4px", color: "var(--c-danger)" }}
                     onClick={() => {
                       if (activeSessionId) {
-                        void api.agentManageQueue(activeSessionId, "remove", qi.id).then(setQueuedItems);
+                        void api
+                          .agentManageQueue(activeSessionId, "remove", qi.id)
+                          .then(setQueuedItems)
+                          .catch((err) => setErrorMsg(`撤回排队消息失败：${String(err)}`));
                       }
                     }}
                     title="撤回该消息"
@@ -1532,6 +1862,36 @@ export const AgentDrawer: React.FC<Props> = ({
               setSlashOpen(false);
               return;
             }
+            if (mentionOpen && flatMentionRefs.length > 0 && !e.metaKey && !e.ctrlKey && !e.altKey) {
+              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                e.preventDefault();
+                setMentionIndex((prev) =>
+                  wrapPopoverIndex(prev, e.key === "ArrowDown" ? 1 : -1, flatMentionRefs.length)
+                );
+                return;
+              }
+              if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                e.preventDefault();
+                const picked = flatMentionRefs[Math.min(mentionIndex, flatMentionRefs.length - 1)];
+                if (picked) attachContextRef(picked);
+                return;
+              }
+            }
+            if (slashOpen && filteredSlashSkills.length > 0 && !e.metaKey && !e.ctrlKey && !e.altKey) {
+              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                e.preventDefault();
+                setSlashIndex((prev) =>
+                  wrapPopoverIndex(prev, e.key === "ArrowDown" ? 1 : -1, filteredSlashSkills.length)
+                );
+                return;
+              }
+              if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                e.preventDefault();
+                const skill = filteredSlashSkills[Math.min(slashIndex, filteredSlashSkills.length - 1)];
+                if (skill) triggerSlashSkill(skill);
+                return;
+              }
+            }
             if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
               e.preventDefault();
               stickToBottomRef.current = true;
@@ -1580,7 +1940,13 @@ export const AgentDrawer: React.FC<Props> = ({
                 type="button"
                 className="btn-secondary"
                 style={{ color: "var(--c-danger)", fontSize: 12, padding: "5px 9px", display: "flex", alignItems: "center", gap: 4 }}
-                onClick={() => activeSessionId && api.agentCancelRun(activeSessionId)}
+                onClick={() => {
+                  if (activeSessionId) {
+                    void api
+                      .agentCancelRun(activeSessionId)
+                      .catch((err) => setErrorMsg(`停止运行失败：${String(err)}`));
+                  }
+                }}
               >
                 <Square size={12} /> 停止
               </button>

@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { isImeComposing } from "../../lib/keyboard";
 import {
   AlertCircle,
   Copy,
@@ -136,12 +137,15 @@ export function QueueItemCard({
             >
               <input
                 className="text-input"
+                data-inline-escape="true"
                 placeholder="如：(2026) 示73行初90001号"
                 value={editingCaseValue}
                 onChange={(e) => onChangeEditCase(e.target.value)}
                 onKeyDown={(e) => {
+                  if (isImeComposing(e)) return;
                   if (e.key === "Escape") {
                     e.preventDefault();
+                    e.stopPropagation();
                     onCancelEditCase();
                   }
                 }}

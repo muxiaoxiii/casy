@@ -37,6 +37,24 @@ export const PRO_BUILTIN_BLOCKS: BuiltinBlockMeta[] = [
   { id: "single_events", defaultTitle: "单案近期核心工作动态", hint: "单案模式展示", singleMatterOnly: true },
 ];
 
+export const PRO_LEGAL_NOTE_PRESETS: Array<{ label: string; title: string; body: string }> = [
+  {
+    label: "+ 保密与对外口径声明",
+    title: "保密与对外口径声明",
+    body: "本进展报告仅限委托方内部项目组及授权法律团队审阅。报告所涉案件策略判断、未公开检索分析及证据评估口径受律师职业保密义务约束，未经书面同意请勿向第三方或相对方转发。",
+  },
+  {
+    label: "+ 法定期间核对提示",
+    title: "法定期间核对提示",
+    body: "本报告所列法定期限已结合收文/送达日及国务院法定节假日顺延规则测算；涉及 2027 年及以后年度或邮路签收日的节点，仍以主管机关/法院正式送达回证及最终核对意见为准。",
+  },
+  {
+    label: "+ 客户决策确认提醒",
+    title: "需客户近期确认事项",
+    body: "为确保在法定或指定期限前预留充分的内部审核与递交窗口，请重点关注标示“待客户决策”或“待澄清”的节点，并于内部送审日前反馈书面确认意见。",
+  },
+];
+
 export const DEFAULT_PRO_BLOCK_ORDER = PRO_BUILTIN_BLOCKS.map((b) => b.id);
 
 interface Props {
@@ -138,15 +156,15 @@ export const ProReportBlockEditor: React.FC<Props> = ({
     onChangeBlockOrder(next);
   };
 
-  const addCustomBlock = () => {
-    const rawId = `note-${Date.now().toString(36)}`;
+  const addCustomBlock = (preset?: { title: string; body: string }) => {
+    const rawId = `note-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
     const fullKey = `custom:${rawId}`;
     onChangeCustomBlocks([
       ...customBlocks,
       {
         id: rawId,
-        title: "特别提示与下一步建议",
-        body: "请补充需要重点提醒客户或合伙人的说明内容…",
+        title: preset?.title ?? "特别提示与下一步建议",
+        body: preset?.body ?? "请补充需要重点提醒客户或合伙人的说明内容…",
       },
     ]);
     // Insert right after exec_note or toolbar if present
@@ -389,10 +407,24 @@ export const ProReportBlockEditor: React.FC<Props> = ({
             type="button"
             className="btn-secondary"
             style={{ flexShrink: 0, fontSize: 12, justifyContent: "center" }}
-            onClick={addCustomBlock}
+            onClick={() => addCustomBlock()}
           >
             <Plus size={13} /> 插入自定义说明 / 建议板块
           </button>
+          <div style={{ flexShrink: 0, display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }}>
+            <span style={{ fontSize: 10.5, color: "var(--c-text-secondary)" }}>快捷法律声明：</span>
+            {PRO_LEGAL_NOTE_PRESETS.map((preset) => (
+              <button
+                key={preset.title}
+                type="button"
+                className="pill-btn"
+                style={{ fontSize: 10.5, padding: "2px 7px" }}
+                onClick={() => addCustomBlock({ title: preset.title, body: preset.body })}
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
         </div>
       ) : (
         <div

@@ -3,6 +3,7 @@ import { BRIEFING_STYLE_MAP, COLLECTIBLE_COPY } from "../lib/briefingStyles";
 import { formatShortCaseName } from "../lib/nodeSemantics";
 import type { Matter, PersonalBriefPayload } from "../lib/types";
 import { BRIEFING_THEMES_CSS } from "../styles/briefingThemes";
+import { getOverflowItemCount, splitVisibleBriefSections } from "../views/reports/reportHelpers";
 
 export const BriefingIllustration: React.FC<{ variant: string; className?: string }> = ({
   variant,
@@ -159,11 +160,7 @@ export const BriefingSheet: React.FC<BriefingSheetProps> = ({
     : "今日无单点阻塞";
 
   const visibleSections = payload.sections.filter((s) => !hiddenSet.has(`section:${s.key}`));
-  const leftSection = visibleSections[0];
-  const rightSection =
-    visibleSections[1] ??
-    (visibleSections.length > 2 ? visibleSections[2] : undefined);
-  const extraSections = visibleSections.slice(2);
+  const { leftSection, rightSection, extraSections } = splitVisibleBriefSections(visibleSections);
 
   const showTodoChecklist = payload.kind === "todo" || payload.kind === "morning" || payload.kind === "evening";
 
@@ -343,9 +340,11 @@ export const BriefingSheet: React.FC<BriefingSheetProps> = ({
         {/* Two-Column Action / Schedule Grid */}
         {visibleSections.length > 0 && (
           <div className={`detail-grid ${(!isBlockVisible("narrative") || (!payload.journalNote && !polishedNarrative)) ? "without-narrative" : ""}`}>
-            {[leftSection, visibleSections.length > 1 ? rightSection : undefined].map(
-              (sec, sIdx) =>
-                sec && (
+            {[leftSection, rightSection].map(
+              (sec, sIdx) => {
+                if (!sec) return null;
+                const overflowCount = getOverflowItemCount(sec.items.length, 10);
+                return (
                   <section key={sec.key} className="detail-section">
                     <div className="section-heading">
                       <span className="section-number">0{sIdx + 3}</span>
@@ -355,40 +354,50 @@ export const BriefingSheet: React.FC<BriefingSheetProps> = ({
                       </div>
                     </div>
                     {sec.items.length > 0 ? (
-                      <div className="item-list">
-                        {sec.items.slice(0, 10).map((item, idx) => {
-                          const m = matterByCode.get(item.matterCode);
-                          const caseLbl = m
-                            ? formatShortCaseName(m)
-                            : item.clientGroup || item.matterCode;
-                          return (
-                            <article key={`${item.code}-${idx}`} className="report-item">
-                              <div className="item-sequence">{String(idx + 1).padStart(2, "0")}</div>
-                              <div className="item-copy">
-                                <strong>{item.title}</strong>
-                                <span>
-                                  {caseLbl} · {item.status}
-                                  {item.nextAction ? ` · ${item.nextAction}` : ""}
-                                </span>
-                              </div>
-                              <time>{item.dueDate || item.windowLabel || "待定"}</time>
-                            </article>
-                          );
-                        })}
-                      </div>
+                      <>
+                        <div className="item-list">
+                          {sec.items.slice(0, 10).map((item, idx) => {
+                            const m = matterByCode.get(item.matterCode);
+                            const caseLbl = m
+                              ? formatShortCaseName(m)
+                              : item.clientGroup || item.matterCode;
+                            return (
+                              <article key={`${item.code}-${idx}`} className="report-item">
+                                <div className="item-sequence">{String(idx + 1).padStart(2, "0")}</div>
+                                <div className="item-copy">
+                                  <strong>{item.title}</strong>
+                                  <span>
+                                    {caseLbl} · {item.status}
+                                    {item.nextAction ? ` · ${item.nextAction}` : ""}
+                                  </span>
+                                </div>
+                                <time>{item.dueDate || item.windowLabel || "待定"}</time>
+                              </article>
+                            );
+                          })}
+                        </div>
+                        {overflowCount > 0 && (
+                          <p className="honest-empty" style={{ marginTop: 8, fontSize: 11.5 }}>
+                            另有 {overflowCount} 项未展开（共 {sec.items.length} 项）
+                          </p>
+                        )}
+                      </>
                     ) : (
                       <p className="honest-empty">当前时段暂无该类别事项。</p>
                     )}
                   </section>
-                )
+                );
+              }
             )}
           </div>
         )}
 
         {/* Optional Extra Sections (3rd+ sections) */}
         {extraSections.map(
-          (sec, idxExtra) =>
-            sec.items.length > 0 && (
+          (sec, idxExtra) => {
+            if (sec.items.length === 0) return null;
+            const overflowCount = getOverflowItemCount(sec.items.length, 8);
+            return (
               <section key={sec.key} className="narrative-section" style={{ marginTop: 26 }}>
                 <div className="section-heading">
                   <span className="section-number">{String(idxExtra + 5).padStart(2, "0")}</span>
@@ -414,8 +423,14 @@ export const BriefingSheet: React.FC<BriefingSheetProps> = ({
                     );
                   })}
                 </div>
+                {overflowCount > 0 && (
+                  <p className="honest-empty" style={{ marginTop: 8, fontSize: 11.5 }}>
+                    另有 {overflowCount} 项未展开（共 {sec.items.length} 项）
+                  </p>
+                )}
               </section>
-            )
+            );
+          }
         )}
 
         {/* User-added Custom Keepsake Blocks */}
