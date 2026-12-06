@@ -384,7 +384,7 @@ export const ScheduleLedger: React.FC<Props> = ({
 
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <span style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>
-            键盘：J/K 移动 · Space 详情 · X 勾选 · S 切换状态
+            J/K 移动 · Space 详情 · X 勾选 · S 改状态
           </span>
           {onOpenReports && sheet === "nodes" && (
             <button type="button" className="btn-primary" style={{ fontSize: 11.5, padding: "5px 11px" }} onClick={handleSendCheckedToReports}>
@@ -812,7 +812,7 @@ export const ScheduleLedger: React.FC<Props> = ({
             <Users size={15} style={{ color: "var(--c-primary)" }} />
             <strong style={{ fontSize: 13 }}>全局案件关系人名录</strong>
             <span style={{ fontSize: 11.5, color: "var(--c-text-secondary)" }}>
-              结构化登记法官、审查员、客户法务与对方代理人
+              登记法官、审查员、客户法务与对方代理人
             </span>
           </div>
 
@@ -968,13 +968,13 @@ export const ScheduleLedger: React.FC<Props> = ({
               try {
                 await onBatchUpdateNodesOptimistic(checkedList, { status: "已完成", reviewStatus: "✅ 已核对" });
                 setSelectedCodes({});
-                onTriggerSeal("批量办结完成", `已更新 ${checkedList.length} 项节点`, "gold");
+                onTriggerSeal("批量标记完成", `已更新 ${checkedList.length} 项节点`, "gold");
               } catch {
                 // App.tsx already rolled back and showed oxblood seal
               }
             }}
           >
-            <CheckCircle2 size={12} /> 批量办结
+            <CheckCircle2 size={12} /> 批量完成
           </button>
           <button
             type="button"

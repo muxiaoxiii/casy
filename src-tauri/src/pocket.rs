@@ -284,6 +284,51 @@ pub struct EventAiDraftPreview {
     pub suggested_due_date: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct StageSummaryAiInput {
+    pub matter_code: String,
+    #[serde(default)]
+    pub short_note: Option<String>,
+    #[serde(default)]
+    pub current_stage: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StageSummaryAiPreview {
+    pub current_stage: String,
+    pub stage_summary: String,
+    pub suggested_next_step: Option<String>,
+    pub referenced_count: usize,
+    pub ai_used: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalDraftAiInput {
+    pub kind: String,
+    pub date: String,
+    #[serde(default)]
+    pub completed_titles: Vec<String>,
+    #[serde(default)]
+    pub event_titles: Vec<String>,
+    #[serde(default)]
+    pub pending_titles: Vec<String>,
+    #[serde(default)]
+    pub short_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JournalDraftAiPreview {
+    pub title: String,
+    pub draft_markdown: String,
+    pub highlights: Vec<String>,
+    pub next_focus: Vec<String>,
+    pub ai_used: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PocketUndoResult {
@@ -2668,7 +2713,7 @@ pub async fn enrich_universal_input_async(
         .post_chat_completions(&client)
         .json(&config.fast_chat_payload(
             json!([
-                {"role": "system", "content": "你是智能法律工作台指令路由器，擅长将自然语言极简输入准确拆分为待办/排期/沟通动态。"},
+                {"role": "system", "content": "你是法律工作台助手，擅长将自然语言输入准确拆分为待办、排期或过程记录。"},
                 {"role": "user", "content": prompt}
             ]),
             0.1,
@@ -3072,6 +3117,392 @@ pub async fn enrich_event_draft_ai(
                         base.suggested_due_date = Some(due);
                     }
                     base.ai_used = true;
+                }
+            }
+        }
+    }
+
+    Ok(base)
+}
+
+pub fn build_stage_summary_heuristic(
+    pepin: &Connection,
+    input: &StageSummaryAiInput,
+    today: NaiveDate,
+) -> Result<(StageSummaryAiPreview, String)> {
+    let matter_code = input.matter_code.trim();
+    if matter_code.is_empty() {
+        anyhow::bail!("请指定案件编号 matterCode");
+    }
+
+    let matter_opt = crate::db::list_matters(pepin, today, None, None, true)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|m| m.matter_code == matter_code);
+
+    let open_nodes = crate::db::list_nodes(
+        pepin,
+        today,
+        Some(matter_code),
+        None,
+        None,
+        true,
+        false,
+        None,
+    )
+    .unwrap_or_default();
+    let recent_events = crate::db::list_events(pepin, Some(matter_code), 6).unwrap_or_default();
+
+    let short_note = input.short_note.as_deref().map(str::trim).unwrap_or("");
+    let existing_stage = input
+        .current_stage
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            matter_opt
+                .as_ref()
+                .map(|m| m.stage_summary.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "推进中".to_string());
+
+    let mut summary_parts = Vec::new();
+    if !short_note.is_empty() {
+        summary_parts.push(short_note.trim_end_matches(['。', '；', ';']).to_string());
+    }
+    if let Some(latest_ev) = recent_events.first() {
+        let d_short = if latest_ev.event_date.len() >= 10 {
+            &latest_ev.event_date[5..10]
+        } else {
+            &latest_ev.event_date
+        };
+        summary_parts.push(format!("{d_short} 已记录「{}」", latest_ev.title.trim()));
+    }
+    if let Some(next_node) = open_nodes.first() {
+        let due_hint = if !next_node.due_date.trim().is_empty() {
+            let d_short = if next_node.due_date.len() >= 10 {
+                &next_node.due_date[5..10]
+            } else {
+                &next_node.due_date
+            };
+            format!("{d_short} 截止")
+        } else if !next_node.window_label.trim().is_empty() {
+            next_node.window_label.trim().to_string()
+        } else {
+            "待定".to_string()
+        };
+        summary_parts.push(format!("下一步：{}（{}）", next_node.title.trim(), due_hint));
+    } else if let Some(m) = &matter_opt {
+        if !m.health_status.trim().is_empty() {
+            summary_parts.push(format!("当前状态：{}", m.health_status.trim()));
+        }
+    }
+
+    let stage_summary = if summary_parts.is_empty() {
+        existing_stage.clone()
+    } else {
+        format!("{}。", summary_parts.join("；"))
+    };
+
+    let suggested_next_step = open_nodes.first().map(|n| {
+        if n.due_date.trim().is_empty() {
+            n.title.trim().to_string()
+        } else {
+            format!("{}（{}）", n.title.trim(), n.due_date.trim())
+        }
+    });
+
+    let referenced_count = open_nodes.len() + recent_events.len();
+
+    let node_lines: Vec<String> = open_nodes
+        .iter()
+        .take(6)
+        .map(|n| {
+            format!(
+                "- {} {} ({}, {})",
+                n.node_code,
+                n.title,
+                if n.due_date.is_empty() { "待定" } else { &n.due_date },
+                n.status
+            )
+        })
+        .collect();
+    let event_lines: Vec<String> = recent_events
+        .iter()
+        .take(6)
+        .map(|e| format!("- {} [{}] {}", e.event_date, e.category, e.title))
+        .collect();
+
+    let nodes_joined = node_lines.join("\n");
+    let events_joined = event_lines.join("\n");
+    let ctx_summary = format!(
+        "案件: {} {}\n原有阶段摘要: {}\n用户补充说明: {}\n在途节点:\n{}\n近期过程记录:\n{}",
+        matter_code,
+        matter_opt.as_ref().map(|m| m.title.as_str()).unwrap_or(""),
+        existing_stage,
+        if short_note.is_empty() { "(无)" } else { short_note },
+        if nodes_joined.is_empty() { "(无)" } else { &nodes_joined },
+        if events_joined.is_empty() { "(无)" } else { &events_joined },
+    );
+
+    Ok((
+        StageSummaryAiPreview {
+            current_stage: existing_stage,
+            stage_summary,
+            suggested_next_step,
+            referenced_count,
+            ai_used: false,
+        },
+        ctx_summary,
+    ))
+}
+
+pub async fn enrich_stage_summary_ai(
+    config: AppConfig,
+    input: StageSummaryAiInput,
+) -> Result<StageSummaryAiPreview> {
+    let cfg_db = config.clone();
+    let input_clone = input.clone();
+    let (mut base, ctx_summary) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let pepin = open_conn(&cfg_db.db_path)?;
+        build_stage_summary_heuristic(&pepin, &input_clone, today_date())
+    })
+    .await??;
+
+    if !config.is_ai_ready() {
+        return Ok(base);
+    }
+
+    let today_str = today_date().format("%Y-%m-%d").to_string();
+    let prompt = format!(
+        "今天是 {today_str}。请依据下方案件真实排期节点与过程记录，归纳 1-2 句克制、专业的「当前阶段摘要」，只返回 1 个 JSON 对象（勿带 Markdown 代码块）：
+{{
+  \"stageSummary\": \"1-2句凝练客观的阶段进展摘要（不超过90字，先述已发生关键节点/过程，再述当前待办/下一期限）\",
+  \"suggestedNextStep\": \"当前最优先下一步动作（不超过32字，无则 null）\"
+}}
+
+{ctx_summary}"
+    );
+
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(18))
+        .build()?;
+    let resp = config
+        .post_chat_completions(&client)
+        .json(&config.fast_chat_payload(
+            json!([
+                {"role": "system", "content": "你是严谨的中国专利与知产诉讼律师助理，严格依据本地节点与过程记录汇总案件阶段摘要。"},
+                {"role": "user", "content": prompt}
+            ]),
+            0.15,
+            300,
+        ))
+        .send()
+        .await;
+
+    if let Ok(r) = resp {
+        if r.status().is_success() {
+            if let Ok(val) = crate::config::parse_json_response(r).await {
+                let content = val["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim();
+                let json_slice = content
+                    .find('{')
+                    .and_then(|s| content.rfind('}').map(|e| &content[s..=e]))
+                    .unwrap_or(content);
+                if let Ok(parsed) = serde_json::from_str::<Value>(json_slice) {
+                    if let Some(s) = parsed["stageSummary"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        base.stage_summary = s.to_string();
+                        base.ai_used = true;
+                    }
+                    if let Some(next) = parsed["suggestedNextStep"].as_str().map(str::trim) {
+                        base.suggested_next_step = if next.is_empty() { None } else { Some(next.to_string()) };
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(base)
+}
+
+pub fn build_journal_draft_heuristic(input: &JournalDraftAiInput) -> JournalDraftAiPreview {
+    let date_str = if input.date.trim().is_empty() {
+        today_date().format("%Y-%m-%d").to_string()
+    } else {
+        input.date.trim().to_string()
+    };
+    let kind_label = match input.kind.trim() {
+        "morning" => "晨间计划",
+        "weekly" => "本周工作汇总",
+        _ => "晚间工作小结",
+    };
+    let title = format!("{date_str} {kind_label}");
+
+    let completed: Vec<String> = input
+        .completed_titles
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let events: Vec<String> = input
+        .event_titles
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let pending: Vec<String> = input
+        .pending_titles
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let short_note = input.short_note.as_deref().map(str::trim).unwrap_or("");
+
+    let mut lines = vec![format!("### {title}")];
+    if !short_note.is_empty() {
+        lines.push(String::new());
+        lines.push(format!("**工作备注**：{short_note}"));
+    }
+    if !completed.is_empty() {
+        lines.push(String::new());
+        lines.push("**已完成事项**：".to_string());
+        for item in completed.iter().take(12) {
+            lines.push(format!("- {item}"));
+        }
+    }
+    if !events.is_empty() {
+        lines.push(String::new());
+        lines.push("**新增过程记录**：".to_string());
+        for ev in events.iter().take(10) {
+            lines.push(format!("- {ev}"));
+        }
+    }
+    if !pending.is_empty() {
+        lines.push(String::new());
+        lines.push(if input.kind.trim() == "morning" {
+            "**今日重点关注**：".to_string()
+        } else {
+            "**后续待办衔接**：".to_string()
+        });
+        for p in pending.iter().take(10) {
+            lines.push(format!("- {p}"));
+        }
+    }
+    if completed.is_empty() && events.is_empty() && pending.is_empty() && short_note.is_empty() {
+        lines.push(String::new());
+        lines.push("- 今日暂无已登记节点或过程记录，可先添加核心关注事项。".to_string());
+    }
+
+    let mut highlights: Vec<String> = completed.iter().take(3).map(|t| format!("完成：{t}")).collect();
+    highlights.extend(events.iter().take(3).map(|t| format!("记录：{t}")));
+    let next_focus: Vec<String> = pending.iter().take(4).cloned().collect();
+
+    JournalDraftAiPreview {
+        title,
+        draft_markdown: lines.join("\n"),
+        highlights,
+        next_focus,
+        ai_used: false,
+    }
+}
+
+pub async fn enrich_journal_draft_ai(
+    config: AppConfig,
+    input: JournalDraftAiInput,
+) -> Result<JournalDraftAiPreview> {
+    let mut base = build_journal_draft_heuristic(&input);
+    if !config.is_ai_ready() {
+        return Ok(base);
+    }
+
+    let kind_cn = match input.kind.trim() {
+        "morning" => "晨间工作计划",
+        "weekly" => "周度工作总结",
+        _ => "晚间工作小结",
+    };
+    let prompt = format!(
+        "请将以下今日办案事实整理为一份克制、简洁的「{kind_cn}」草稿（日期：{}），只返回 1 个 JSON 对象（勿带 Markdown 代码块），严禁编造未出现的案号或事项：
+{{
+  \"title\": \"简明标题\",
+  \"draftMarkdown\": \"Markdown 格式纯中文工作日志（分点清晰，无空洞抒情）\",
+  \"highlights\": [\"要点1\", \"要点2\"],
+  \"nextFocus\": [\"下一步重点1\", \"下一步重点2\"]
+}}
+
+已完成事项: {:?}
+新增过程记录: {:?}
+待跟进事项: {:?}
+补充备注: {}",
+        base.title,
+        input.completed_titles,
+        input.event_titles,
+        input.pending_titles,
+        input.short_note.as_deref().unwrap_or("(无)")
+    );
+
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(18))
+        .build()?;
+    let resp = config
+        .post_chat_completions(&client)
+        .json(&config.fast_chat_payload(
+            json!([
+                {"role": "system", "content": "你是中国知产诉讼律师助理，擅长用平实、条理清晰的中文撰写日常办案日志与工作汇报草稿。"},
+                {"role": "user", "content": prompt}
+            ]),
+            0.2,
+            520,
+        ))
+        .send()
+        .await;
+
+    if let Ok(r) = resp {
+        if r.status().is_success() {
+            if let Ok(val) = crate::config::parse_json_response(r).await {
+                let content = val["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim();
+                let json_slice = content
+                    .find('{')
+                    .and_then(|s| content.rfind('}').map(|e| &content[s..=e]))
+                    .unwrap_or(content);
+                if let Ok(parsed) = serde_json::from_str::<Value>(json_slice) {
+                    if let Some(t) = parsed["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        base.title = t.to_string();
+                    }
+                    if let Some(md) = parsed["draftMarkdown"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        base.draft_markdown = md.to_string();
+                        base.ai_used = true;
+                    }
+                    if let Some(arr) = parsed["highlights"].as_array() {
+                        let list: Vec<String> = arr
+                            .iter()
+                            .filter_map(|v| v.as_str().map(str::trim))
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        if !list.is_empty() {
+                            base.highlights = list;
+                        }
+                    }
+                    if let Some(arr) = parsed["nextFocus"].as_array() {
+                        let list: Vec<String> = arr
+                            .iter()
+                            .filter_map(|v| v.as_str().map(str::trim))
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        if !list.is_empty() {
+                            base.next_focus = list;
+                        }
+                    }
                 }
             }
         }
@@ -4843,5 +5274,61 @@ Counsel"#;
         assert_eq!(preview.importance, "key");
         assert!(preview.detail.contains("C-101"));
         assert!(preview.suggested_due_date.is_some());
+    }
+
+    #[test]
+    fn test_build_stage_summary_heuristic_offline() {
+        let (_ptmp, pepin) = setup_test_db();
+        seed_sample_civil_case(&pepin);
+        let today = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+
+        create_event(
+            &pepin,
+            today,
+            CreateEventInput {
+                matter_code: "C-101".into(),
+                event_date: Some("2026-12-05".into()),
+                category: Some("庭审纪要".into()),
+                title: "完成一审证据交换".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let (prev, ctx) = build_stage_summary_heuristic(
+            &pepin,
+            &StageSummaryAiInput {
+                matter_code: "C-101".into(),
+                short_note: Some("客户已确认补充比对思路".into()),
+                current_stage: Some("待举证".into()),
+            },
+            today,
+        )
+        .unwrap();
+
+        assert!(!prev.ai_used);
+        assert_eq!(prev.current_stage, "待举证");
+        assert!(prev.stage_summary.contains("客户已确认补充比对思路"));
+        assert!(prev.stage_summary.contains("完成一审证据交换"));
+        assert!(prev.referenced_count >= 1);
+        assert!(ctx.contains("C-101"));
+    }
+
+    #[test]
+    fn test_build_journal_draft_heuristic_offline() {
+        let prev = build_journal_draft_heuristic(&JournalDraftAiInput {
+            kind: "evening".into(),
+            date: "2026-12-06".into(),
+            completed_titles: vec!["提交答辩状初稿".into()],
+            event_titles: vec!["与客户确认和解范围".into()],
+            pending_titles: vec!["核对口审通知书".into()],
+            short_note: Some("今日重点推进技术比对".into()),
+        });
+        assert!(!prev.ai_used);
+        assert_eq!(prev.title, "2026-12-06 晚间工作小结");
+        assert!(prev.draft_markdown.contains("提交答辩状初稿"));
+        assert!(prev.draft_markdown.contains("与客户确认和解范围"));
+        assert!(prev.draft_markdown.contains("核对口审通知书"));
+        assert_eq!(prev.next_focus, vec!["核对口审通知书".to_string()]);
     }
 }

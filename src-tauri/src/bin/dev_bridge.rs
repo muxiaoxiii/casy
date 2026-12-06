@@ -19,7 +19,8 @@ use casy_next_lib::organizer::{
     self, OrganizerExecuteItem, UpsertOrganizerRuleInput, UpsertSyncTargetInput,
 };
 use casy_next_lib::pocket::{
-    self, EventAiDraftInput, PocketCommitItem, PocketRuleConfig, UniversalSubmitInput,
+    self, EventAiDraftInput, JournalDraftAiInput, PocketCommitItem, PocketRuleConfig,
+    StageSummaryAiInput, UniversalSubmitInput,
 };
 use casy_next_lib::procedures::{self, CaseIntakeDraft, MatterProfile};
 use casy_next_lib::recommender::{
@@ -154,7 +155,7 @@ fn build_sandbox_agent_reply(cfg: &AppConfig, message: &str, matter_ctx: Option<
     }
     lines.push("```text".to_string());
     lines.push(format!("指令摘要：{message}"));
-    lines.push("安全隔离：当前处于沙盒模式，远端飞书与生产库已物理阻断。".to_string());
+    lines.push("安全隔离：当前处于演练模式，已停用远端飞书与生产库写入。".to_string());
     lines.push("```".to_string());
     lines.join("\n")
 }
@@ -306,6 +307,22 @@ async fn dispatch_rpc(cmd: &str, args: Value, ctx: &Arc<BridgeContext>) -> Resul
             let input: EventAiDraftInput = req_typed(&args, "input", "input")?;
             to_json(
                 pocket::enrich_event_draft_ai(cfg, input)
+                    .await
+                    .map_err(err_str)?,
+            )
+        }
+        "enrich_stage_summary_ai" => {
+            let input: StageSummaryAiInput = req_typed(&args, "input", "input")?;
+            to_json(
+                pocket::enrich_stage_summary_ai(cfg, input)
+                    .await
+                    .map_err(err_str)?,
+            )
+        }
+        "enrich_journal_draft_ai" => {
+            let input: JournalDraftAiInput = req_typed(&args, "input", "input")?;
+            to_json(
+                pocket::enrich_journal_draft_ai(cfg, input)
                     .await
                     .map_err(err_str)?,
             )
@@ -1685,6 +1702,14 @@ async fn dispatch_rpc(cmd: &str, args: Value, ctx: &Arc<BridgeContext>) -> Resul
                 format: "docx".into(),
                 bytes,
             })
+        }
+        "dossier_enrich_evidence_ai" => {
+            let input: dossier::DossierEvidenceAiInput = req_typed(&args, "input", "input")?;
+            to_json(
+                dossier::enrich_evidence_ai(cfg, input)
+                    .await
+                    .map_err(err_str)?,
+            )
         }
         "webdav_get_status" => to_json(webdav_sync::get_webdav_status(&cfg)),
         "webdav_save_config" => {

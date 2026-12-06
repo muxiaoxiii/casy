@@ -96,7 +96,7 @@ const VIEW_TITLES: Record<ViewId, string> = {
   schedule: "看板 · 甘特 · 日历 · 台账",
   cases: "案件 · 项目全景",
   dossier: "案卷 · 证据档案",
-  reports: "报告 · 典藏手账中心",
+  reports: "工作汇报",
 };
 
 const VALID_THEME_IDS = new Set<string>(CASY_THEMES.map((t) => t.id));
@@ -368,7 +368,7 @@ export const App: React.FC = () => {
       await Promise.all([refreshWorkbench(), refreshFeishuAndHealth()]);
       triggerSeal(
         "四轨演示台账已载入（沙盒隔离）",
-        `生成 ${seeded.mattersCount} 宗案件 · ${seeded.nodesCount} 项节点 · ${seeded.dossierCount} 份真实格式案卷（已物理阻断飞书远端写入）`,
+        `生成 ${seeded.mattersCount} 宗案件 · ${seeded.nodesCount} 项节点 · ${seeded.dossierCount} 份真实格式案卷（已停用飞书远端写入）`,
         "gold"
       );
     } catch (e) {
@@ -417,7 +417,7 @@ export const App: React.FC = () => {
     if (sandboxStatus?.sandboxMode) {
       triggerSeal(
         "沙盒隔离保护已拦截",
-        "沙盒演练模式下已物理阻断远端飞书同步，真实多维表零改动",
+        "沙盒演练模式下已停用远端飞书同步，仅本地保存",
         "oxblood"
       );
       return;
@@ -459,7 +459,7 @@ export const App: React.FC = () => {
     if (sandboxStatus?.sandboxMode) {
       triggerSeal(
         "沙盒隔离保护已拦截",
-        "沙盒演练模式下已物理阻断远端飞书同步，真实多维表零改动",
+        "沙盒演练模式下已停用远端飞书同步，仅本地保存",
         "oxblood"
       );
       return;
@@ -502,7 +502,7 @@ export const App: React.FC = () => {
       await Promise.all([refreshWorkbench(), refreshFeishuAndHealth()]);
       triggerSeal(
         next.sandboxMode ? "已切换至沙盒演练模式" : "已切回正式工作区模式",
-        next.sandboxMode ? "真实数据库与飞书同步已物理隔离" : "已恢复连接本地工作区数据源",
+        next.sandboxMode ? "已隔离真实数据库并停用远端飞书写入" : "已恢复连接本地工作区数据源",
         "gold"
       );
     } catch (e) {
@@ -628,9 +628,9 @@ export const App: React.FC = () => {
         const res = await api.dadaduckParseAndEnqueue(rawSms);
         await api.dadaduckStartQueue();
         triggerSeal(
-          "小达鸭已接单 · 后台静默取件中",
+          "已加入后台取件队列",
           res.added.length > 0
-            ? `已加入 ${res.added.length} 条送达链接，取回完成将弹出彩蛋`
+            ? `已加入 ${res.added.length} 条送达链接，取回完成后将提示`
             : res.skippedDuplicates > 0
             ? "该送达链接已在取件队列，正在核对最新状态"
             : "已交由送达引擎检查下载",
@@ -666,8 +666,8 @@ export const App: React.FC = () => {
         await api.completeNodes([node.nodeCode], note);
         playCheckChime();
         refreshLightweightStats();
-        triggerSeal("已盖章办结", `${node.nodeCode} · ${node.title}`, "oxblood", {
-          label: "撤销办结",
+        triggerSeal("已标记完成", `${node.nodeCode} · ${node.title}`, "oxblood", {
+          label: "撤销完成",
           onUndo: async () => {
             try {
               await updateNodeOptimistic(snapshot.nodeCode, {
@@ -677,13 +677,13 @@ export const App: React.FC = () => {
                 progressNote: snapshot.progressNote,
               });
             } catch (err) {
-              triggerSeal("撤销办结失败", String(err), "oxblood");
+              triggerSeal("撤销完成失败", String(err), "oxblood");
             }
           },
         });
       } catch (e) {
         setNodes(prevNodes);
-        triggerSeal("办结失败，已回滚", String(e), "oxblood");
+        triggerSeal("标记完成失败，已回滚", String(e), "oxblood");
       }
     },
     [refreshLightweightStats, triggerSeal, updateNodeOptimistic]
@@ -800,6 +800,48 @@ export const App: React.FC = () => {
       void refreshWorkbench();
     },
     [refreshWorkbench]
+  );
+
+  const handlePromoteTodoToNode = useCallback(
+    async (
+      todo: QuickTodo,
+      patch?: { status?: string; dueDate?: string; nodeKind?: string }
+    ) => {
+      const mc = todo.matterCode?.trim() || focusedMatter || matters[0]?.matterCode || "";
+      if (!mc) {
+        triggerSeal("请先选择所属案件", "待办转为正式节点需要关联案件", "oxblood");
+        return;
+      }
+      const targetDue = patch?.dueDate ?? (todo.dueDate || "");
+      const created = await api.createNode({
+        matterCode: mc,
+        title: todo.title,
+        nodeKind: patch?.nodeKind ?? "内部任务",
+        dateCertainty: targetDue ? "内部目标" : "预计窗口",
+        dueDate: targetDue || undefined,
+        status: patch?.status ?? "未开始",
+        sourceRef: `轻量待办 #${todo.id}`,
+      });
+      await handleToggleQuickTodo(todo.id, true);
+      markMutated();
+      triggerSeal("待办已转为正式节点", `${created.nodeCode} · ${created.title}`, "gold");
+      return created;
+    },
+    [focusedMatter, matters, handleToggleQuickTodo, markMutated, triggerSeal]
+  );
+
+  const handlePromoteEventToNode = useCallback(
+    async (ev: ProcessEvent, dueDate?: string, nodeKind?: string) => {
+      const created = await api.promoteEventToNode(
+        ev.id,
+        dueDate || ev.eventDate || localTodayYmd(),
+        nodeKind || (ev.category === "送达/官文" ? "法定期限" : "内部任务")
+      );
+      markMutated();
+      triggerSeal("已转为正式节点", `${created.nodeCode} · ${created.title}`, "gold");
+      return created;
+    },
+    [markMutated, triggerSeal]
   );
 
   const handleOpenReports = useCallback((preset?: ReportsOpenPreset) => {
@@ -923,17 +965,6 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     className="btn-ghost"
-                    style={{ justifyContent: "flex-start", padding: "7px 10px", fontSize: 12.5, gap: 7 }}
-                    onClick={() => {
-                      setCreateMenuOpen(false);
-                      handleOpenEventModal();
-                    }}
-                  >
-                    <FileText size={13} style={{ color: "var(--c-accent)" }} /> 记录案件事件 (AI 补充预览)
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-ghost"
                     style={{ justifyContent: "space-between", padding: "7px 10px", fontSize: 12.5 }}
                     onClick={() => {
                       setCreateMenuOpen(false);
@@ -963,7 +994,7 @@ export const App: React.FC = () => {
                       handleOpenEventModal();
                     }}
                   >
-                    <FileText size={13} style={{ color: "var(--c-accent)" }} /> 记录案件事件 (AI 补充预览)
+                    <FileText size={13} style={{ color: "var(--c-accent)" }} /> 记录过程事件
                   </button>
                   <button
                     type="button"
@@ -974,19 +1005,8 @@ export const App: React.FC = () => {
                       handleOpenCaseIntake("");
                     }}
                   >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}><FolderPlus size={13} /> 一屏智能立案</span>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}><FolderPlus size={13} /> 新建案件</span>
                     <span className="kbd-cap">⌘⇧N</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-ghost"
-                    style={{ justifyContent: "flex-start", padding: "7px 10px", fontSize: 12.5, gap: 7 }}
-                    onClick={() => {
-                      setCreateMenuOpen(false);
-                      handleOpenEventModal();
-                    }}
-                  >
-                    <FileText size={13} style={{ color: "var(--c-accent)" }} /> 记录案件事件 (AI 补充预览)
                   </button>
                   <button
                     type="button"
@@ -997,7 +1017,7 @@ export const App: React.FC = () => {
                       handleOpenPocket([]);
                     }}
                   >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}><Inbox size={13} /> 万能大口袋 / 12368</span>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}><Inbox size={13} /> 大口袋 / 12368</span>
                     <span className="kbd-cap">⌘I</span>
                   </button>
                 </div>
@@ -1009,7 +1029,7 @@ export const App: React.FC = () => {
               className="btn-secondary"
               style={{ padding: "5px 9px", fontSize: 12 }}
               onClick={() => handleOpenPocket([])}
-              title="万能大口袋：投入文件 / 随手记 / 12368 取件 (⌘I)"
+              title="大口袋：归档文件 / 随手记 / 12368 取件 (⌘I)"
             >
               <Inbox size={13} /> 大口袋
             </button>
@@ -1163,7 +1183,7 @@ export const App: React.FC = () => {
               className="btn-ghost"
               style={{ padding: "5px 7px" }}
               onClick={() => setShortcutsOpen(true)}
-              title="全部键盘快捷键与操作秘籍 (?)"
+              title="全部键盘快捷键 (?)"
               aria-label="快捷键指南"
             >
               <Keyboard size={14} />
@@ -1188,6 +1208,7 @@ export const App: React.FC = () => {
                 rhythm={rhythm}
                 matters={matters}
                 nodes={nodes}
+                events={events}
                 dossierEntries={dossierEntries}
                 dossierSummary={dossierSummary}
                 procedureBundles={procedureBundles}
@@ -1210,6 +1231,7 @@ export const App: React.FC = () => {
                 onAskAi={handleAskAi}
                 onTriggerSeal={triggerSeal}
                 onOpenTaskCreate={handleOpenTaskCreate}
+                onOpenEventModal={handleOpenEventModal}
                 onOpenReports={handleOpenReports}
               />
             )}
@@ -1218,6 +1240,7 @@ export const App: React.FC = () => {
                 <CasesView
                   matters={matters}
                   nodes={nodes}
+                  quickTodos={quickTodos}
                   dossierEntries={dossierEntries}
                   procedureBundles={procedureBundles}
                   initialMatterCode={focusedMatter}
@@ -1225,6 +1248,10 @@ export const App: React.FC = () => {
                   onRefresh={refreshWorkbench}
                   onMutated={markMutated}
                   onUpdateNodeOptimistic={updateNodeOptimistic}
+                  onToggleQuickTodo={handleToggleQuickTodo}
+                  onCreateQuickTodo={handleCreateQuickTodo}
+                  onPromoteTodoToNode={handlePromoteTodoToNode}
+                  onPromoteEventToNode={handlePromoteEventToNode}
                   onJumpToDossier={handleJumpToDossier}
                   onInspectNode={(code) => setInspectingNodeCode(code)}
                   onCompleteNode={handleCompleteNodeWithUndo}
@@ -1372,7 +1399,7 @@ export const App: React.FC = () => {
           onOpenMatter={handleOpenMatter}
           onJumpToDossier={handleJumpToDossier}
           onSelectNode={(code) => setInspectingNodeCode(code)}
-          onCompleteWithUndo={(n) => handleCompleteNodeWithUndo(n, "节点详情抽屉办结")}
+          onCompleteWithUndo={(n) => handleCompleteNodeWithUndo(n, "节点详情标记完成")}
           onDeleted={(code) => {
             markMutated();
             triggerSeal("节点已删除", code, "oxblood");
@@ -1437,10 +1464,10 @@ export const App: React.FC = () => {
         >
           <FolderPlus size={44} style={{ color: "var(--c-primary)" }} />
           <div className="font-serif-sc" style={{ fontSize: 22, fontWeight: 600, color: "var(--c-primary)" }}>
-            松开鼠标 · 送入 Casy 万能大口袋
+            松开鼠标 · 送入 Casy 大口袋
           </div>
           <div style={{ fontSize: 13, color: "var(--c-text-secondary)" }}>
-            AI 提取 7 要素 + 本地 3 条确定性规则自动分拣路径，防覆盖原子落盘且支持一键撤回
+            自动识别案件与文书要素，本地安全保存并支持一键撤回
           </div>
         </div>
       )}
@@ -1484,10 +1511,10 @@ export const App: React.FC = () => {
             >
               <div>
                 <strong style={{ fontSize: 14.5 }}>
-                  拖入文件已入卷 · 智能流程节点推荐（共 {dropIntake.paths.length} 份）
+                  拖入文件已入卷 · 推荐排期节点（共 {dropIntake.paths.length} 份）
                 </strong>
                 <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)", marginTop: 2 }}>
-                  系统已自动读取正文首部并按案件库与法定期间规则生成排期提案；可采纳或点击右上角稍后处理
+                  已按文书内容与法定期间规则生成排期建议，可采纳或点击右上角稍后处理
                 </div>
               </div>
               <button type="button" className="btn-secondary" style={{ fontSize: 12 }} onClick={() => setDropIntake(null)}>

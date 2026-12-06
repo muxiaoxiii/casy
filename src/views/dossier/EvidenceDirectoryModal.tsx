@@ -4,20 +4,27 @@ import {
   ArrowUp,
   FileDown,
   FileText,
+  GripVertical,
   ListOrdered,
   Sparkles,
   Trash2,
   X,
 } from "lucide-react";
+import { AiPreviewFillCard } from "../../components/AiPreviewFillCard";
 import { CustomSelect } from "../../components/ui/Primitives";
+import { buildFallbackEvidencePreview } from "../../lib/aiPreviewFallback";
+import { COMPANION_HIT_ATTRS } from "../../lib/companionPool";
+import { beginPointerDrag } from "../../lib/dragState";
 import { api } from "../../lib/ipc";
-import { useOverlayEscape } from "../../lib/keyboard";
+import { isImeComposing, useOverlayEscape } from "../../lib/keyboard";
 import { useAnimatedPresence } from "../../lib/motion";
 import type {
   DossierCollectionSummary,
+  DossierEvidenceAiPreview,
   EvidenceCollectionItem,
   UpdateCollectionItemInput,
 } from "../../lib/types";
+import { reorderArrayItems } from "./dossierHelpers";
 
 interface Props {
   open: boolean;
@@ -51,6 +58,20 @@ export const EvidenceDirectoryModal: React.FC<Props> = ({
   const [exportingHtml, setExportingHtml] = useState(false);
   const [renumbering, setRenumbering] = useState(false);
   const [removingId, setRemovingId] = useState<number | null>(null);
+  const [aiHint, setAiHint] = useState("");
+  const [aiLoadingEntryId, setAiLoadingEntryId] = useState<number | null>(null);
+  const [aiPreviewState, setAiPreviewState] = useState<{
+    entryId: number;
+    snapshotName: string;
+    preview: DossierEvidenceAiPreview;
+  } | null>(null);
+  const [rowDrag, setRowDrag] = useState<{
+    fromIdx: number;
+    title: string;
+    x: number;
+    y: number;
+    hoverIdx: number | null;
+  } | null>(null);
 
   // Local editable buffer keyed by entryId
   const [drafts, setDrafts] = useState<
@@ -101,6 +122,8 @@ export const EvidenceDirectoryModal: React.FC<Props> = ({
   useEffect(() => {
     if (open && collection) {
       setCustomTitle(collection.name ? `${collection.name}（证据目录）` : "");
+      setAiPreviewState(null);
+      setAiHint("");
       void loadItems();
     }
   }, [open, collection, loadItems]);
@@ -122,19 +145,14 @@ export const EvidenceDirectoryModal: React.FC<Props> = ({
     }
   };
 
-  const handleMove = async (idx: number, dir: -1 | 1) => {
+  const persistOrder = async (reordered: EvidenceCollectionItem[], movedEntryId: number) => {
     if (!collection) return;
-    const targetIdx = idx + dir;
-    if (targetIdx < 0 || targetIdx >= items.length) return;
-    const reordered = [...items];
-    const [moved] = reordered.splice(idx, 1);
-    reordered.splice(targetIdx, 0, moved);
     setItems(reordered);
     try {
       let latest = reordered;
       for (let i = 0; i < reordered.length; i++) {
         const nextOrder = (i + 1) * 10;
-        if (reordered[i].sortOrder !== nextOrder || reordered[i].entryId === moved.entryId) {
+        if (reordered[i].sortOrder !== nextOrder || reordered[i].entryId === movedEntryId) {
           latest = await api.dossierUpdateCollectionItem(collection.id, reordered[i].entryId, {
             sortOrder: nextOrder,
           });
@@ -146,6 +164,79 @@ export const EvidenceDirectoryModal: React.FC<Props> = ({
     } catch (err) {
       onTriggerSeal("调整排序失败，已重新同步", String(err), "oxblood");
       await loadItems();
+    }
+  };
+
+  const handleMove = async (idx: number, dir: -1 | 1) => {
+    if (!collection) return;
+    const targetIdx = idx + dir;
+    if (targetIdx < 0 || targetIdx >= items.length) return;
+    const moved = items[idx];
+    const reordered = reorderArrayItems(items, idx, targetIdx);
+    await persistOrder(reordered, moved.entryId);
+  };
+
+  const handleEnrichEvidence = async (item: EvidenceCollectionItem, hintText?: string) => {
+    if (!collection) return;
+    setAiLoadingEntryId(item.entryId);
+    const input = {
+      entryId: item.entryId,
+      filePath: item.snapshotPath,
+      matterCode: collection.matterCode || undefined,
+      existingName: item.snapshotName,
+      hint: (hintText ?? aiHint).trim() || undefined,
+    };
+    try {
+      let preview: DossierEvidenceAiPreview;
+      try {
+        preview = await api.dossierEnrichEvidenceAi(input);
+      } catch {
+        preview = buildFallbackEvidencePreview(input);
+      }
+      setAiPreviewState({
+        entryId: item.entryId,
+        snapshotName: item.snapshotName,
+        preview,
+      });
+    } finally {
+      setAiLoadingEntryId(null);
+    }
+  };
+
+  const handleAdoptAiPreview = async () => {
+    if (!collection || !aiPreviewState) return;
+    const { entryId, preview } = aiPreviewState;
+    const existingItem = items.find((x) => x.entryId === entryId);
+    const existingDraft = drafts[entryId];
+    const nextEvidenceContent = preview.evidenceContent || existingDraft?.evidenceContent || "";
+    const nextProofPurpose = preview.proofPurpose || existingDraft?.proofPurpose || "";
+    const nextSourceLabel = preview.sourceLabel || existingDraft?.sourceLabel || "复印件";
+    const nextPartyRole = preview.partyRole || existingItem?.partyRole || "";
+
+    setDrafts((prev) => ({
+      ...prev,
+      [entryId]: {
+        evidenceNo: prev[entryId]?.evidenceNo ?? existingItem?.evidenceNo ?? "",
+        evidenceContent: nextEvidenceContent,
+        proofPurpose: nextProofPurpose,
+        sourceLabel: nextSourceLabel,
+        pageCount: prev[entryId]?.pageCount ?? Math.max(1, existingItem?.pageCount || 1),
+      },
+    }));
+    setAiPreviewState(null);
+
+    try {
+      const updated = await api.dossierUpdateCollectionItem(collection.id, entryId, {
+        evidenceContent: nextEvidenceContent,
+        proofPurpose: nextProofPurpose,
+        sourceLabel: nextSourceLabel,
+        partyRole: nextPartyRole,
+      });
+      setItems(updated);
+      onMutated();
+      onTriggerSeal("已填入提炼结果", existingItem?.snapshotName, "gold");
+    } catch (err) {
+      onTriggerSeal("保存提炼内容失败", String(err), "oxblood");
     }
   };
 
@@ -241,7 +332,7 @@ export const EvidenceDirectoryModal: React.FC<Props> = ({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="法院标准化 Word 证据目录编排器"
+        aria-label="证据目录编排"
         className="ui-card casy-dialog"
         data-state={state}
         onClick={(e) => e.stopPropagation()}
@@ -267,18 +358,13 @@ export const EvidenceDirectoryModal: React.FC<Props> = ({
             flexWrap: "wrap",
           }}
         >
-          <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-              <FileText size={16} style={{ color: "var(--c-primary)" }} />
-              <strong style={{ fontSize: 15 }}>法院标准 Word 证据目录编排器（A4 横版 OOXML）</strong>
-              <span className="dl-chip dl-chip--r2">{collection.name}</span>
-              {collection.matterCode && <span className="dl-chip">{collection.matterCode}</span>}
-              <span className="dl-chip tabular-nums">
-                共 {items.length} 组 · 总计 {totalPages} 页
-              </span>
-            </div>
-            <span style={{ fontSize: 11.5, color: "var(--c-text-secondary)" }}>
-              页数修改后自动连续推算起止页码（p.1-N）；导出生成的 `.docx` 自动采用标准法院横向表格排版，仿宋/宋体双体。
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <FileText size={16} style={{ color: "var(--c-primary)" }} />
+            <strong style={{ fontSize: 15 }}>证据目录编排</strong>
+            <span className="dl-chip dl-chip--r2">{collection.name}</span>
+            {collection.matterCode && <span className="dl-chip">{collection.matterCode}</span>}
+            <span className="dl-chip tabular-nums">
+              共 {items.length} 组 · 总计 {totalPages} 页
             </span>
           </div>
           <button type="button" className="btn-ghost" onClick={onClose} title="关闭 (Esc)">
@@ -299,14 +385,30 @@ export const EvidenceDirectoryModal: React.FC<Props> = ({
             flexWrap: "wrap",
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, flex: "1 1 320px" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flex: "1 1 320px", flexWrap: "wrap" }}>
             <span style={{ fontSize: 12, fontWeight: 600, whiteSpace: "nowrap" }}>目录主标题：</span>
             <input
               className="input-token"
-              style={{ flex: 1, maxWidth: 380, fontSize: 12.5 }}
+              style={{ flex: "1 1 200px", maxWidth: 320, fontSize: 12.5 }}
               value={customTitle}
               onChange={(e) => setCustomTitle(e.target.value)}
               placeholder="例如：原告证据目录（第一批）"
+            />
+            <input
+              className="input-token"
+              style={{ flex: "1 1 170px", maxWidth: 250, fontSize: 12 }}
+              value={aiHint}
+              onChange={(e) => setAiHint(e.target.value)}
+              onKeyDown={(e) => {
+                if (isImeComposing(e)) return;
+                if (e.key === "Enter" && items.length > 0) {
+                  e.preventDefault();
+                  const target =
+                    items.find((x) => x.entryId === aiPreviewState?.entryId) ?? items[0];
+                  void handleEnrichEvidence(target);
+                }
+              }}
+              placeholder="AI 提炼补充要点（可选）…"
             />
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
@@ -317,7 +419,7 @@ export const EvidenceDirectoryModal: React.FC<Props> = ({
               disabled={renumbering || items.length === 0}
               onClick={() => void handleAutoNumber()}
             >
-              <ListOrdered size={13} /> {renumbering ? "重排中..." : "一键连编 证据1..N"}
+              <ListOrdered size={13} /> {renumbering ? "重排中..." : "连续编号"}
             </button>
             <button
               type="button"
@@ -326,7 +428,7 @@ export const EvidenceDirectoryModal: React.FC<Props> = ({
               disabled={exportingHtml || items.length === 0}
               onClick={() => void handleExportHtml()}
             >
-              <FileDown size={13} /> 导出 HTML 清册
+              <FileDown size={13} /> 导出 HTML
             </button>
             <button
               type="button"
@@ -335,7 +437,7 @@ export const EvidenceDirectoryModal: React.FC<Props> = ({
               disabled={exportingDocx || items.length === 0}
               onClick={() => void handleExportDocx()}
             >
-              <Sparkles size={13} /> {exportingDocx ? "正在生成 .docx..." : "📄 导出法院 Word (.docx)"}
+              <Sparkles size={13} /> {exportingDocx ? "正在生成 .docx..." : "导出 Word (.docx)"}
             </button>
           </div>
         </div>
@@ -344,7 +446,7 @@ export const EvidenceDirectoryModal: React.FC<Props> = ({
         <div style={{ flex: 1, overflow: "auto", padding: "12px 18px" }}>
           {loading && items.length === 0 ? (
             <div style={{ padding: 40, textAlign: "center", color: "var(--c-text-secondary)" }}>
-              正在读取提交批次材料并估算 PDF 页数…
+              正在读取批次材料…
             </div>
           ) : items.length === 0 ? (
             <div style={{ padding: 40, textAlign: "center", color: "var(--c-text-secondary)" }}>
@@ -373,10 +475,75 @@ export const EvidenceDirectoryModal: React.FC<Props> = ({
                     sourceLabel: it.sourceLabel || "复印件",
                     pageCount: it.pageCount || 1,
                   };
+                  const sourceOptions = SOURCE_LABEL_OPTIONS.includes(
+                    d.sourceLabel as (typeof SOURCE_LABEL_OPTIONS)[number]
+                  )
+                    ? [...SOURCE_LABEL_OPTIONS]
+                    : [d.sourceLabel, ...SOURCE_LABEL_OPTIONS];
+                  const isDragHover =
+                    rowDrag !== null && rowDrag.hoverIdx === idx && rowDrag.fromIdx !== idx;
+                  const isDragSource = rowDrag !== null && rowDrag.fromIdx === idx;
+                  const showAiPreview = aiPreviewState?.entryId === it.entryId;
+
                   return (
-                    <tr key={it.entryId} style={{ borderBottom: "1px solid var(--c-border-light)", verticalAlign: "top" }}>
+                    <React.Fragment key={it.entryId}>
+                    <tr
+                      data-evidence-row-index={idx}
+                      style={{
+                        borderBottom: showAiPreview ? 0 : "1px solid var(--c-border-light)",
+                        verticalAlign: "top",
+                        background: isDragHover
+                          ? "var(--c-bg-selected)"
+                          : isDragSource
+                          ? "var(--c-bg-subtle)"
+                          : undefined,
+                        boxShadow: isDragHover ? "inset 0 2px 0 var(--c-primary)" : undefined,
+                      }}
+                    >
                       <td style={{ padding: "8px 6px" }}>
                         <div style={{ display: "inline-flex", alignItems: "center", gap: 2 }}>
+                          <span
+                            role="button"
+                            tabIndex={-1}
+                            title="拖拽调整证据顺序"
+                            onPointerDown={(ev) => {
+                              if (ev.button !== 0) return;
+                              ev.preventDefault();
+                              beginPointerDrag({
+                                startX: ev.clientX,
+                                startY: ev.clientY,
+                                hitAttr: COMPANION_HIT_ATTRS.evidenceRowIndex,
+                                onMove: (x, y, target) => {
+                                  const parsed = target !== null ? Number(target) : NaN;
+                                  setRowDrag({
+                                    fromIdx: idx,
+                                    title: d.evidenceNo || it.snapshotName,
+                                    x,
+                                    y,
+                                    hoverIdx: Number.isFinite(parsed) ? parsed : null,
+                                  });
+                                },
+                                onCancel: () => setRowDrag(null),
+                                onDrop: (target) => {
+                                  setRowDrag(null);
+                                  if (target === null) return;
+                                  const targetIdx = Number(target);
+                                  if (!Number.isFinite(targetIdx) || targetIdx === idx) return;
+                                  const reordered = reorderArrayItems(items, idx, targetIdx);
+                                  void persistOrder(reordered, it.entryId);
+                                },
+                              });
+                            }}
+                            style={{
+                              cursor: "grab",
+                              color: "var(--c-text-secondary)",
+                              display: "inline-flex",
+                              alignItems: "center",
+                              padding: "2px 1px",
+                            }}
+                          >
+                            <GripVertical size={12} />
+                          </span>
                           <span className="font-mono-code tabular-nums" style={{ fontSize: 11, color: "var(--c-text-secondary)", minWidth: 16 }}>
                             {idx + 1}
                           </span>
@@ -439,8 +606,20 @@ export const EvidenceDirectoryModal: React.FC<Props> = ({
                             }
                           }}
                         />
-                        <div className="font-mono-code" style={{ fontSize: 10.5, color: "var(--c-text-muted)", marginTop: 2, wordBreak: "break-all" }}>
-                          原件：{it.snapshotName}
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, marginTop: 4, flexWrap: "wrap" }}>
+                          <span className="font-mono-code" style={{ fontSize: 10.5, color: "var(--c-text-muted)", wordBreak: "break-all" }}>
+                            原件：{it.snapshotName}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            style={{ fontSize: 10.5, padding: "1px 6px", color: "var(--c-primary)" }}
+                            disabled={aiLoadingEntryId === it.entryId}
+                            onClick={() => void handleEnrichEvidence(it)}
+                          >
+                            <Sparkles size={10} className={aiLoadingEntryId === it.entryId ? "icon-spin" : undefined} />
+                            {aiLoadingEntryId === it.entryId ? "提炼中…" : "AI 提炼内容与证明目的"}
+                          </button>
                         </div>
                       </td>
                       <td style={{ padding: "8px 6px" }}>
@@ -475,7 +654,7 @@ export const EvidenceDirectoryModal: React.FC<Props> = ({
                             }));
                             void patchItem(it.entryId, { sourceLabel: val });
                           }}
-                          options={SOURCE_LABEL_OPTIONS.map((opt) => ({ value: opt, label: opt }))}
+                          options={sourceOptions.map((opt) => ({ value: opt, label: opt }))}
                         />
                       </td>
                       <td style={{ padding: "8px 6px" }}>
@@ -510,19 +689,64 @@ export const EvidenceDirectoryModal: React.FC<Props> = ({
                           className="btn-ghost"
                           style={{ padding: 4, color: "var(--c-danger)" }}
                           disabled={removingId === it.entryId}
-                          title="从本批次移出（不删除磁盘原件）"
+                          title="从当前批次移出"
                           onClick={() => void handleRemoveItem(it.entryId, it.snapshotName)}
                         >
                           <Trash2 size={13} />
                         </button>
                       </td>
                     </tr>
+                    {showAiPreview && aiPreviewState && (
+                      <tr style={{ borderBottom: "1px solid var(--c-border-light)" }}>
+                        <td colSpan={8} style={{ padding: "4px 8px 12px" }}>
+                          <AiPreviewFillCard
+                            title={`提炼预览 · ${aiPreviewState.snapshotName}`}
+                            aiUsed={aiPreviewState.preview.aiUsed}
+                            loading={aiLoadingEntryId === it.entryId}
+                            chips={[
+                              { label: aiPreviewState.preview.stageFolder },
+                              { label: aiPreviewState.preview.partyRole, tone: "accent" },
+                            ]}
+                            fields={[
+                              { label: "证据内容", value: aiPreviewState.preview.evidenceContent },
+                              { label: "证明目的", value: aiPreviewState.preview.proofPurpose },
+                              { label: "来源形式", value: aiPreviewState.preview.sourceLabel },
+                              { label: "阶段目录", value: aiPreviewState.preview.stageFolder },
+                              { label: "提交方角色", value: aiPreviewState.preview.partyRole },
+                            ]}
+                            adoptLabel="采纳填入"
+                            onAdopt={() => void handleAdoptAiPreview()}
+                            onRegenerate={() => void handleEnrichEvidence(it)}
+                            onDismiss={() => setAiPreviewState(null)}
+                          />
+                        </td>
+                      </tr>
+                    )}
+                    </React.Fragment>
                   );
                 })}
               </tbody>
             </table>
           )}
         </div>
+        {rowDrag && (
+          <div
+            className="ui-card"
+            style={{
+              position: "fixed",
+              left: rowDrag.x + 12,
+              top: rowDrag.y + 12,
+              zIndex: 140,
+              padding: "5px 10px",
+              fontSize: 11.5,
+              fontWeight: 600,
+              pointerEvents: "none",
+              borderColor: "var(--c-primary)",
+            }}
+          >
+            调整顺序：{rowDrag.title}
+          </div>
+        )}
       </div>
     </div>
   );

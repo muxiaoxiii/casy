@@ -562,3 +562,5 @@ export function shouldAutoCollapseUnscheduled(
   if (manualOpen !== null) return !manualOpen;
   return scheduledCount > 0;
 }
+
+export { shouldAutoCollapseCompanionPool } from "../../lib/companionPool.ts";

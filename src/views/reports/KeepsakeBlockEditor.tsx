@@ -9,6 +9,7 @@ import {
   RotateCcw,
   Trash2,
 } from "lucide-react";
+import { isImeComposing } from "../../lib/keyboard";
 import type { PersonalBriefPayload, PersonalBriefSection } from "../../lib/types";
 
 export interface KeepsakeCustomBlock {
@@ -30,11 +31,11 @@ interface Props {
 }
 
 const FIXED_BLOCKS = [
-  { id: "focus", label: "01 首要焦点卡片" },
-  { id: "stats", label: "核心统计指标条 (4格)" },
-  { id: "narrative", label: "02 手记与 AI 润色区" },
-  { id: "todos", label: "TD 个人随手待办清单" },
-  { id: "colophon", label: "底部典藏跋文与条码" },
+  { id: "focus", label: "01 首要焦点事项" },
+  { id: "stats", label: "核心统计指标 (4格)" },
+  { id: "narrative", label: "02 工作备注与润色区" },
+  { id: "todos", label: "TD 轻量待办清单" },
+  { id: "colophon", label: "底部落款与编号" },
 ];
 
 export const KEEPSAKE_LEGAL_NOTE_PRESETS: Array<{ label: string; title: string; subtitle: string; body: string }> = [
@@ -42,7 +43,7 @@ export const KEEPSAKE_LEGAL_NOTE_PRESETS: Array<{ label: string; title: string; 
     label: "+ 保密与对外口径声明",
     title: "保密与对外口径声明",
     subtitle: "CONFIDENTIALITY NOTICE",
-    body: "本手账所涉案件进度与策略备忘仅供团队内部复盘参考，对外发送客户或第三方前请切换为脱敏对外口径。",
+    body: "本工作日志所涉案件进度与策略备忘仅供团队内部复盘参考，对外发送客户或第三方前请切换为脱敏对外口径。",
   },
   {
     label: "+ 法定期间核对提示",
@@ -137,7 +138,7 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
         id: `kb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
         title: preset?.title ?? "今日特别提醒与备忘",
         subtitle: preset?.subtitle ?? "CUSTOM NOTE",
-        body: preset?.body ?? "在这里写入想要留存到典藏手账的额外随笔或项目备忘…",
+        body: preset?.body ?? "输入需要保留在工作日志中的补充说明或项目备忘…",
       },
     ]);
   };
@@ -156,7 +157,7 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
     >
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexShrink: 0 }}>
         <span style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>
-          所改即所见 · 实时渲染右侧手账与 PNG/PDF
+          实时同步右侧工作日志预览与导出
         </span>
         {isDirty && (
           <button
@@ -183,12 +184,16 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
           gap: 5,
         }}
       >
-        <strong style={{ fontSize: 12 }}>抬头与签名金句</strong>
+        <strong style={{ fontSize: 12 }}>标题与落款</strong>
         <input
           className="input-token"
           style={{ fontSize: 12 }}
           value={payload.headline}
-          placeholder="手账主标题"
+          placeholder="日志主标题"
+          onKeyDown={(e) => {
+            if (isImeComposing(e)) return;
+            if (e.key === "Escape") (e.currentTarget as HTMLInputElement).blur();
+          }}
           onChange={(e) => onChangePayload({ ...payload, headline: e.target.value })}
         />
         <input
@@ -196,13 +201,21 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
           style={{ fontSize: 11.5 }}
           value={payload.subtitle}
           placeholder="副标题"
+          onKeyDown={(e) => {
+            if (isImeComposing(e)) return;
+            if (e.key === "Escape") (e.currentTarget as HTMLInputElement).blur();
+          }}
           onChange={(e) => onChangePayload({ ...payload, subtitle: e.target.value })}
         />
         <input
           className="input-token"
           style={{ fontSize: 11.5 }}
           value={payload.reflectionQuote}
-          placeholder="底部落款语录"
+          placeholder="底部落款备注"
+          onKeyDown={(e) => {
+            if (isImeComposing(e)) return;
+            if (e.key === "Escape") (e.currentTarget as HTMLInputElement).blur();
+          }}
           onChange={(e) => onChangePayload({ ...payload, reflectionQuote: e.target.value })}
         />
       </div>
@@ -287,7 +300,7 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
 
       {/* Draggable / Ordered Content Sections */}
       <div style={{ flexShrink: 0, display: "flex", flexDirection: "column", gap: 6 }}>
-        <strong style={{ fontSize: 12 }}>内容分栏顺序、显隐与逐条改字</strong>
+        <strong style={{ fontSize: 12 }}>内容分栏顺序、显隐与逐条微调</strong>
         {payload.sections.map((sec, secIdx) => {
           const secBlockId = `section:${sec.key}`;
           const visible = !hiddenSet.has(secBlockId);
@@ -417,7 +430,7 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
                     style={{ fontSize: 11, justifyContent: "flex-start", color: "var(--c-primary)" }}
                     onClick={() => addCustomSectionItem(secIdx)}
                   >
-                    <Plus size={11} /> 新增一条手账条目
+                    <Plus size={11} /> 新增一条事项
                   </button>
                 </div>
               )}
@@ -494,7 +507,7 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
           style={{ fontSize: 11.5, justifyContent: "center" }}
           onClick={() => addCustomBlock()}
         >
-          <Plus size={12} /> 插入自定义手账板块
+          <Plus size={12} /> 插入自定义说明板块
         </button>
         <div style={{ display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }}>
           <span style={{ fontSize: 10.5, color: "var(--c-text-secondary)" }}>快捷法律提示：</span>

@@ -3115,7 +3115,7 @@ pub fn export_matter_chronicle(
 
     let date_tag = today.format("%Y-%m-%d").to_string();
     let html = format!(
-        r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"/><title>单案编年史 · {code}</title>
+        r#"<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"/><title>案件进展记录 · {code}</title>
 <style>
   body{{font-family:-apple-system,'PingFang SC',sans-serif;background:#f7f4ec;color:#221c16;padding:30px;}}
   .sheet{{max-width:960px;margin:0 auto;background:#fffdf8;border:1px solid #dfd3ba;border-radius:12px;padding:28px 34px;box-shadow:0 8px 28px rgba(42,28,12,0.08);}}
@@ -3135,7 +3135,7 @@ pub fn export_matter_chronicle(
   .empty{{color:#8a7860;font-size:12px;padding:10px 0;}}
   @media print{{body{{background:#fff;padding:0;}}.sheet{{border:0;box-shadow:none;padding:0;}}}}
 </style></head><body><div class="sheet">
-  <h1>《案件推进编年史》· {code} · {title}</h1>
+  <h1>《案件推进记录》· {code} · {title}</h1>
   <div class="meta">客户：{client} · 程序类型：{ctype} · 案号：{docket} · 专利/标的号：{patent} · 审理机构：{forum} · 当事人：{parties} · 导出日期：{date_tag}</div>
   <div class="stage"><strong>当前阶段摘要（{health}）：</strong>{stage}</div>
   <h2>一、排期节点与核心里程碑（共 {ncount} 项）</h2>

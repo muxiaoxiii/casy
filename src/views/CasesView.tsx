@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
+  ArrowUpRight,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -21,10 +22,14 @@ import {
   Sparkles,
   Users,
 } from "lucide-react";
+import { AiPreviewFillCard } from "../components/AiPreviewFillCard";
 import { NodeRecommendationPanel } from "../components/NodeRecommendationPanel";
 import type { TaskCreatePreset } from "../components/TaskCreateModal";
 import { WorkflowStudioModal } from "../components/WorkflowStudioModal";
+import { buildFallbackStageSummaryPreview } from "../lib/aiPreviewFallback";
+import { formatCompanionSummaryLabel, shouldAutoCollapseCompanionPool } from "../lib/companionPool";
 import { beginPointerDrag } from "../lib/dragState";
+import { useWheelZoom } from "../lib/useWheelZoom";
 import { CaseContactsPanel } from "./cases/CaseContactsPanel";
 import { CaseEventsTimeline } from "./cases/CaseEventsTimeline";
 import { useViewMemory } from "../lib/viewMemory";
@@ -57,6 +62,8 @@ import type {
   NodeOptimisticPatch,
   ProcedureTrackDef,
   ProcessEvent,
+  QuickTodo,
+  StageSummaryAiPreview,
   WorkflowPreviewResult,
   WorkflowTemplate,
 } from "../lib/types";
@@ -64,6 +71,7 @@ import type {
 interface Props {
   matters: Matter[];
   nodes?: NodeItem[];
+  quickTodos?: QuickTodo[];
   dossierEntries: DossierEntry[];
   procedureBundles?: Record<string, MatterProcedureBundle>;
   initialMatterCode?: string | null;
@@ -71,6 +79,17 @@ interface Props {
   onRefresh: () => void;
   onMutated: () => void;
   onUpdateNodeOptimistic?: (nodeCode: string, patch: NodeOptimisticPatch) => Promise<NodeItem | void>;
+  onToggleQuickTodo?: (id: number, done: boolean) => Promise<QuickTodo | void>;
+  onCreateQuickTodo?: (title: string, matterCode?: string, dueDate?: string) => Promise<QuickTodo | void>;
+  onPromoteTodoToNode?: (
+    todo: QuickTodo,
+    patch?: { status?: string; dueDate?: string; nodeKind?: string }
+  ) => Promise<NodeItem | void>;
+  onPromoteEventToNode?: (
+    ev: ProcessEvent,
+    dueDate?: string,
+    nodeKind?: string
+  ) => Promise<NodeItem | void>;
   onJumpToDossier: (matterCode: string, entryId?: number) => void;
   onInspectNode: (nodeCode: string) => void;
   onCompleteNode: (node: NodeItem, note?: string) => void;
@@ -87,6 +106,13 @@ interface Props {
     undo?: { label?: string; onUndo: () => void }
   ) => void;
 }
+
+const MATRIX_TRACKS: Array<{ key: string; label: string; shortLabel: string }> = [
+  { key: "civil_litigation", label: "民事诉讼", shortLabel: "民诉" },
+  { key: "admin_ruling", label: "行政裁决", shortLabel: "裁决" },
+  { key: "patent_invalidation", label: "专利无效", shortLabel: "无效" },
+  { key: "admin_litigation", label: "行政诉讼", shortLabel: "行诉" },
+];
 
 const HEALTH_OPTIONS = [
   "🟢 正常推进",
@@ -107,12 +133,17 @@ const TRACK_FILTERS: Array<{ id: string; label: string }> = [
 export const CasesView: React.FC<Props> = ({
   matters,
   nodes = [],
+  quickTodos,
   dossierEntries,
   procedureBundles,
   initialMatterCode,
   initialTab,
   onMutated,
   onUpdateNodeOptimistic,
+  onToggleQuickTodo,
+  onCreateQuickTodo,
+  onPromoteTodoToNode,
+  onPromoteEventToNode,
   onJumpToDossier,
   onInspectNode,
   onCompleteNode,
@@ -146,8 +177,11 @@ export const CasesView: React.FC<Props> = ({
   const [showLinkPicker, setShowLinkPicker] = useState(false);
   const [linkTargetCode, setLinkTargetCode] = useState("");
 
-  // Inline stage summary + structured profile editing
+  // Inline stage summary + AI preview + structured profile editing
   const [stageEdit, setStageEdit] = useState("");
+  const [stageShortNote, setStageShortNote] = useState("");
+  const [stageAiLoading, setStageAiLoading] = useState(false);
+  const [stageAiPreview, setStageAiPreview] = useState<StageSummaryAiPreview | null>(null);
   const [healthEdit, setHealthEdit] = useState("🟢 正常推进");
   const [docketEdit, setDocketEdit] = useState("");
   const [patentEdit, setPatentEdit] = useState("");
@@ -156,6 +190,18 @@ export const CasesView: React.FC<Props> = ({
   const [ownersEdit, setOwnersEdit] = useState("");
   const [profileDraft, setProfileDraft] = useState<MatterProfile | null>(null);
   const [savingProfile, setSavingProfile] = useState(false);
+
+  // Scoped QuickTodo companion pool state
+  const [fallbackQuickTodos, setFallbackQuickTodos] = useState<QuickTodo[]>([]);
+  const [manualTodoPoolOpen, setManualTodoPoolOpen] = useState<boolean | null>(null);
+  const [todoDraftTitle, setTodoDraftTitle] = useState("");
+  const [todoCreating, setTodoCreating] = useState(false);
+  const [todoDrag, setTodoDrag] = useState<{
+    todo: QuickTodo;
+    x: number;
+    y: number;
+    hoverTarget: string | null;
+  } | null>(null);
 
   // WBS collapse state
   const [collapsedPhases, setCollapsedPhases] = useState<Record<string, boolean>>({});
@@ -171,16 +217,46 @@ export const CasesView: React.FC<Props> = ({
   const [showInlineWfPreview, setShowInlineWfPreview] = useState(false);
   const [workflowStudioOpen, setWorkflowStudioOpen] = useState(false);
 
-  // Linear/Jira view modes: Split vs Projects Overview vs Full-Page Matter Hub
-  const [caseViewMode, setCaseViewMode] = useViewMemory<"split" | "overview" | "fullPage">(
+  // 3-scale semantic view modes: Client x 4-Track Matrix <-> Split Ledger <-> Single-Case Detail
+  const workspaceRef = useRef<HTMLDivElement | null>(null);
+  const [rawCaseViewMode, setRawCaseViewMode] = useViewMemory<"matrix" | "split" | "fullPage" | "overview">(
     "cases.viewMode",
     "split"
   );
-  const [overviewLayout, setOverviewLayout] = useState<"board" | "table">("board");
+  const caseViewMode: "matrix" | "split" | "fullPage" =
+    rawCaseViewMode === "overview" ? "matrix" : rawCaseViewMode;
+  const setCaseViewMode = (next: "matrix" | "split" | "fullPage") => setRawCaseViewMode(next);
+  const [overviewLayout, setOverviewLayout] = useState<"matrix" | "board" | "table">("matrix");
   const [planSubMode, setPlanSubMode] = useState<"wbs" | "board">("wbs");
   const [subtaskDrafts, setSubtaskDrafts] = useState<Record<string, string>>({});
   const [caseDragCode, setCaseDragCode] = useState<string | null>(null);
   const [caseDragPos, setCaseDragPos] = useState<{ x: number; y: number; title: string; hoverTarget: string | null } | null>(null);
+
+  useWheelZoom<"matrix" | "split" | "fullPage">({
+    containerRef: workspaceRef,
+    levels: ["matrix", "split", "fullPage"] as const,
+    current: caseViewMode,
+    onChange: setCaseViewMode,
+  });
+
+  useEffect(() => {
+    if (quickTodos !== undefined) return;
+    let active = true;
+    api
+      .quickTodoList(true)
+      .then((list) => {
+        if (active) setFallbackQuickTodos(list);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [quickTodos]);
+
+  useEffect(() => {
+    setStageAiPreview(null);
+    setStageShortNote("");
+  }, [selectedCode]);
 
   useEffect(() => {
     api.listProcedureTracks().then(setTracks).catch(() => {});
@@ -397,7 +473,7 @@ export const CasesView: React.FC<Props> = ({
     }
   }, [selectedCode, matters]);
 
-  const selectMatterSafely = (nextCode: string, nextViewMode?: "split" | "overview" | "fullPage") => {
+  const selectMatterSafely = (nextCode: string, nextViewMode?: "matrix" | "split" | "fullPage") => {
     if (!nextCode) return;
     if (nextCode === selectedCode) {
       if (nextViewMode) setCaseViewMode(nextViewMode);
@@ -411,6 +487,139 @@ export const CasesView: React.FC<Props> = ({
     setPendingMatterSwitch(null);
     setSelectedCode(nextCode);
     if (nextViewMode) setCaseViewMode(nextViewMode);
+  };
+
+  const resolvedQuickTodos = quickTodos ?? fallbackQuickTodos;
+
+  const matterTodos = useMemo(() => {
+    if (!selectedCode) return [];
+    return resolvedQuickTodos.filter((t) => t.matterCode === selectedCode);
+  }, [resolvedQuickTodos, selectedCode]);
+
+  const openMatterTodos = useMemo(() => matterTodos.filter((t) => !t.done), [matterTodos]);
+  const doneMatterTodos = useMemo(() => matterTodos.filter((t) => t.done), [matterTodos]);
+
+  const refreshLocalQuickTodos = async () => {
+    if (quickTodos !== undefined) return;
+    try {
+      const list = await api.quickTodoList(true);
+      setFallbackQuickTodos(list);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleToggleCaseTodo = async (todo: QuickTodo) => {
+    const nextDone = !todo.done;
+    try {
+      if (onToggleQuickTodo) {
+        await onToggleQuickTodo(todo.id, nextDone);
+      } else {
+        const updated = await api.quickTodoToggle(todo.id, nextDone);
+        setFallbackQuickTodos((prev) => prev.map((t) => (t.id === todo.id ? updated : t)));
+        onMutated();
+      }
+    } catch (err) {
+      onTriggerSeal("更新轻待办状态失败", String(err), "oxblood");
+    }
+  };
+
+  const handleCreateCaseTodo = async () => {
+    const clean = todoDraftTitle.trim();
+    if (!clean || !detail || todoCreating) return;
+    setTodoCreating(true);
+    try {
+      if (onCreateQuickTodo) {
+        await onCreateQuickTodo(clean, detail.matter.matterCode);
+      } else {
+        const created = await api.quickTodoCreate(clean, detail.matter.matterCode);
+        setFallbackQuickTodos((prev) => [created, ...prev]);
+        onMutated();
+      }
+      setTodoDraftTitle("");
+      onTriggerSeal("已记入本案轻待办", clean, "gold");
+    } catch (err) {
+      onTriggerSeal("新建轻待办失败", String(err), "oxblood");
+    } finally {
+      setTodoCreating(false);
+    }
+  };
+
+  const handlePromoteCaseTodoToNode = async (
+    todo: QuickTodo,
+    targetStatus = "未开始"
+  ) => {
+    if (!detail) return;
+    try {
+      if (onPromoteTodoToNode) {
+        await onPromoteTodoToNode(todo, {
+          status: targetStatus,
+          dueDate: todo.dueDate || undefined,
+          nodeKind: "内部任务",
+        });
+      } else {
+        const created = await api.createNode({
+          matterCode: detail.matter.matterCode,
+          title: todo.title,
+          nodeKind: "内部任务",
+          dateCertainty: todo.dueDate ? "内部目标" : "预计窗口",
+          dueDate: todo.dueDate || undefined,
+          status: targetStatus,
+          sourceRef: `轻量待办 #${todo.id}`,
+        });
+        const updated = await api.quickTodoToggle(todo.id, true);
+        setFallbackQuickTodos((prev) => prev.map((t) => (t.id === todo.id ? updated : t)));
+        onMutated();
+        onTriggerSeal("已转为正式排期节点", `${created.nodeCode} · ${created.title}`, "gold");
+      }
+      await loadDetail(detail.matter.matterCode);
+      await refreshLocalQuickTodos();
+    } catch (err) {
+      onTriggerSeal("转为正式节点失败", String(err), "oxblood");
+    }
+  };
+
+  const handleGenerateStageSummaryAi = async () => {
+    if (!detail || stageAiLoading) return;
+    setStageAiLoading(true);
+    try {
+      const pv = await api.enrichStageSummaryAi({
+        matterCode: detail.matter.matterCode,
+        shortNote: stageShortNote.trim() || undefined,
+        currentStage: stageEdit,
+      });
+      setStageAiPreview(pv);
+    } catch {
+      const fallback = buildFallbackStageSummaryPreview({
+        matterCode: detail.matter.matterCode,
+        shortNote: stageShortNote.trim() || undefined,
+        currentStage: stageEdit,
+        matter: detail.matter,
+        openNodes: detail.nodes,
+        recentEvents: detail.events,
+      });
+      setStageAiPreview(fallback);
+    } finally {
+      setStageAiLoading(false);
+    }
+  };
+
+  const handleWorkspaceContextMenu = (e: React.MouseEvent) => {
+    const target = e.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)
+    ) {
+      return;
+    }
+    e.preventDefault();
+    if (caseViewMode === "fullPage") {
+      setCaseViewMode("split");
+    } else if (caseViewMode === "split") {
+      setCaseViewMode("matrix");
+    } else if (activeFilterCount > 0) {
+      resetCaseFilters();
+    }
   };
 
   // j / k keyboard list navigation
@@ -523,6 +732,65 @@ export const CasesView: React.FC<Props> = ({
     }
     return map;
   }, [matters, nodes]);
+
+  const matrixClientRows = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        clientGroup: string;
+        matters: Matter[];
+        byTrack: Record<string, Matter[]>;
+        otherMatters: Matter[];
+        openNodesCount: number;
+        nearestDueDate: string | null;
+      }
+    >();
+    const canonicalKeys = new Set(MATRIX_TRACKS.map((t) => t.key));
+
+    for (const m of filteredMatters) {
+      const cg = m.clientGroup || "未归属客户";
+      let row = map.get(cg);
+      if (!row) {
+        row = {
+          clientGroup: cg,
+          matters: [],
+          byTrack: {
+            civil_litigation: [],
+            admin_ruling: [],
+            patent_invalidation: [],
+            admin_litigation: [],
+          },
+          otherMatters: [],
+          openNodesCount: 0,
+          nearestDueDate: null,
+        };
+        map.set(cg, row);
+      }
+      row.matters.push(m);
+      row.openNodesCount += m.realOpenNodesCount;
+      if (m.nearestDueDate && (!row.nearestDueDate || m.nearestDueDate < row.nearestDueDate)) {
+        row.nearestDueDate = m.nearestDueDate;
+      }
+      const tr = procedureBundles?.[m.matterCode]?.profile.procedureTrack || "";
+      if (canonicalKeys.has(tr)) {
+        row.byTrack[tr].push(m);
+      } else {
+        row.otherMatters.push(m);
+      }
+    }
+
+    return Array.from(map.values()).sort((a, b) => {
+      const da = a.nearestDueDate || "9999-12-31";
+      const db = b.nearestDueDate || "9999-12-31";
+      if (da !== db) return da.localeCompare(db);
+      return b.matters.length - a.matters.length;
+    });
+  }, [filteredMatters, procedureBundles]);
+
+  const selectedMatterSummary = useMemo(
+    () => filteredMatters.find((m) => m.matterCode === selectedCode) ?? matters.find((m) => m.matterCode === selectedCode) ?? null,
+    [filteredMatters, matters, selectedCode]
+  );
 
   const visibleMatterNodes = useMemo(() => {
     if (!detail) return [];
@@ -656,8 +924,8 @@ export const CasesView: React.FC<Props> = ({
             <Edit3 size={12} /> 编辑
           </button>
           {!closed && (
-            <button type="button" className="btn-secondary" style={{ fontSize: 12 }} onClick={() => onCompleteNode(n, "案件详情工作台办结")}>
-              <CheckCircle2 size={13} style={{ color: "var(--c-success)" }} /> 办结
+            <button type="button" className="btn-secondary" style={{ fontSize: 12 }} onClick={() => onCompleteNode(n, "案件详情标记完成")}>
+              <CheckCircle2 size={13} style={{ color: "var(--c-success)" }} /> 标记完成
             </button>
           )}
         </div>
@@ -671,35 +939,46 @@ export const CasesView: React.FC<Props> = ({
   }, [tracks, profileDraft, bundle]);
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-      {/* Top Linear Projects Switcher */}
+    <div
+      ref={workspaceRef}
+      onContextMenu={handleWorkspaceContextMenu}
+      style={{ display: "flex", flexDirection: "column", gap: 10 }}
+    >
+      {/* Top 3-Scale Zoom Switcher: 全景矩阵 ↔ 分栏台账 ↔ 单案详情 */}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
-        <div className="seg-tabs" role="tablist">
-          <button
-            type="button"
-            className={`seg-tab ${caseViewMode === "split" ? "is-active" : ""}`}
-            onClick={() => setCaseViewMode("split")}
-          >
-            <List size={12} /> 案件分栏工作台
-          </button>
-          <button
-            type="button"
-            className={`seg-tab ${caseViewMode === "overview" ? "is-active" : ""}`}
-            onClick={() => setCaseViewMode("overview")}
-          >
-            <LayoutGrid size={12} /> 项目总览矩阵 (Projects · {filteredMatters.length})
-          </button>
-          <button
-            type="button"
-            className={`seg-tab ${caseViewMode === "fullPage" ? "is-active" : ""}`}
-            onClick={() => setCaseViewMode("fullPage")}
-            title="隐藏左侧目录，专注单案全屏办案主页"
-          >
-            <Maximize2 size={12} /> 全屏办案主页
-          </button>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <div className="seg-tabs" role="tablist" aria-label="案件视图缩放层级">
+            <button
+              type="button"
+              className={`seg-tab ${caseViewMode === "matrix" ? "is-active" : ""}`}
+              onClick={() => setCaseViewMode("matrix")}
+              title="客户×四轨全景矩阵（⌘/Ctrl+滚轮缩放）"
+            >
+              <LayoutGrid size={12} /> 全景矩阵 ({filteredMatters.length})
+            </button>
+            <button
+              type="button"
+              className={`seg-tab ${caseViewMode === "split" ? "is-active" : ""}`}
+              onClick={() => setCaseViewMode("split")}
+              title="左侧目录 + 右侧案件详情分栏"
+            >
+              <List size={12} /> 分栏台账
+            </button>
+            <button
+              type="button"
+              className={`seg-tab ${caseViewMode === "fullPage" ? "is-active" : ""}`}
+              onClick={() => setCaseViewMode("fullPage")}
+              title="单案详情"
+            >
+              <Maximize2 size={12} /> 单案详情
+            </button>
+          </div>
+          <span style={{ fontSize: 11, color: "var(--c-text-muted)" }}>
+            单击预览 · 双击单案详情 · 右键返回
+          </span>
         </div>
 
-        {caseViewMode === "overview" && (
+        {caseViewMode === "matrix" && (
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
             <CustomSelect
               compact
@@ -708,125 +987,334 @@ export const CasesView: React.FC<Props> = ({
               options={clientGroups.map((cg) => ({ value: cg, label: cg === "全部" ? `全部客户 (${matters.length})` : cg }))}
             />
             <div className="seg-tabs">
+              <button type="button" className={`seg-tab ${overviewLayout === "matrix" ? "is-active" : ""}`} onClick={() => setOverviewLayout("matrix")}>
+                客户×四轨全景
+              </button>
               <button type="button" className={`seg-tab ${overviewLayout === "board" ? "is-active" : ""}`} onClick={() => setOverviewLayout("board")}>
-                健康度看板
+                健康度分组
               </button>
               <button type="button" className={`seg-tab ${overviewLayout === "table" ? "is-active" : ""}`} onClick={() => setOverviewLayout("table")}>
-                路线图总表
+                台账总表
               </button>
             </div>
           </div>
         )}
       </div>
 
-      {caseViewMode === "overview" ? (
-        overviewLayout === "board" ? (
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(220px, 1fr))", gap: 12, overflowX: "auto", alignItems: "start" }}>
-            {HEALTH_OPTIONS.map((hs) => {
-              const colMatters = filteredMatters.filter((m) => m.healthStatus === hs);
-              return (
-                <div key={hs} className="ui-card" style={{ padding: 10, background: "var(--c-bg-subtle)", display: "flex", flexDirection: "column", gap: 8 }}>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12.5, fontWeight: 700 }}>
-                    <span>{hs}</span>
-                    <span className="dl-chip">{colMatters.length}</span>
+      {caseViewMode === "matrix" ? (
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          {selectedMatterSummary && (
+            <div
+              className="ui-panel-subtle"
+              style={{
+                padding: "8px 12px",
+                display: "flex",
+                justifyContent: "space-between",
+                alignItems: "center",
+                gap: 10,
+                flexWrap: "wrap",
+              }}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1, flexWrap: "wrap" }}>
+                <span className="font-mono-code" style={{ fontSize: 11.5, fontWeight: 700, color: "var(--c-primary)" }}>
+                  {selectedMatterSummary.matterCode}
+                </span>
+                <strong style={{ fontSize: 12.5, color: "var(--c-text-heading)" }}>
+                  {selectedMatterSummary.title}
+                </strong>
+                <span style={{ fontSize: 11.5, color: "var(--c-text-secondary)" }}>
+                  {selectedMatterSummary.clientGroup} · {selectedMatterSummary.stageSummary || selectedMatterSummary.healthStatus}
+                </span>
+              </div>
+              <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ fontSize: 11.5, padding: "3px 9px" }}
+                  onClick={() => setCaseViewMode("split")}
+                >
+                  分栏查看
+                </button>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  style={{ fontSize: 11.5, padding: "3px 9px" }}
+                  onClick={() => setCaseViewMode("fullPage")}
+                >
+                  进入单案详情
+                </button>
+              </div>
+            </div>
+          )}
+
+          {overviewLayout === "matrix" ? (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {/* Matrix Header Row */}
+              <div
+                className="cases-matrix-track"
+                style={{
+                  gridTemplateColumns: "180px repeat(4, minmax(0, 1fr))",
+                  gap: 8,
+                  padding: "6px 10px",
+                  borderRadius: 8,
+                  background: "var(--c-bg-subtle)",
+                  border: "1px solid var(--c-border-light)",
+                  fontSize: 11.5,
+                  fontWeight: 700,
+                  color: "var(--c-text-secondary)",
+                }}
+              >
+                <div>客户群</div>
+                {MATRIX_TRACKS.map((tr) => (
+                  <div key={tr.key} style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <span>{tr.label}</span>
+                    <span className="tabular-nums" style={{ fontSize: 11, color: "var(--c-text-muted)" }}>
+                      {filteredMatters.filter((m) => procedureBundles?.[m.matterCode]?.profile.procedureTrack === tr.key).length}
+                    </span>
                   </div>
-                  {colMatters.map((m) => {
+                ))}
+              </div>
+
+              {matrixClientRows.length === 0 ? (
+                <div className="ui-panel-subtle" style={{ padding: 24, textAlign: "center", fontSize: 12.5, color: "var(--c-text-secondary)" }}>
+                  暂无匹配的案件记录
+                </div>
+              ) : (
+                matrixClientRows.map((row) => (
+                  <div
+                    key={row.clientGroup}
+                    className="ui-card"
+                    style={{ padding: 10, display: "flex", flexDirection: "column", gap: 8 }}
+                  >
+                    <div
+                      className="cases-matrix-track"
+                      style={{
+                        gridTemplateColumns: "180px repeat(4, minmax(0, 1fr))",
+                        gap: 8,
+                        alignItems: "start",
+                      }}
+                    >
+                      {/* Client Summary Column */}
+                      <div style={{ display: "flex", flexDirection: "column", gap: 5, paddingRight: 6 }}>
+                        <strong style={{ fontSize: 13, color: "var(--c-text-heading)" }}>{row.clientGroup}</strong>
+                        <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
+                          <span className="dl-chip" style={{ fontSize: 10.5 }}>{row.matters.length} 案</span>
+                          <span className="dl-chip" style={{ fontSize: 10.5 }}>{row.openNodesCount} 待办</span>
+                        </div>
+                        {row.nearestDueDate && (
+                          <span className="font-mono-code" style={{ fontSize: 11, color: "var(--c-warning)" }}>
+                            最近截止 {row.nearestDueDate}
+                          </span>
+                        )}
+                      </div>
+
+                      {/* 4 Procedural Tracks */}
+                      {MATRIX_TRACKS.map((tr) => {
+                        const cellMatters = row.byTrack[tr.key] ?? [];
+                        return (
+                          <div
+                            key={tr.key}
+                            style={{
+                              minHeight: 72,
+                              padding: 6,
+                              borderRadius: 8,
+                              background: "var(--c-bg-subtle)",
+                              border: "1px solid var(--c-border-light)",
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 6,
+                            }}
+                          >
+                            {cellMatters.length === 0 ? (
+                              <span style={{ fontSize: 11, color: "var(--c-text-muted)", padding: "4px 2px" }}>—</span>
+                            ) : (
+                              cellMatters.map((m) => {
+                                const st = projectStatsByCode.get(m.matterCode);
+                                const pct = st?.pct ?? 0;
+                                const isSelected = m.matterCode === selectedCode;
+                                return (
+                                  <button
+                                    key={m.id}
+                                    type="button"
+                                    className={`cases-matrix-cell ${isSelected ? "is-selected" : ""}`}
+                                    onClick={() => selectMatterSafely(m.matterCode)}
+                                    onDoubleClick={() => selectMatterSafely(m.matterCode, "fullPage")}
+                                    title="单击选中预览 · 双击进入单案详情"
+                                    style={{ padding: "8px 9px", textAlign: "left", gap: 4 }}
+                                  >
+                                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
+                                      <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                                        <ProjectProgressRing pct={pct} size={13} />
+                                        <span className="font-mono-code" style={{ fontSize: 11.5, fontWeight: 700, color: "var(--c-primary)" }}>
+                                          {m.matterCode}
+                                        </span>
+                                      </span>
+                                      <span className="tabular-nums" style={{ fontSize: 10.5, color: "var(--c-text-secondary)" }}>
+                                        {st ? `${st.done}/${st.total}` : `${m.realOpenNodesCount}项`}
+                                      </span>
+                                    </div>
+                                    <div style={{ fontSize: 12, fontWeight: 600, color: "var(--c-text-heading)", lineHeight: 1.3 }}>
+                                      {m.title}
+                                    </div>
+                                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 10.5, color: "var(--c-text-secondary)", gap: 4 }}>
+                                      <span>{m.healthStatus.split(" ")[0]}</span>
+                                      <span className="font-mono-code" style={{ color: st?.overdue ? "var(--c-danger)" : "var(--c-text-secondary)" }}>
+                                        {m.nearestDueDate || (m.isQuietWaiting ? "待排期" : "—")}
+                                      </span>
+                                    </div>
+                                  </button>
+                                );
+                              })
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {row.otherMatters.length > 0 && (
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", paddingTop: 4, borderTop: "1px dashed var(--c-border-light)" }}>
+                        <span style={{ fontSize: 11, color: "var(--c-text-secondary)", fontWeight: 600 }}>其他程序：</span>
+                        {row.otherMatters.map((m) => {
+                          const isSelected = m.matterCode === selectedCode;
+                          return (
+                            <button
+                              key={m.id}
+                              type="button"
+                              className={`pill-btn ${isSelected ? "is-active" : ""}`}
+                              style={{ fontSize: 11, padding: "2px 8px" }}
+                              onClick={() => selectMatterSafely(m.matterCode)}
+                              onDoubleClick={() => selectMatterSafely(m.matterCode, "fullPage")}
+                              title="单击选中预览 · 双击进入单案详情"
+                            >
+                              <span className="font-mono-code">{m.matterCode}</span> {m.title}
+                              {m.nearestDueDate ? ` · ${m.nearestDueDate.slice(5)}` : ""}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          ) : overviewLayout === "board" ? (
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(220px, 1fr))", gap: 12, overflowX: "auto", alignItems: "start" }}>
+              {HEALTH_OPTIONS.map((hs) => {
+                const colMatters = filteredMatters.filter((m) => m.healthStatus === hs);
+                return (
+                  <div key={hs} className="ui-card" style={{ padding: 10, background: "var(--c-bg-subtle)", display: "flex", flexDirection: "column", gap: 8 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12.5, fontWeight: 700 }}>
+                      <span>{hs}</span>
+                      <span className="dl-chip">{colMatters.length}</span>
+                    </div>
+                    {colMatters.map((m) => {
+                      const st = projectStatsByCode.get(m.matterCode);
+                      const pct = st?.pct ?? 0;
+                      const mb = procedureBundles?.[m.matterCode];
+                      const isSelected = m.matterCode === selectedCode;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          className={`cases-matrix-cell ${isSelected ? "is-selected" : ""}`}
+                          onClick={() => selectMatterSafely(m.matterCode)}
+                          onDoubleClick={() => selectMatterSafely(m.matterCode, "fullPage")}
+                          title="单击选中预览 · 双击进入单案详情"
+                          style={{ padding: 10, textAlign: "left", background: "var(--c-bg-elevated)", gap: 6 }}
+                        >
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                              <ProjectProgressRing pct={pct} size={15} />
+                              <span className="font-mono-code" style={{ fontSize: 12, fontWeight: 700, color: "var(--c-primary)" }}>{m.matterCode}</span>
+                            </span>
+                            {mb && <span className="dl-chip dl-chip--r2" style={{ fontSize: 10 }}>{mb.trackDef.badgeLabel}</span>}
+                          </div>
+                          <div style={{ fontSize: 13, fontWeight: 600, color: "var(--c-text-heading)", lineHeight: 1.35 }}>{m.title}</div>
+                          {st && st.total > 0 && (
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, color: "var(--c-text-secondary)" }}>
+                              <div style={{ flex: 1, height: 4, borderRadius: 99, background: "var(--c-border)" }}>
+                                <div style={{ width: `${pct}%`, height: "100%", borderRadius: 99, background: pct >= 100 ? "var(--c-success)" : "var(--c-primary)" }} />
+                              </div>
+                              <span className="tabular-nums">{st.done}/{st.total}</span>
+                            </div>
+                          )}
+                          {st?.nextMilestone && (
+                            <div style={{ fontSize: 11, color: "var(--c-warning)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              ◆ {st.nextMilestone.title} ({st.nextMilestone.dueDate || "待定"})
+                            </div>
+                          )}
+                          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "var(--c-text-muted)" }}>
+                            <span>{m.clientGroup}</span>
+                            <span>{m.leadOwners || "单人承办"}</span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="ui-card" style={{ overflowX: "auto" }}>
+              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
+                <thead>
+                  <tr style={{ background: "var(--c-bg-subtle)", textAlign: "left", borderBottom: "1px solid var(--c-border)" }}>
+                    <th style={{ padding: "9px 12px" }}>案件</th>
+                    <th style={{ padding: "9px 10px" }}>程序健康度</th>
+                    <th style={{ padding: "9px 10px" }}>节点进度</th>
+                    <th style={{ padding: "9px 10px" }}>近期节点</th>
+                    <th style={{ padding: "9px 10px" }}>主办</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filteredMatters.map((m) => {
                     const st = projectStatsByCode.get(m.matterCode);
                     const pct = st?.pct ?? 0;
-                    const mb = procedureBundles?.[m.matterCode];
+                    const isSelected = m.matterCode === selectedCode;
                     return (
-                      <button
+                      <tr
                         key={m.id}
-                        type="button"
-                        className="ui-card"
-                        onClick={() => selectMatterSafely(m.matterCode, "split")}
-                        style={{ padding: 10, textAlign: "left", background: "var(--c-bg-elevated)", cursor: "pointer", display: "flex", flexDirection: "column", gap: 6 }}
+                        style={{
+                          borderBottom: "1px solid var(--c-border-light)",
+                          cursor: "pointer",
+                          background: isSelected ? "var(--c-bg-selected)" : undefined,
+                        }}
+                        onClick={() => selectMatterSafely(m.matterCode)}
+                        onDoubleClick={() => selectMatterSafely(m.matterCode, "fullPage")}
+                        title="单击选中预览 · 双击进入单案详情"
                       >
-                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <td style={{ padding: "9px 12px" }}>
+                          <div style={{ fontWeight: 600 }}>
+                            <span className="font-mono-code" style={{ color: "var(--c-primary)", marginRight: 6 }}>{m.matterCode}</span>
+                            {m.title}
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>{m.clientGroup} · {m.docketNo || m.patentNo}</div>
+                        </td>
+                        <td style={{ padding: "9px 10px" }}>{m.healthStatus}</td>
+                        <td style={{ padding: "9px 10px" }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                             <ProjectProgressRing pct={pct} size={15} />
-                            <span className="font-mono-code" style={{ fontSize: 12, fontWeight: 700, color: "var(--c-primary)" }}>{m.matterCode}</span>
-                          </span>
-                          {mb && <span className="dl-chip dl-chip--r2" style={{ fontSize: 10 }}>{mb.trackDef.badgeLabel}</span>}
-                        </div>
-                        <div style={{ fontSize: 13, fontWeight: 600, color: "var(--c-text-heading)", lineHeight: 1.35 }}>{m.title}</div>
-                        {st && st.total > 0 && (
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11, color: "var(--c-text-secondary)" }}>
-                            <div style={{ flex: 1, height: 4, borderRadius: 99, background: "var(--c-border)" }}>
-                              <div style={{ width: `${pct}%`, height: "100%", borderRadius: 99, background: pct >= 100 ? "var(--c-success)" : "var(--c-primary)" }} />
-                            </div>
-                            <span className="tabular-nums">{st.done}/{st.total}</span>
+                            <span className="tabular-nums">{st ? `${st.done}/${st.total} (${pct}%)` : "0/0"}</span>
                           </div>
-                        )}
-                        {st?.nextMilestone && (
-                          <div style={{ fontSize: 11, color: "var(--c-warning)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            ◆ {st.nextMilestone.title} ({st.nextMilestone.dueDate || "待定"})
-                          </div>
-                        )}
-                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "var(--c-text-muted)" }}>
-                          <span>{m.clientGroup}</span>
-                          <span>{m.leadOwners || "单人承办"}</span>
-                        </div>
-                      </button>
+                        </td>
+                        <td style={{ padding: "9px 10px", fontSize: 12 }}>
+                          {st?.nextMilestone ? (
+                            <span style={{ color: "var(--c-warning)" }}>
+                              ◆ {st.nextMilestone.title} · {st.nextMilestone.dueDate || "待定"}
+                            </span>
+                          ) : (
+                            <span style={{ color: "var(--c-text-muted)" }}>{m.isQuietWaiting ? "待官方通知" : "暂无近期节点"}</span>
+                          )}
+                        </td>
+                        <td style={{ padding: "9px 10px", fontSize: 12 }}>{m.leadOwners || "—"}</td>
+                      </tr>
                     );
                   })}
-                </div>
-              );
-            })}
-          </div>
-        ) : (
-          <div className="ui-card" style={{ overflowX: "auto" }}>
-            <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12.5 }}>
-              <thead>
-                <tr style={{ background: "var(--c-bg-subtle)", textAlign: "left", borderBottom: "1px solid var(--c-border)" }}>
-                  <th style={{ padding: "9px 12px" }}>项目 / 案件</th>
-                  <th style={{ padding: "9px 10px" }}>程序健康度</th>
-                  <th style={{ padding: "9px 10px" }}>任务进度</th>
-                  <th style={{ padding: "9px 10px" }}>下一里程碑 (Milestone)</th>
-                  <th style={{ padding: "9px 10px" }}>主办</th>
-                </tr>
-              </thead>
-              <tbody>
-                {filteredMatters.map((m) => {
-                  const st = projectStatsByCode.get(m.matterCode);
-                  const pct = st?.pct ?? 0;
-                  return (
-                    <tr
-                      key={m.id}
-                      style={{ borderBottom: "1px solid var(--c-border-light)", cursor: "pointer" }}
-                      onClick={() => selectMatterSafely(m.matterCode, "split")}
-                    >
-                      <td style={{ padding: "9px 12px" }}>
-                        <div style={{ fontWeight: 600 }}>
-                          <span className="font-mono-code" style={{ color: "var(--c-primary)", marginRight: 6 }}>{m.matterCode}</span>
-                          {m.title}
-                        </div>
-                        <div style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>{m.clientGroup} · {m.docketNo || m.patentNo}</div>
-                      </td>
-                      <td style={{ padding: "9px 10px" }}>{m.healthStatus}</td>
-                      <td style={{ padding: "9px 10px" }}>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                          <ProjectProgressRing pct={pct} size={15} />
-                          <span className="tabular-nums">{st ? `${st.done}/${st.total} (${pct}%)` : "0/0"}</span>
-                        </div>
-                      </td>
-                      <td style={{ padding: "9px 10px", fontSize: 12 }}>
-                        {st?.nextMilestone ? (
-                          <span style={{ color: "var(--c-warning)" }}>
-                            ◆ {st.nextMilestone.title} · {st.nextMilestone.dueDate || "待定"}
-                          </span>
-                        ) : (
-                          <span style={{ color: "var(--c-text-muted)" }}>{m.isQuietWaiting ? "待官方通知" : "暂无近期节点"}</span>
-                        )}
-                      </td>
-                      <td style={{ padding: "9px 10px", fontSize: 12 }}>{m.leadOwners || "—"}</td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
       ) : (
       <div
         className="casy-cases-grid"
@@ -856,7 +1344,7 @@ export const CasesView: React.FC<Props> = ({
                 className="btn-primary"
                 style={{ fontSize: 12, padding: "5px 10px", flexShrink: 0 }}
                 onClick={() => onOpenCaseIntake()}
-                title="智能立案 · 四轨建档"
+                title="新建案件"
               >
                 <Plus size={13} /> 立案
               </button>
@@ -941,7 +1429,7 @@ export const CasesView: React.FC<Props> = ({
                 type="button"
                 onClick={() => selectMatterSafely(m.matterCode)}
                 onDoubleClick={() => selectMatterSafely(m.matterCode, "fullPage")}
-                title="单击切换 · 双击进入全屏办案主页"
+                title="单击选中 · 双击进入单案详情"
                 className={`ui-hairline-row ${active ? "is-selected" : ""}`}
                 style={{
                   border: 0,
@@ -1012,7 +1500,7 @@ export const CasesView: React.FC<Props> = ({
               style={{ fontSize: 12, padding: "4px 10px" }}
               onClick={() => setCaseViewMode("split")}
             >
-              <ArrowLeft size={12} /> 返回分栏列表
+              <ArrowLeft size={12} /> 返回分栏台账
             </button>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <span style={{ fontSize: 11.5, color: "var(--c-text-secondary)" }}>快速切换案件：</span>
@@ -1246,9 +1734,9 @@ export const CasesView: React.FC<Props> = ({
                       className="btn-ghost"
                       style={{ fontSize: 12 }}
                       onClick={() => setCaseViewMode("fullPage")}
-                      title="全屏专注本案"
+                      title="进入单案详情"
                     >
-                      <Maximize2 size={13} /> 全屏
+                      <Maximize2 size={13} /> 单案详情
                     </button>
                   )}
                   <button type="button" className="btn-secondary" onClick={() => onOpenQuickCapture(detail.matter.matterCode)}>
@@ -1256,7 +1744,7 @@ export const CasesView: React.FC<Props> = ({
                   </button>
                   {onOpenPocket && (
                     <button type="button" className="btn-secondary" onClick={() => onOpenPocket([], detail.matter.matterCode)}>
-                      <Inbox size={13} /> 投材料
+                      <Inbox size={13} /> 归档文件
                     </button>
                   )}
                   <button
@@ -1342,8 +1830,8 @@ export const CasesView: React.FC<Props> = ({
                       count: detail.nodes.filter((n) => !isNodeClosed(n.status)).length,
                     },
                     { id: "dossier", label: "案卷材料", count: matterDossier.length },
-                    { id: "contacts", label: "通讯录与干系人" },
-                    { id: "profile", label: profileDirty ? "完整档案与审理人 · 未保存" : "完整档案与审理人" },
+                    { id: "contacts", label: "案件干系人" },
+                    { id: "profile", label: profileDirty ? "程序档案与审理信息 · 未保存" : "程序档案与审理信息" },
                   ]}
                 />
                 {hasUnsavedChanges && (
@@ -1359,36 +1847,92 @@ export const CasesView: React.FC<Props> = ({
               {/* TAB 1: SCHEDULE, RECOMMENDER & EVENTS */}
               {detailTab === "plan" && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-                  {/* 1-line Editable Stage Summary */}
-                  <div className="ui-panel-subtle" style={{ padding: "10px 12px", display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-                    <span style={{ fontSize: 12, fontWeight: 700, color: "var(--c-primary)" }}>阶段综述：</span>
-                    <input
-                      className="input-token"
-                      style={{ flex: "1 1 280px", fontSize: 12.5 }}
-                      value={stageEdit}
-                      onChange={(e) => setStageEdit(e.target.value)}
-                      placeholder="一句话概括最新实质推进…"
-                    />
-                    <CustomSelect
-                      compact
-                      width={136}
-                      value={healthEdit}
-                      onChange={setHealthEdit}
-                      options={HEALTH_OPTIONS.map((v) => ({ value: v, label: v }))}
-                    />
-                    {stageDirty && (
-                      <span className="dl-chip dl-chip--review" style={{ fontSize: 10.5 }}>
-                        有未保存修改
-                      </span>
+                  {/* Stage Summary + AI Preview Comparison */}
+                  <div className="ui-panel-subtle" style={{ padding: "10px 12px", display: "flex", flexDirection: "column", gap: 8 }}>
+                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                      <span style={{ fontSize: 12, fontWeight: 700, color: "var(--c-primary)" }}>阶段综述：</span>
+                      <input
+                        className="input-token"
+                        style={{ flex: "1 1 260px", fontSize: 12.5 }}
+                        value={stageEdit}
+                        onChange={(e) => setStageEdit(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (isImeComposing(e)) return;
+                        }}
+                        placeholder="输入当前阶段进展…"
+                      />
+                      <CustomSelect
+                        compact
+                        width={136}
+                        value={healthEdit}
+                        onChange={setHealthEdit}
+                        options={HEALTH_OPTIONS.map((v) => ({ value: v, label: v }))}
+                      />
+                      {stageDirty && (
+                        <span className="dl-chip dl-chip--review" style={{ fontSize: 10.5 }}>
+                          有未保存修改
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        className={stageDirty ? "btn-primary" : "btn-secondary"}
+                        style={{ fontSize: 12 }}
+                        onClick={() => void handleSaveStageSummary()}
+                      >
+                        <Check size={12} /> 保存综述
+                      </button>
+                    </div>
+                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                      <input
+                        className="input-token"
+                        style={{ flex: "1 1 220px", fontSize: 12 }}
+                        value={stageShortNote}
+                        onChange={(e) => setStageShortNote(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (isImeComposing(e)) return;
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void handleGenerateStageSummaryAi();
+                          }
+                        }}
+                        placeholder="补充一句最新动态（可选），结合近期节点与进展记录归纳…"
+                      />
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ fontSize: 12, color: "var(--c-primary)" }}
+                        disabled={stageAiLoading}
+                        onClick={() => void handleGenerateStageSummaryAi()}
+                      >
+                        <Sparkles size={12} /> {stageAiLoading ? "归纳中…" : "AI 归纳进展"}
+                      </button>
+                    </div>
+                    {stageAiPreview && (
+                      <AiPreviewFillCard
+                        title="阶段进展摘要对比"
+                        aiUsed={stageAiPreview.aiUsed}
+                        chips={[
+                          { label: `参考 ${stageAiPreview.referencedCount} 条节点与记录` },
+                        ]}
+                        beforeText={stageEdit}
+                        afterText={stageAiPreview.stageSummary}
+                        beforeLabel="原文"
+                        afterLabel="建议摘要"
+                        fields={
+                          stageAiPreview.suggestedNextStep
+                            ? [{ label: "建议下步", value: stageAiPreview.suggestedNextStep }]
+                            : []
+                        }
+                        adoptLabel="采纳填入"
+                        loading={stageAiLoading}
+                        onAdopt={() => {
+                          setStageEdit(stageAiPreview.stageSummary);
+                          setStageAiPreview(null);
+                        }}
+                        onRegenerate={() => void handleGenerateStageSummaryAi()}
+                        onDismiss={() => setStageAiPreview(null)}
+                      />
                     )}
-                    <button
-                      type="button"
-                      className={stageDirty ? "btn-primary" : "btn-secondary"}
-                      style={{ fontSize: 12 }}
-                      onClick={() => void handleSaveStageSummary()}
-                    >
-                      <Check size={12} /> 保存综述
-                    </button>
                   </div>
 
                   {/* Toolbar: Hide Closed + WBS/Board Switch + Recommender */}
@@ -1424,7 +1968,7 @@ export const CasesView: React.FC<Props> = ({
                         style={{ fontSize: 12 }}
                         onClick={() => setShowRecommender((v) => !v)}
                       >
-                        <Sparkles size={12} /> {showRecommender ? "收起流程推演" : "⚡ 按剧本推演下步节点"}
+                        <Sparkles size={12} /> {showRecommender ? "收起推荐" : "推荐后续节点"}
                       </button>
                       {onOpenTaskCreate && (
                         <button
@@ -1438,11 +1982,11 @@ export const CasesView: React.FC<Props> = ({
                             })
                           }
                         >
-                          <Plus size={12} /> 新建本案任务 / 邮件拆解
+                          <Plus size={12} /> 新建排期节点
                         </button>
                       )}
                       <button type="button" className="btn-secondary" style={{ fontSize: 12 }} onClick={() => onOpenQuickCapture(detail.matter.matterCode)}>
-                        <Plus size={12} /> 大口袋录入
+                        <Plus size={12} /> 快速录入
                       </button>
                     </div>
                   </div>
@@ -1532,9 +2076,9 @@ export const CasesView: React.FC<Props> = ({
                           className="btn-secondary"
                           style={{ height: 28, fontSize: 12 }}
                           onClick={() => setWorkflowStudioOpen(true)}
-                          title="打开程序模板工作坊：预览并勾选用步、编辑自定义模板或精算法定期限"
+                          title="打开程序模板库，预览步骤并计算法定期限"
                         >
-                          <ListChecks size={12} /> 预览并选步 / 模板工坊
+                          <ListChecks size={12} /> 程序模板库
                         </button>
                       </div>
 
@@ -1592,7 +2136,7 @@ export const CasesView: React.FC<Props> = ({
                   {showRecommender && (
                     <div className="ui-panel-subtle" style={{ padding: 12 }}>
                       <NodeRecommendationPanel
-                        title={`${detail.matter.matterCode} · 智能流程推演`}
+                        title={`${detail.matter.matterCode} · 后续节点推荐`}
                         request={{
                           mode: "matter_flow",
                           matterCode: detail.matter.matterCode,
@@ -1622,7 +2166,9 @@ export const CasesView: React.FC<Props> = ({
                         { id: "done", label: "已完成", target: "已完成", fn: (n: NodeItem) => isNodeClosed(n.status) },
                       ].map((col) => {
                         const colItems = detail.nodes.filter(col.fn);
-                        const hovered = caseDragPos?.hoverTarget === col.target;
+                        const hovered =
+                          caseDragPos?.hoverTarget === col.target ||
+                          todoDrag?.hoverTarget === col.target;
                         return (
                           <div
                             key={col.id}
@@ -1667,7 +2213,7 @@ export const CasesView: React.FC<Props> = ({
                                       setCaseDragPos(null);
                                       if (!targetStatus || targetStatus === cn.status) return;
                                       if (targetStatus === "已完成") {
-                                        onCompleteNode(cn, "案件看板拖入办结");
+                                        onCompleteNode(cn, "看板拖入完成");
                                         return;
                                       }
                                       try {
@@ -1864,15 +2410,178 @@ export const CasesView: React.FC<Props> = ({
                     </>
                   )}
 
-                  {/* Process Events Chronicle & Promotion Loop */}
+                  {/* Layer 2: Scoped Case QuickTodo Companion Pool (auto-folds when formal nodes > 0) */}
+                  {(() => {
+                    const todoPoolCollapsed = shouldAutoCollapseCompanionPool(
+                      detail.nodes.length,
+                      manualTodoPoolOpen
+                    );
+                    return (
+                      <div className="companion-pool-tray">
+                        <button
+                          type="button"
+                          className="companion-pool-header"
+                          onClick={() => setManualTodoPoolOpen(todoPoolCollapsed)}
+                          aria-expanded={!todoPoolCollapsed}
+                        >
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                            {todoPoolCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                            <span>
+                              {formatCompanionSummaryLabel(
+                                "本案轻待办池",
+                                openMatterTodos.length,
+                                todoPoolCollapsed,
+                                "可快速添加临时提醒"
+                              )}
+                            </span>
+                            {doneMatterTodos.length > 0 && (
+                              <span style={{ fontSize: 11, color: "var(--c-text-muted)", fontWeight: 500 }}>
+                                · 已处理 {doneMatterTodos.length}
+                              </span>
+                            )}
+                          </span>
+                          <span style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>
+                            {todoPoolCollapsed ? "展开" : "收起"}
+                          </span>
+                        </button>
+                        {!todoPoolCollapsed && (
+                          <div className="companion-pool-body">
+                            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                              <input
+                                className="input-token"
+                                style={{ flex: 1, fontSize: 12, padding: "4px 8px" }}
+                                placeholder={`记一条 ${detail.matter.matterCode} 临时待办，回车添加…`}
+                                value={todoDraftTitle}
+                                onChange={(e) => setTodoDraftTitle(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (isImeComposing(e)) return;
+                                  if (e.key === "Enter" && todoDraftTitle.trim()) {
+                                    e.preventDefault();
+                                    void handleCreateCaseTodo();
+                                  }
+                                }}
+                              />
+                              <button
+                                type="button"
+                                className="btn-secondary"
+                                style={{ fontSize: 11.5, padding: "4px 9px" }}
+                                disabled={todoCreating || !todoDraftTitle.trim()}
+                                onClick={() => void handleCreateCaseTodo()}
+                              >
+                                <Plus size={12} /> 记待办
+                              </button>
+                            </div>
+                            {openMatterTodos.length === 0 ? (
+                              <div style={{ fontSize: 11.5, color: "var(--c-text-muted)", padding: "4px 2px" }}>
+                                暂无本案轻待办。需要纳入法定排期时可一键转为正式节点。
+                              </div>
+                            ) : (
+                              <div className="ui-hairline-list">
+                                {openMatterTodos.map((qt) => (
+                                  <div
+                                    key={qt.id}
+                                    className="ui-hairline-row"
+                                    style={{ padding: "5px 4px", gap: 8 }}
+                                    onPointerDown={
+                                      planSubMode === "board"
+                                        ? (ev) => {
+                                            if (ev.button !== 0) return;
+                                            const targetEl = ev.target as HTMLElement | null;
+                                            if (targetEl?.closest("button,input")) return;
+                                            beginPointerDrag({
+                                              startX: ev.clientX,
+                                              startY: ev.clientY,
+                                              hitAttr: "data-case-kanban-target",
+                                              onMove: (x, y, hoverTarget) =>
+                                                setTodoDrag({ todo: qt, x, y, hoverTarget }),
+                                              onCancel: () => setTodoDrag(null),
+                                              onDrop: async (targetStatus) => {
+                                                setTodoDrag(null);
+                                                if (!targetStatus) return;
+                                                await handlePromoteCaseTodoToNode(qt, targetStatus);
+                                              },
+                                            });
+                                          }
+                                        : undefined
+                                    }
+                                    title={
+                                      planSubMode === "board"
+                                        ? "可拖拽到上方看板列直接转为正式节点"
+                                        : undefined
+                                    }
+                                  >
+                                    <label style={{ display: "flex", alignItems: "center", gap: 7, flex: 1, minWidth: 0, cursor: "pointer", fontSize: 12 }}>
+                                      <input
+                                        type="checkbox"
+                                        checked={qt.done}
+                                        onChange={() => void handleToggleCaseTodo(qt)}
+                                      />
+                                      <span style={{ color: "var(--c-text-heading)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                        {qt.title}
+                                      </span>
+                                      {qt.dueDate && (
+                                        <span className="font-mono-code" style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>
+                                          {qt.dueDate}
+                                        </span>
+                                      )}
+                                    </label>
+                                    <button
+                                      type="button"
+                                      className="btn-ghost"
+                                      style={{ fontSize: 11, padding: "2px 7px", color: "var(--c-primary)", flexShrink: 0 }}
+                                      onClick={() => void handlePromoteCaseTodoToNode(qt)}
+                                      title="转为正式排期节点"
+                                    >
+                                      <ArrowUpRight size={11} /> 转为正式节点
+                                    </button>
+                                  </div>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {todoDrag && (
+                    <div
+                      style={{
+                        position: "fixed",
+                        left: todoDrag.x + 12,
+                        top: todoDrag.y + 12,
+                        zIndex: 145,
+                        pointerEvents: "none",
+                        padding: "6px 11px",
+                        borderRadius: 8,
+                        background: "var(--c-bg-elevated)",
+                        border: "1.5px solid var(--c-primary)",
+                        boxShadow: "var(--c-shadow-pop)",
+                        fontSize: 12,
+                        fontWeight: 700,
+                        maxWidth: 240,
+                      }}
+                    >
+                      {todoDrag.todo.title}
+                      {todoDrag.hoverTarget && (
+                        <span style={{ marginLeft: 8, color: "var(--c-primary)" }}>
+                          → 转为节点 ({todoDrag.hoverTarget})
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Layer 3: Process Events & Promotion Loop */}
                   <CaseEventsTimeline
                     matterCode={detail.matter.matterCode}
+                    matterTitle={detail.matter.title}
                     events={detail.events}
                     matterNodes={detail.nodes}
                     onRefreshDetail={() => loadDetail(detail.matter.matterCode)}
                     onMutated={onMutated}
                     onInspectNode={onInspectNode}
                     onEditEvent={onOpenEventModal ? (ev) => onOpenEventModal({ event: ev }) : undefined}
+                    onPromoteEventToNode={onPromoteEventToNode}
                     onTriggerSeal={onTriggerSeal}
                   />
                 </div>
@@ -1888,18 +2597,18 @@ export const CasesView: React.FC<Props> = ({
                     <div style={{ display: "flex", gap: 8 }}>
                       {onOpenPocket && (
                         <button type="button" className="btn-primary" style={{ fontSize: 12 }} onClick={() => onOpenPocket([], detail.matter.matterCode)}>
-                          <Inbox size={13} /> 丢入文件归档至本案
+                          <Inbox size={13} /> 归档文件至本案
                         </button>
                       )}
                       <button type="button" className="btn-secondary" style={{ fontSize: 12 }} onClick={() => onJumpToDossier(detail.matter.matterCode)}>
-                        <FolderOpenDot size={13} /> 在案卷库全屏浏览
+                        <FolderOpenDot size={13} /> 在案卷库查看
                       </button>
                     </div>
                   </div>
                   <div className="ui-hairline-list">
                     {matterDossier.length === 0 ? (
                       <div style={{ padding: 24, textAlign: "center", color: "var(--c-text-secondary)" }}>
-                        本案暂无已登记卷宗材料，可直接拖拽文件到窗口或点击右上角「投材料」。
+                        本案暂无已归档卷宗材料，可点击右上角「归档文件」录入。
                       </div>
                     ) : (
                       matterDossier.map((d) => (
@@ -1958,7 +2667,7 @@ export const CasesView: React.FC<Props> = ({
                         disabled={savingProfile}
                         onClick={() => void handleSaveFullProfile()}
                       >
-                        <Check size={13} /> {savingProfile ? "保存中…" : "保存完整档案与审理人"}
+                        <Check size={13} /> {savingProfile ? "保存中…" : "保存程序档案"}
                       </button>
                     </div>
 

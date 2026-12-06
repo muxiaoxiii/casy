@@ -150,7 +150,7 @@ export const EventRecordModal: React.FC<Props> = ({
       });
       setPreview(res);
     } catch (e) {
-      setError(`AI 补充预览失败：${String(e)}`);
+      setError(`AI 辅助整理失败：${String(e)}`);
     } finally {
       setAiLoading(false);
     }
@@ -183,7 +183,7 @@ export const EventRecordModal: React.FC<Props> = ({
       return;
     }
     if (!opts.ttl.trim()) {
-      setError("请填写事件标题（或点击「✨ AI 补充细节预览」自动生成）。");
+      setError("请填写事件标题（或点击「AI 辅助整理」生成）。");
       return;
     }
     setSaving(true);
@@ -343,12 +343,12 @@ export const EventRecordModal: React.FC<Props> = ({
                 borderColor: "color-mix(in srgb, var(--c-accent) 34%, transparent)",
               }}
             >
-              {isEdit ? "编辑过程事件" : "记录案件事件"}
+              {isEdit ? "编辑过程事件" : "过程事件记录"}
             </span>
             <strong style={{ fontSize: 14.5 }}>
               {isEdit
                 ? `${initialEvent?.matterCode} · ${initialEvent?.eventDate}`
-                : "选案子 · 简述经过 · AI 补充细节预览填入"}
+                : "选择案件 · 简述经过 · AI 辅助整理"}
             </strong>
           </div>
           <button
@@ -434,7 +434,7 @@ export const EventRecordModal: React.FC<Props> = ({
                 }}
               >
                 <span style={{ fontSize: 11.5, color: "var(--c-text-secondary)" }}>
-                  简单描述发生了什么（可口语输入，AI 会自动补全规范标题、分类与结构化详情）
+                  简述经过（支持口语输入，可由 AI 整理标题、分类与详情）
                 </span>
                 <button
                   type="button"
@@ -507,7 +507,7 @@ export const EventRecordModal: React.FC<Props> = ({
 
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <span style={{ fontSize: 11, color: "var(--c-text-muted)" }}>
-                快捷键 ⌘+Enter 生成预览 · 若当前未配置大模型，会自动用本地规则提炼
+                快捷键 ⌘+Enter 生成预览（未配置大模型时使用本地规则整理）
               </span>
               <button
                 type="button"
@@ -522,7 +522,7 @@ export const EventRecordModal: React.FC<Props> = ({
                 onClick={() => void handleGenerateAiPreview()}
               >
                 <Sparkles size={13} />
-                {aiLoading ? "AI 补充提炼中…" : "AI 补充细节 → 预览"}
+                {aiLoading ? "AI 整理中…" : "AI 辅助整理"}
               </button>
             </div>
           </div>
@@ -533,7 +533,7 @@ export const EventRecordModal: React.FC<Props> = ({
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                   <span className="dl-chip" style={{ fontSize: 10.5 }}>
-                    {preview.aiUsed ? "✨ AI 智能补充预览" : "⚡ 本地规则结构化预览"}
+                    {preview.aiUsed ? "AI 辅助整理" : "本地规则整理"}
                   </span>
                   <span className="dl-chip" style={{ fontSize: 10.5 }}>{preview.category}</span>
                   <span className="font-mono-code" style={{ fontSize: 11.5, fontWeight: 700, color: "var(--c-primary)" }}>

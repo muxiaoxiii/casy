@@ -38,6 +38,8 @@ import type {
   DeadlineResult,
   DossierCollectionSummary,
   DossierEntry,
+  DossierEvidenceAiInput,
+  DossierEvidenceAiPreview,
   DossierInspectResult,
   DossierPageResult,
   DossierQueryRequest,
@@ -58,6 +60,8 @@ import type {
   FocusSession,
   FolderTidyPlan,
   FollowupTaskResult,
+  JournalDraftAiInput,
+  JournalDraftAiPreview,
   JournalNote,
   LegalPlaybook,
   LoadedSession,
@@ -94,6 +98,8 @@ import type {
   SandboxStatus,
   SaveAiConfigInput,
   SaveFeishuConfigInput,
+  StageSummaryAiInput,
+  StageSummaryAiPreview,
   StatutoryRuleMeta,
   SyncExecuteResult,
   SyncPreviewResult,
@@ -332,6 +338,10 @@ export const api = {
     invoke<ProcessEvent>("update_event", { eventId, patch }),
   enrichEventDraftAi: (input: EventAiDraftInput) =>
     invoke<EventAiDraftPreview>("enrich_event_draft_ai", { input }),
+  enrichStageSummaryAi: (input: StageSummaryAiInput) =>
+    invoke<StageSummaryAiPreview>("enrich_stage_summary_ai", { input }),
+  enrichJournalDraftAi: (input: JournalDraftAiInput) =>
+    invoke<JournalDraftAiPreview>("enrich_journal_draft_ai", { input }),
   listFiles: (matterCode?: string) => invoke<MatterFile[]>("list_files", { matterCode }),
   listWorkflows: () => invoke<WorkflowTemplate[]>("list_workflows"),
   applyWorkflow: (templateCode: string, matterCode: string, anchorDate: string) =>
@@ -865,6 +875,8 @@ export const api = {
     }),
   dossierExportEvidenceDocx: (collectionId: number, customTitle?: string) =>
     invoke<ExportResult>("dossier_export_evidence_docx", { collectionId, customTitle }),
+  dossierEnrichEvidenceAi: (input: DossierEvidenceAiInput) =>
+    invoke<DossierEvidenceAiPreview>("dossier_enrich_evidence_ai", { input }),
 
   // WebDAV Sync & Cloud Dossier Follower
   webdavGetStatus: () => invoke<WebDavConfigStatus>("webdav_get_status"),

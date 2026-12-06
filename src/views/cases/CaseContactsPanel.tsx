@@ -260,7 +260,7 @@ export const CaseContactsPanel: React.FC<Props> = ({
               取消
             </button>
             <button type="submit" className="btn-primary" style={{ fontSize: 12 }} disabled={saving || !name.trim()}>
-              <Plus size={12} /> {saving ? "保存中..." : editingId ? "保存更新" : "写入通讯录"}
+              <Plus size={12} /> {saving ? "保存中..." : editingId ? "保存更新" : "保存干系人"}
             </button>
           </div>
         </form>
@@ -269,11 +269,11 @@ export const CaseContactsPanel: React.FC<Props> = ({
       {/* Contacts Directory Cards */}
       {loading && contacts.length === 0 ? (
         <div style={{ padding: 24, textAlign: "center", fontSize: 12.5, color: "var(--c-text-secondary)" }}>
-          正在读取本案通讯录…
+          正在加载案件干系人…
         </div>
       ) : filtered.length === 0 ? (
-        <div className="ui-panel-subtle" style={{ padding: 24, textAlign: "center", fontSize: 12.5, color: "var(--c-text-secondary)" }}>
-          暂无匹配角色的干系人记录，点击右上角「新增干系人」录入合议庭、审查员或客户对接人。
+        <div className="ui-panel-subtle" style={{ padding: 20, textAlign: "center", fontSize: 12.5, color: "var(--c-text-secondary)" }}>
+          暂无匹配的案件干系人
         </div>
       ) : (
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 10 }}>

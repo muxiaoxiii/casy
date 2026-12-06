@@ -120,8 +120,8 @@ function orderNodesWithHierarchy(list: NodeItem[]): Array<{ node: NodeItem; dept
 export const ScheduleView: React.FC<Props> = ({
   nodes,
   matters,
-  events = [],
-  quickTodos = [],
+  events,
+  quickTodos,
   today,
   initialSubTab,
   onMutated,
@@ -141,6 +141,39 @@ export const ScheduleView: React.FC<Props> = ({
   onTriggerSeal,
 }) => {
   const safeToday = today || localTodayYmd();
+  const [fallbackEvents, setFallbackEvents] = useState<ProcessEvent[]>([]);
+  const [fallbackTodos, setFallbackTodos] = useState<QuickTodo[]>([]);
+
+  useEffect(() => {
+    if (events !== undefined) return;
+    let active = true;
+    api
+      .listEvents(undefined, 150)
+      .then((res) => {
+        if (active) setFallbackEvents(res);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [events]);
+
+  useEffect(() => {
+    if (quickTodos !== undefined) return;
+    let active = true;
+    api
+      .quickTodoList(false)
+      .then((res) => {
+        if (active) setFallbackTodos(res);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [quickTodos]);
+
+  const resolvedEvents = events ?? fallbackEvents;
+  const resolvedQuickTodos = quickTodos ?? fallbackTodos;
   const [subTab, setSubTab] = useViewMemory<"board" | "gantt" | "calendar" | "ledger">(
     "schedule.subTab",
     initialSubTab && initialSubTab !== "reports" ? initialSubTab : "board"
@@ -261,7 +294,7 @@ export const ScheduleView: React.FC<Props> = ({
 
   const filteredEvents = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return events.filter((ev) => {
+    return resolvedEvents.filter((ev) => {
       if (filters.matterFilter !== "全部" && ev.matterCode !== filters.matterFilter) return false;
       if (filters.clientFilter !== "全部") {
         const m = matterByCode.get(ev.matterCode);
@@ -274,11 +307,11 @@ export const ScheduleView: React.FC<Props> = ({
       }
       return true;
     });
-  }, [events, filters.matterFilter, filters.clientFilter, search, matterByCode]);
+  }, [resolvedEvents, filters.matterFilter, filters.clientFilter, search, matterByCode]);
 
   const filteredQuickTodos = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return quickTodos.filter((qt) => {
+    return resolvedQuickTodos.filter((qt) => {
       if (filters.matterFilter !== "全部" && qt.matterCode !== filters.matterFilter) return false;
       if (filters.clientFilter !== "全部") {
         if (!qt.matterCode) return false;
@@ -291,7 +324,123 @@ export const ScheduleView: React.FC<Props> = ({
       }
       return true;
     });
-  }, [quickTodos, filters.matterFilter, filters.clientFilter, search, matterByCode]);
+  }, [resolvedQuickTodos, filters.matterFilter, filters.clientFilter, search, matterByCode]);
+
+  const handleCreateEvent = useCallback(
+    (opts?: { matterCode?: string; eventDate?: string; rawText?: string }) => {
+      if (onOpenEventModal) {
+        onOpenEventModal(opts);
+      } else {
+        onOpenQuickCapture(opts?.matterCode);
+      }
+    },
+    [onOpenEventModal, onOpenQuickCapture]
+  );
+
+  const handleInspectEvent = useCallback(
+    (ev: ProcessEvent) => {
+      if (onOpenEventModal) {
+        onOpenEventModal({
+          event: ev,
+          matterCode: ev.matterCode,
+          eventDate: ev.eventDate,
+        });
+      } else {
+        onOpenMatter(ev.matterCode);
+      }
+    },
+    [onOpenEventModal, onOpenMatter]
+  );
+
+  const handlePromoteEventToNode = useCallback(
+    async (ev: ProcessEvent, dueDate?: string, nodeKind?: string) => {
+      const created = await api.promoteEventToNode(
+        ev.id,
+        dueDate || ev.eventDate || safeToday,
+        nodeKind || (ev.category === "送达/官文" ? "法定期限" : "内部任务")
+      );
+      onMutated();
+      onTriggerSeal("已转为正式节点", `${created.nodeCode} · ${created.title}`, "gold");
+      return created;
+    },
+    [safeToday, onMutated, onTriggerSeal]
+  );
+
+  const handleToggleQuickTodo = useCallback(
+    async (id: number, done: boolean) => {
+      if (onToggleQuickTodo) {
+        return onToggleQuickTodo(id, done);
+      }
+      const updated = await api.quickTodoToggle(id, done);
+      setFallbackTodos((prev) => prev.map((t) => (t.id === id ? updated : t)));
+      onMutated();
+      return updated;
+    },
+    [onToggleQuickTodo, onMutated]
+  );
+
+  const handleCreateQuickTodo = useCallback(
+    async (title: string, matterCode?: string, dueDate?: string) => {
+      if (onCreateQuickTodo) {
+        return onCreateQuickTodo(title, matterCode, dueDate);
+      }
+      const created = await api.quickTodoCreate(title, matterCode, dueDate);
+      setFallbackTodos((prev) => [created, ...prev]);
+      onMutated();
+      return created;
+    },
+    [onCreateQuickTodo, onMutated]
+  );
+
+  const handlePromoteTodoToNode = useCallback(
+    async (
+      todo: QuickTodo,
+      targetStatusOrPatch?: string | { status?: string; dueDate?: string; nodeKind?: string }
+    ) => {
+      const patch =
+        typeof targetStatusOrPatch === "string"
+          ? { status: targetStatusOrPatch }
+          : targetStatusOrPatch;
+      const mc =
+        todo.matterCode?.trim() ||
+        (filters.matterFilter !== "全部" ? filters.matterFilter : matters[0]?.matterCode || "");
+      if (!mc) {
+        onTriggerSeal("请先选择所属案件", "待办转为正式节点需要关联案件", "oxblood");
+        return;
+      }
+      const targetDue = patch?.dueDate ?? (todo.dueDate || "");
+      const created = await api.createNode({
+        matterCode: mc,
+        title: todo.title,
+        nodeKind: patch?.nodeKind ?? "内部任务",
+        dateCertainty: targetDue ? "内部目标" : "预计窗口",
+        dueDate: targetDue || undefined,
+        status: patch?.status ?? "未开始",
+        sourceRef: `轻量待办 #${todo.id}`,
+      });
+      await handleToggleQuickTodo(todo.id, true);
+      onMutated();
+      onTriggerSeal("待办已转为正式节点", `${created.nodeCode} · ${created.title}`, "gold");
+      return created;
+    },
+    [filters.matterFilter, matters, handleToggleQuickTodo, onMutated, onTriggerSeal]
+  );
+
+  const handleCreateNode = useCallback(
+    async (input: {
+      matterCode: string;
+      title: string;
+      nodeKind?: string;
+      dateCertainty?: string;
+      startDate?: string;
+      dueDate?: string;
+    }) => {
+      const created = await api.createNode(input);
+      onMutated();
+      return created;
+    },
+    [onMutated]
+  );
 
   const metrics = useMemo(() => {
     const total = filteredNodes.length;
@@ -422,10 +571,10 @@ export const ScheduleView: React.FC<Props> = ({
           value={subTab}
           onChange={setSubTab}
           items={[
-            { id: "board", label: "看板流 Board", count: filteredNodes.filter((n) => !isNodeClosed(n.status)).length },
-            { id: "gantt", label: "双轨甘特轴" },
+            { id: "board", label: "看板", count: filteredNodes.filter((n) => !isNodeClosed(n.status)).length },
+            { id: "gantt", label: "甘特排期" },
             { id: "calendar", label: "节假日历" },
-            { id: "ledger", label: "行内编辑台账", count: filteredNodes.length },
+            { id: "ledger", label: "排期台账", count: filteredNodes.length },
           ]}
         />
 
@@ -660,7 +809,7 @@ export const ScheduleView: React.FC<Props> = ({
             当前筛选条件下暂无排期节点
           </div>
           <div style={{ fontSize: 12, color: "var(--c-text-secondary)" }}>
-            可重置组合条件，或直接按当前聚焦案件新建一条排期节点
+            可重置筛选条件，或按当前案件新建排期
           </div>
           <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
             <button type="button" className="btn-secondary" onClick={resetFilters}>
@@ -689,6 +838,10 @@ export const ScheduleView: React.FC<Props> = ({
               nodes={filteredNodes}
               matters={matters}
               matterFilter={filters.matterFilter}
+              quickTodos={filteredQuickTodos}
+              onToggleQuickTodo={handleToggleQuickTodo}
+              onCreateQuickTodo={handleCreateQuickTodo}
+              onPromoteTodoToNode={handlePromoteTodoToNode}
               onUpdateNodeOptimistic={onUpdateNodeOptimistic}
               onCompleteNode={onCompleteNode}
               onInspectNode={onInspectNode}
@@ -706,6 +859,11 @@ export const ScheduleView: React.FC<Props> = ({
               onUpdateNodeOptimistic={onUpdateNodeOptimistic}
               onInspectNode={onInspectNode}
               onTriggerSeal={onTriggerSeal}
+              events={filteredEvents}
+              onCreateEvent={handleCreateEvent}
+              onInspectEvent={handleInspectEvent}
+              onPromoteEventToNode={handlePromoteEventToNode}
+              onCreateNode={handleCreateNode}
             />
           )}
           {subTab === "calendar" && (

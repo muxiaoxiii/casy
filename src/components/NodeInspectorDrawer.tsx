@@ -755,7 +755,7 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
               onClick={handleToggleQuickDone}
             >
               {closed ? <RotateCcw size={12} /> : <CheckCircle2 size={13} />}
-              {closed ? "重新开启" : "盖章办结"}
+              {closed ? "重新开启" : "标记完成"}
             </button>
             <button type="button" className="btn-ghost" onClick={requestClose} aria-label="关闭节点详情">
               <X size={16} />
@@ -777,7 +777,7 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
         >
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, flexWrap: "wrap" }}>
             <span style={{ fontSize: 11, fontWeight: 700, color: "var(--c-text-secondary)" }}>
-              状态直改（点选即保存）：
+              快速改状态：
             </span>
             {quickSavingMsg && (
               <span className="dl-chip dl-chip--r4" style={{ fontSize: 10.5, padding: "1px 7px" }}>
@@ -1216,7 +1216,7 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                   <span style={{ fontSize: 12, fontWeight: 700, display: "inline-flex", alignItems: "center", gap: 6 }}>
                     <ProjectProgressRing pct={subPct} size={15} />
-                    子任务清单 (Sub-issues · {doneSubs}/{childNodes.length})
+                    子任务清单 ({doneSubs}/{childNodes.length})
                   </span>
                   <span className="font-mono-code" style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>
                     {subPct}%
@@ -1334,7 +1334,7 @@ export const NodeInspectorDrawer: React.FC<Props> = ({
               <div className="ui-panel-subtle" style={{ padding: 10, display: "flex", flexDirection: "column", gap: 7 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                   <span style={{ fontSize: 11.5, fontWeight: 700, color: "var(--c-text-secondary)", display: "inline-flex", alignItems: "center", gap: 5 }}>
-                    <GitBranch size={12} /> 前置依赖与顺延链路 (DAG)
+                    <GitBranch size={12} /> 前置依赖
                   </span>
                   <span className="font-mono-code" style={{ fontSize: 10.5, color: "var(--c-text-muted)" }}>
                     前置 {upstreamDeps.length} · 后续 {downstreamDeps.length}

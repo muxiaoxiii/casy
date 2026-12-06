@@ -15,12 +15,12 @@ const SHORTCUT_GROUPS: Array<{
   {
     title: "全局导航与速记",
     items: [
-      { keys: "⌘ 1 .. 5", desc: "切换今日待办 / 看板排期 / 案件项目 / 案卷证据 / 报告手账" },
+      { keys: "⌘ 1 .. 5", desc: "切换今日待办 / 全案排期 / 案件项目 / 案卷证据 / 工作汇报" },
       { keys: "⌘ K", desc: "打开全局命令面板（搜案号、节点、证据、切皮肤、发指令）" },
       { keys: "⌘ N", desc: "新建排期任务 / 粘贴邮件正文一键批量拆解" },
-      { keys: "⌘ ⇧ N", desc: "打开一屏智能立案 · 四轨程序建档" },
-      { keys: "⌘ I", desc: "打开万能大口袋（归档分拣 / 12368 / 随手记）" },
-      { keys: "⌘ J", desc: "打开 / 收起右侧 AI 办案副驾" },
+      { keys: "⌘ ⇧ N", desc: "新建案件 · 四轨程序建档" },
+      { keys: "⌘ I", desc: "打开大口袋（归档分拣 / 12368 / 随手记）" },
+      { keys: "⌘ J", desc: "打开 / 收起右侧 AI 助手" },
       { keys: "⌘ \\", desc: "收起 / 展开左侧导航栏" },
       { keys: "⌘ ,", desc: "打开偏好设置、归档公式与沙盒控制台" },
       { keys: "?", desc: "显示 / 关闭此快捷键指南" },
@@ -93,7 +93,7 @@ export const ShortcutHelpModal: React.FC<Props> = ({ open, onClose }) => {
         >
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Keyboard size={16} style={{ color: "var(--c-primary)" }} />
-            <strong style={{ fontSize: 14.5 }}>Casy Next 全键盘流与交互快捷键</strong>
+            <strong style={{ fontSize: 14.5 }}>键盘快捷键</strong>
           </div>
           <button type="button" className="btn-ghost" onClick={onClose} aria-label="关闭">
             <X size={15} />

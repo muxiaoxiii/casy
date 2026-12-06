@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowUpRight,
   BookOpenText,
   CalendarClock,
   Check,
@@ -7,8 +8,10 @@ import {
   ChevronDown,
   ChevronRight,
   ClipboardList,
+  Copy,
   DownloadCloud,
   Edit3,
+  FileText,
   FlaskConical,
   FolderOpenDot,
   ListPlus,
@@ -29,6 +32,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { AiPreviewFillCard } from "../components/AiPreviewFillCard";
 import { OmniComposer } from "../components/OmniComposer";
 import type { TaskCreatePreset } from "../components/TaskCreateModal";
 import {
@@ -37,6 +41,9 @@ import {
   EffortFootprint,
   NodeNatureBadge,
 } from "../components/ui/Primitives";
+import { buildFallbackJournalDraftPreview } from "../lib/aiPreviewFallback";
+import { COMPANION_HIT_ATTRS, shouldAutoCollapseCompanionPool } from "../lib/companionPool";
+import { beginPointerDrag } from "../lib/dragState";
 import { api, localTodayYmd } from "../lib/ipc";
 import { isImeComposing } from "../lib/keyboard";
 import {
@@ -49,15 +56,20 @@ import {
   isWbsL1,
 } from "../lib/nodeSemantics";
 import { playCheckChime } from "../lib/sound";
+import { useWheelZoom } from "../lib/useWheelZoom";
+import { useViewMemory } from "../lib/viewMemory";
 import type {
   DashboardData,
   DossierEntry,
   DossierSummary,
+  JournalDraftAiInput,
+  JournalDraftAiPreview,
   Matter,
   MatterDetailTab,
   MatterProcedureBundle,
   NodeItem,
   NodeOptimisticPatch,
+  ProcessEvent,
   QuickTodo,
   TodayRhythm,
 } from "../lib/types";
@@ -74,6 +86,7 @@ interface Props {
   rhythm: TodayRhythm | null;
   matters: Matter[];
   nodes: NodeItem[];
+  events?: ProcessEvent[];
   dossierEntries: DossierEntry[];
   dossierSummary?: DossierSummary | null;
   procedureBundles?: Record<string, MatterProcedureBundle>;
@@ -91,6 +104,12 @@ interface Props {
   onOpenQuickCapture: (matterCode?: string) => void;
   onOpenCaseIntake?: (seedText?: string) => void;
   onOpenTaskCreate: (preset?: TaskCreatePreset) => void;
+  onOpenEventModal?: (opts?: {
+    event?: ProcessEvent | null;
+    matterCode?: string;
+    eventDate?: string;
+    rawText?: string;
+  }) => void;
   onOpenReports: (preset: ReportsOpenPreset) => void;
   onOpenPocket: (paths?: string[], matterCode?: string, note?: string) => void;
   onPullFromFeishu?: () => void;
@@ -104,12 +123,20 @@ interface Props {
   ) => void;
 }
 
-function getGreeting(): string {
+type TodayHorizon = "today" | "3d" | "7d";
+const HORIZON_LEVELS: readonly TodayHorizon[] = ["today", "3d", "7d"];
+const HORIZON_META: Array<{ id: TodayHorizon; label: string }> = [
+  { id: "today", label: "今日" },
+  { id: "3d", label: "近3日" },
+  { id: "7d", label: "近7日" },
+];
+
+function getWorkbenchSummaryLine(horizon: TodayHorizon): string {
   const hr = new Date().getHours();
-  if (hr < 11) return "早安。全景排期与今日待办已就绪，核心绝限与客户待确认项按人类语言直观排布。";
-  if (hr < 14) return "午间稳步推进。紧迫截点、随手待办与晨晚报手账均在同一视线内。";
-  if (hr < 18) return "下午聚焦攻克临期节点与待客户拍板项，完成事项将自动汇入今晚复盘。";
-  return "夜色沉静。今日推进的每一份案件节点与随手待办，皆可一键沉淀为晚报与周末手账。";
+  const baseLabel = hr >= 18 ? "晚间工作台" : "今日待办";
+  const horizonText =
+    horizon === "today" ? "聚焦今日到期与逾期事项" : horizon === "3d" ? "查看未来 3 日排期与待办" : "查看未来 7 日排期与待办";
+  return `${baseLabel} · ${horizonText}`;
 }
 
 const ALL_STATUS_OPTIONS = [
@@ -171,6 +198,7 @@ export const TodayView: React.FC<Props> = ({
   rhythm,
   matters,
   nodes,
+  events,
   bootError,
   sandboxMode,
   seedingDemo,
@@ -182,8 +210,10 @@ export const TodayView: React.FC<Props> = ({
   onJumpToDossier,
   onInspectNode,
   onCompleteNode,
+  onOpenQuickCapture,
   onOpenCaseIntake,
   onOpenTaskCreate,
+  onOpenEventModal,
   onOpenReports,
   onOpenPocket,
   onPullFromFeishu,
@@ -194,10 +224,56 @@ export const TodayView: React.FC<Props> = ({
   const today = data?.today || rhythm?.dateYmd || localTodayYmd();
   const tomorrow = useMemo(() => addCalendarDays(today, 1), [today]);
   const isMorningDefault = new Date().getHours() < 14;
+  const todayContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const [horizon, setHorizon] = useViewMemory<TodayHorizon>("today.horizon", "today");
+  useWheelZoom<TodayHorizon>({
+    containerRef: todayContainerRef,
+    levels: HORIZON_LEVELS,
+    current: horizon,
+    onChange: setHorizon,
+  });
 
   const [focusScope, setFocusScope] = useState<"all" | "urgent_now" | "near7" | "client">("all");
   const [searchText, setSearchText] = useState("");
   const [showAllCasesDrawer, setShowAllCasesDrawer] = useState(false);
+
+  // Self-fetch events when App does not pass `events` prop
+  const [fallbackEvents, setFallbackEvents] = useState<ProcessEvent[]>(
+    () => data?.recentEvents ?? []
+  );
+  useEffect(() => {
+    if (events !== undefined) return;
+    let active = true;
+    api
+      .listEvents(undefined, 120)
+      .then((res) => {
+        if (active) setFallbackEvents(res);
+      })
+      .catch(() => {
+        if (active && data?.recentEvents) setFallbackEvents(data.recentEvents);
+      });
+    return () => {
+      active = false;
+    };
+  }, [events, nodes, data?.recentEvents]);
+
+  const effectiveEvents = events ?? fallbackEvents;
+
+  // Companion pool collapse + pointer drag onto Top-3 slots
+  const [manualCompanionOpen, setManualCompanionOpen] = useState<boolean | null>(null);
+  const [top3Drag, setTop3Drag] = useState<{
+    kind: "node" | "todo";
+    label: string;
+    x: number;
+    y: number;
+    hoverSlot: string | null;
+  } | null>(null);
+  const [promotingEventId, setPromotingEventId] = useState<number | null>(null);
+
+  // Morning / Evening AI draft preview state
+  const [journalDraftPreview, setJournalDraftPreview] = useState<JournalDraftAiPreview | null>(null);
+  const [journalDraftLoading, setJournalDraftLoading] = useState(false);
 
   // Top-3 Daily Focus & Pomodoro Timer state (persisted across view switches)
   const [localRhythm, setLocalRhythm] = useState<TodayRhythm | null>(rhythm);
@@ -386,6 +462,8 @@ export const TodayView: React.FC<Props> = ({
     [openActionNodes]
   );
 
+  const horizonMaxDays = horizon === "today" ? 0 : horizon === "3d" ? 3 : 7;
+
   const visibleStreamNodes = useMemo(() => {
     const q = searchText.trim().toLowerCase();
     return openActionNodes.filter((n) => {
@@ -401,13 +479,29 @@ export const TodayView: React.FC<Props> = ({
         ) {
           return false;
         }
+      } else {
+        // Default "all" scope obeys active horizon (今日 / 近3日 / 近7日)
+        const isClientGate =
+          n.status === "待客户确认" ||
+          n.nodeKind === "待客户决策" ||
+          n.nodeKind === "待澄清事项";
+        if (horizon === "today") {
+          const dueTodayOrOverdue = !isWaitingOfficial(n) && Boolean(n.dueDate) && (n.isOverdue || (n.daysRemaining ?? 99) <= 0);
+          if (!dueTodayOrOverdue) return false;
+        } else if (horizon === "3d") {
+          const within3d = !isWaitingOfficial(n) && Boolean(n.dueDate) && (n.isOverdue || (n.daysRemaining ?? 99) <= 3);
+          if (!within3d) return false;
+        } else {
+          const within7d = !isWaitingOfficial(n) && Boolean(n.dueDate) && (n.isOverdue || (n.daysRemaining ?? 99) <= 7);
+          if (!within7d && !isClientGate) return false;
+        }
       }
       if (!q) return true;
       const m = matterByCode.get(n.matterCode);
       const hay = `${n.title} ${n.matterCode} ${n.clientGroup} ${m?.title ?? ""} ${n.nextAction}`.toLowerCase();
       return hay.includes(q);
     });
-  }, [openActionNodes, focusScope, searchText, matterByCode]);
+  }, [openActionNodes, focusScope, horizon, searchText, matterByCode]);
 
   const spotlightNode = visibleStreamNodes[0] ?? openActionNodes[0] ?? null;
 
@@ -418,9 +512,9 @@ export const TodayView: React.FC<Props> = ({
           n.nodeCode !== spotlightNode?.nodeCode &&
           !isWaitingOfficial(n) &&
           Boolean(n.dueDate) &&
-          (n.daysRemaining ?? 99) <= 3
+          (n.daysRemaining ?? 99) <= Math.min(3, horizonMaxDays === 0 ? 0 : 3)
       ),
-    [visibleStreamNodes, spotlightNode?.nodeCode]
+    [visibleStreamNodes, spotlightNode?.nodeCode, horizonMaxDays]
   );
 
   const near14dGroup = useMemo(
@@ -431,9 +525,9 @@ export const TodayView: React.FC<Props> = ({
           !isWaitingOfficial(n) &&
           Boolean(n.dueDate) &&
           (n.daysRemaining ?? 99) > 3 &&
-          (n.daysRemaining ?? 99) <= 14
+          (n.daysRemaining ?? 99) <= (focusScope === "all" ? horizonMaxDays : 14)
       ),
-    [visibleStreamNodes, spotlightNode?.nodeCode]
+    [visibleStreamNodes, spotlightNode?.nodeCode, focusScope, horizonMaxDays]
   );
 
   const clientFollowGroup = useMemo(
@@ -446,6 +540,36 @@ export const TodayView: React.FC<Props> = ({
           (n.status === "待客户确认" || n.nodeKind === "待客户决策" || n.nodeKind === "待澄清事项")
       ),
     [visibleStreamNodes, spotlightNode?.nodeCode, urgent3dGroup, near14dGroup]
+  );
+
+  const horizonEvents = useMemo(() => {
+    const startYmd =
+      horizon === "today"
+        ? today
+        : horizon === "3d"
+        ? addCalendarDays(today, -2)
+        : addCalendarDays(today, -6);
+    const q = searchText.trim().toLowerCase();
+    return effectiveEvents
+      .filter((ev) => {
+        if (!ev.eventDate) return false;
+        if (horizon === "today" ? ev.eventDate !== today : ev.eventDate < startYmd) return false;
+        if (!q) return true;
+        const m = matterByCode.get(ev.matterCode);
+        const hay = `${ev.title} ${ev.category} ${ev.matterCode} ${m?.title ?? ""} ${ev.detail}`.toLowerCase();
+        return hay.includes(q);
+      })
+      .slice()
+      .sort((a, b) => b.eventDate.localeCompare(a.eventDate) || b.id - a.id);
+  }, [effectiveEvents, horizon, today, searchText, matterByCode]);
+
+  const todayEvents = useMemo(
+    () =>
+      effectiveEvents
+        .filter((ev) => ev.eventDate === today)
+        .slice()
+        .sort((a, b) => b.id - a.id),
+    [effectiveEvents, today]
   );
 
   const openTodos = useMemo(() => todos.filter((t) => !t.done), [todos]);
@@ -495,6 +619,19 @@ export const TodayView: React.FC<Props> = ({
         .map((code) => nodeByCode.get(code))
         .filter((n): n is NodeItem => Boolean(n)),
     [pinnedNodeCodes, nodeByCode]
+  );
+
+  const companionBacklogNodes = useMemo(
+    () =>
+      openActionNodes
+        .filter((n) => !pinnedNodeSet.has(n.nodeCode))
+        .slice(0, 12),
+    [openActionNodes, pinnedNodeSet]
+  );
+
+  const companionCollapsed = shouldAutoCollapseCompanionPool(
+    pinnedNodes.length + visibleStreamNodes.length,
+    manualCompanionOpen
   );
 
   // Keep focusTargetCode synced with available pinned / spotlight node if unset
@@ -656,7 +793,7 @@ export const TodayView: React.FC<Props> = ({
   const handleQuickStatus = async (node: NodeItem, status: string) => {
     if (status === node.status) return;
     if (status === "已完成") {
-      onCompleteNode(node, `${today} 首页直接办结`);
+      onCompleteNode(node, `${today} 工作台标记完成`);
       return;
     }
     const prevStatus = node.status;
@@ -684,6 +821,186 @@ export const TodayView: React.FC<Props> = ({
       });
     } catch (e) {
       onTriggerSeal("状态切换失败", String(e), "oxblood");
+    }
+  };
+
+  const pinNodeToTop3Slot = async (nodeCode: string, title: string, targetSlot: string) => {
+    if (pinnedNodeSet.has(nodeCode)) {
+      onTriggerSeal("已在今日 Top-3 聚焦中", title, "gold");
+      return;
+    }
+    const slotIdx = Number(targetSlot);
+    const openPinned = pinnedNodes.filter((p) => !isNodeClosed(p.status));
+    try {
+      if (openPinned.length >= 3) {
+        const slotNode = Number.isInteger(slotIdx) ? pinnedNodes[slotIdx] : undefined;
+        if (slotNode && !isNodeClosed(slotNode.status)) {
+          await api.toggleDailyPin(slotNode.nodeCode, today);
+        } else {
+          onTriggerSeal("Top-3 聚焦已满 3 项", "请先右键移出某项，或直接拖到需替换的槽位上", "oxblood");
+          return;
+        }
+      }
+      await api.toggleDailyPin(nodeCode, today);
+      await refreshRhythm();
+      onMutated();
+      onTriggerSeal("已钉选至今日 Top-3 聚焦", title, "gold");
+    } catch (e) {
+      onTriggerSeal("钉选至 Top-3 失败", String(e), "oxblood");
+    }
+  };
+
+  const promoteTodoToTop3Slot = async (todo: QuickTodo, targetSlot: string) => {
+    const targetMatterCode = todo.matterCode || matters[0]?.matterCode || "";
+    if (!targetMatterCode) {
+      onTriggerSeal("请先关联案件", "新建或关联案件后再将待办升格至 Top-3", "oxblood");
+      return;
+    }
+    const slotIdx = Number(targetSlot);
+    const openPinned = pinnedNodes.filter((p) => !isNodeClosed(p.status));
+    try {
+      if (openPinned.length >= 3) {
+        const slotNode = Number.isInteger(slotIdx) ? pinnedNodes[slotIdx] : undefined;
+        if (slotNode && !isNodeClosed(slotNode.status)) {
+          await api.toggleDailyPin(slotNode.nodeCode, today);
+        } else {
+          onTriggerSeal("Top-3 聚焦已满 3 项", "请先右键移出某项，或直接拖到需替换的槽位上", "oxblood");
+          return;
+        }
+      }
+      const created = await api.createNode({
+        matterCode: targetMatterCode,
+        title: todo.title,
+        nodeKind: "内部任务",
+        dateCertainty: "内部目标",
+        dueDate: todo.dueDate || today,
+        status: "进行中",
+      });
+      await api.toggleDailyPin(created.nodeCode, today);
+      const updatedTodo = await api.quickTodoToggle(todo.id, true);
+      setTodos((prev) => prev.map((t) => (t.id === updatedTodo.id ? updatedTodo : t)));
+      playCheckChime();
+      await refreshRhythm();
+      onMutated();
+      onTriggerSeal("已升格为节点并钉入 Top-3", created.title, "gold");
+    } catch (e) {
+      onTriggerSeal("待办升格失败", String(e), "oxblood");
+    }
+  };
+
+  const startNodeTop3Drag = (ev: React.PointerEvent, n: NodeItem, onSingleClick?: () => void) => {
+    if (ev.button !== 0) return;
+    if ((ev.target as HTMLElement).closest("button, input, textarea, [role='combobox']")) return;
+    beginPointerDrag({
+      startX: ev.clientX,
+      startY: ev.clientY,
+      hitAttr: COMPANION_HIT_ATTRS.todaySlot,
+      onMove: (x, y, hoverSlot) => {
+        setTop3Drag({ kind: "node", label: n.title, x, y, hoverSlot });
+      },
+      onCancel: () => setTop3Drag(null),
+      onClick: onSingleClick,
+      onDrop: (targetSlot) => {
+        setTop3Drag(null);
+        if (!targetSlot) return;
+        void pinNodeToTop3Slot(n.nodeCode, n.title, targetSlot);
+      },
+    });
+  };
+
+  const startTodoTop3Drag = (ev: React.PointerEvent, todo: QuickTodo) => {
+    if (ev.button !== 0 || todo.done) return;
+    if ((ev.target as HTMLElement).closest("button, input, textarea, [role='combobox']")) return;
+    beginPointerDrag({
+      startX: ev.clientX,
+      startY: ev.clientY,
+      hitAttr: COMPANION_HIT_ATTRS.todaySlot,
+      onMove: (x, y, hoverSlot) => {
+        setTop3Drag({ kind: "todo", label: todo.title, x, y, hoverSlot });
+      },
+      onCancel: () => setTop3Drag(null),
+      onDrop: (targetSlot) => {
+        setTop3Drag(null);
+        if (!targetSlot) return;
+        void promoteTodoToTop3Slot(todo, targetSlot);
+      },
+    });
+  };
+
+  const handlePromoteEvent = async (ev: ProcessEvent) => {
+    if (promotingEventId === ev.id) return;
+    setPromotingEventId(ev.id);
+    try {
+      const created = await api.promoteEventToNode(ev.id, today);
+      onMutated();
+      onTriggerSeal("已将过程记录转为正式节点", `${created.nodeCode} · ${created.title}`, "gold");
+    } catch (e) {
+      onTriggerSeal("转为正式节点失败", String(e), "oxblood");
+    } finally {
+      setPromotingEventId(null);
+    }
+  };
+
+  const handleGenerateJournalDraft = async (kind: "morning" | "evening") => {
+    if (journalDraftLoading) return;
+    setJournalDraftLoading(true);
+    const completedTitles = [
+      ...nodesDoneToday.map((n) => `${n.matterCode} ${n.title}`),
+      ...doneTodayTodos.map((t) => t.title),
+    ];
+    const eventTitles = todayEvents.map(
+      (ev) => `${ev.matterCode} [${ev.category}] ${ev.title}`
+    );
+    const pendingSet = new Set<string>();
+    const pendingTitles: string[] = [];
+    for (const p of pinnedNodes.filter((n) => !isNodeClosed(n.status))) {
+      const line = `${p.matterCode} ${p.title}${p.dueDate ? `（${p.dueDate}）` : ""}`;
+      if (!pendingSet.has(line)) {
+        pendingSet.add(line);
+        pendingTitles.push(line);
+      }
+    }
+    for (const n of openActionNodes.slice(0, 6)) {
+      const line = `${n.matterCode} ${n.title}${n.dueDate ? `（${n.dueDate}）` : ""}`;
+      if (!pendingSet.has(line)) {
+        pendingSet.add(line);
+        pendingTitles.push(line);
+      }
+    }
+    for (const t of openTodos.slice(0, 5)) {
+      const line = t.matterCode ? `${t.matterCode} ${t.title}` : t.title;
+      if (!pendingSet.has(line)) {
+        pendingSet.add(line);
+        pendingTitles.push(line);
+      }
+    }
+    const shortNote = (kind === "morning" ? morningNote : eveningNote).trim() || undefined;
+    const input: JournalDraftAiInput = {
+      kind,
+      date: today,
+      completedTitles,
+      eventTitles,
+      pendingTitles,
+      shortNote,
+    };
+    try {
+      const pv = await api.enrichJournalDraftAi(input);
+      setJournalDraftPreview(pv);
+    } catch {
+      setJournalDraftPreview(buildFallbackJournalDraftPreview(input));
+    } finally {
+      setJournalDraftLoading(false);
+    }
+  };
+
+  const handleCopyJournalDraft = async (kind: "morning" | "evening") => {
+    const text = (kind === "morning" ? morningNote : eveningNote).trim();
+    if (!text) return;
+    try {
+      await navigator.clipboard.writeText(text);
+      onTriggerSeal("已复制工作日志草稿", `${today} · ${kind === "morning" ? "晨间计划" : "晚间小结"}`, "gold");
+    } catch (e) {
+      onTriggerSeal("复制失败", String(e), "oxblood");
     }
   };
 
@@ -731,7 +1048,7 @@ export const TodayView: React.FC<Props> = ({
       });
       setTodos((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
       setEditingTodoId(null);
-      onTriggerSeal("随手待办已更新", updated.title, "gold");
+      onTriggerSeal("轻量待办已更新", updated.title, "gold");
     } catch (e) {
       onTriggerSeal("保存待办修改失败", String(e), "oxblood");
     } finally {
@@ -743,7 +1060,7 @@ export const TodayView: React.FC<Props> = ({
     try {
       await api.quickTodoDelete(todo.id);
       setTodos((prev) => prev.filter((t) => t.id !== todo.id));
-      onTriggerSeal("已删除随手待办", todo.title, "oxblood", {
+      onTriggerSeal("已删除轻量待办", todo.title, "oxblood", {
         label: "撤销删除",
         onUndo: async () => {
           try {
@@ -783,12 +1100,12 @@ export const TodayView: React.FC<Props> = ({
         setSavedEveningSnapshot({ text, mood });
       }
       onTriggerSeal(
-        kind === "morning" ? "今日晨报规划已保存" : "今日晚报复盘已保存",
-        `${today} · 心境「${mood}」· 已同步入典藏手账生成器`,
+        kind === "morning" ? "今日晨间计划已保存" : "今日晚间复盘已保存",
+        `${today} · 状态「${mood}」· 已同步至工作汇报`,
         "gold"
       );
     } catch (e) {
-      onTriggerSeal("保存手记失败", String(e), "oxblood");
+      onTriggerSeal("保存工作日志失败", String(e), "oxblood");
     } finally {
       setSavingNote(false);
     }
@@ -804,6 +1121,7 @@ export const TodayView: React.FC<Props> = ({
     return (
       <div
         key={n.nodeCode}
+        onPointerDown={(ev) => startNodeTop3Drag(ev, n)}
         style={{
           padding: "10px 12px",
           borderRadius: 10,
@@ -813,7 +1131,9 @@ export const TodayView: React.FC<Props> = ({
           alignItems: "flex-start",
           justifyContent: "space-between",
           gap: 10,
+          cursor: "grab",
         }}
+        title="可拖拽至上方 Top-3 槽位钉选"
       >
         <div
           style={{ minWidth: 0, flex: 1, cursor: "pointer" }}
@@ -885,10 +1205,10 @@ export const TodayView: React.FC<Props> = ({
             type="button"
             className="btn-secondary"
             style={{ fontSize: 11.5, padding: "4px 9px" }}
-            onClick={() => onCompleteNode(n, `${today} 首页直接办结`)}
-            title="一键盖章办结（支持撤销）"
+            onClick={() => onCompleteNode(n, `${today} 工作台标记完成`)}
+            title="标记完成（支持撤销）"
           >
-            <Check size={12} /> 办结
+            <Check size={12} /> 标记完成
           </button>
         </div>
       </div>
@@ -930,7 +1250,7 @@ export const TodayView: React.FC<Props> = ({
   }
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+    <div ref={todayContainerRef} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       {/* Header Command Strip */}
       <div
         className="ui-card paper-grain-surface"
@@ -948,17 +1268,31 @@ export const TodayView: React.FC<Props> = ({
             <h1 className="font-serif-sc" style={{ margin: 0, fontSize: 22, fontWeight: 700, color: "var(--c-text-heading)" }}>
               {today} {getWeekdayCn(today)}
             </h1>
+            <div className="seg-tabs" role="group" aria-label="时间视野">
+              {HORIZON_META.map((h) => (
+                <button
+                  key={h.id}
+                  type="button"
+                  className={horizon === h.id ? "seg-tab is-active" : "seg-tab"}
+                  style={{ fontSize: 11.5, padding: "3px 9px" }}
+                  onClick={() => setHorizon(h.id)}
+                  title="支持 ⌘/Ctrl+滚轮 或触控板捏合切换视野"
+                >
+                  {h.label}
+                </button>
+              ))}
+            </div>
             {overdueOrTodayNodes.length > 0 && (
               <span className="dl-chip dl-chip--r1" style={{ fontSize: 11.5 }}>
-                🔥 {overdueOrTodayNodes.length} 项今日或已逾期必办
+                {overdueOrTodayNodes.length} 项今日或已逾期
               </span>
             )}
             <span className="dl-chip dl-chip--r4" style={{ fontSize: 11.5 }}>
-              在办 {matters.length} 宗 · 待办 {openTodos.length} 项
+              在办 {matters.length} 宗 · 轻待办 {openTodos.length} 项
             </span>
           </div>
-          <div style={{ fontSize: 13, color: "var(--c-text-secondary)", lineHeight: 1.5 }}>
-            {getGreeting()}
+          <div style={{ fontSize: 12.5, color: "var(--c-text-secondary)", lineHeight: 1.5 }}>
+            {getWorkbenchSummaryLine(horizon)}
           </div>
           {(localRhythm?.footprint28d || rhythm?.footprint28d) && (localRhythm?.footprint28d || rhythm?.footprint28d)!.length > 0 && (
             <div style={{ marginTop: 4 }}>
@@ -974,7 +1308,7 @@ export const TodayView: React.FC<Props> = ({
               type="button"
               className="btn-primary"
               onClick={() => onOpenTaskCreate({ mode: "single" })}
-              title="结构化新建单条或多案同步任务 (⌘N)"
+              title="新建正式排期节点 (⌘N)"
             >
               <ListPlus size={14} /> + 新建任务
             </button>
@@ -982,9 +1316,9 @@ export const TodayView: React.FC<Props> = ({
               type="button"
               className="btn-secondary"
               onClick={() => onOpenTaskCreate({ mode: "extract" })}
-              title="直接粘贴中英文工作邮件或会议纪要，一键拆解成多条案件排期"
+              title="粘贴邮件或会议纪要拆解多条排期"
             >
-              <Mail size={14} /> 粘贴邮件拆多条任务
+              <Mail size={14} /> 粘贴文本拆任务
             </button>
             <button
               type="button"
@@ -1001,21 +1335,21 @@ export const TodayView: React.FC<Props> = ({
               }
             >
               {isMorningDefault ? <Sunrise size={14} /> : <Moon size={14} />}
-              {isMorningDefault ? "晨间规划 · 晨报" : "晚间总结 · 晚报"}
+              {isMorningDefault ? "晨间计划" : "晚间小结"}
             </button>
             <button
               type="button"
               className="btn-secondary"
               onClick={() => onOpenReports({ tab: "keepsake", personalKind: "todo" })}
             >
-              <ClipboardList size={14} /> 待办专报
+              <ClipboardList size={14} /> 待办清单
             </button>
             <button
               type="button"
               className="btn-secondary"
               onClick={() => onOpenReports({ tab: "keepsake", personalKind: "weekly" })}
             >
-              <BookOpenText size={14} /> 周报手账
+              <BookOpenText size={14} /> 本周总结
             </button>
           </div>
         </div>
@@ -1068,33 +1402,33 @@ export const TodayView: React.FC<Props> = ({
         {[
           {
             id: "urgent_now" as const,
-            label: "🔥 3日内与逾期必办",
+            label: "3日内与逾期必办",
             value: openActionNodes.filter((n) => !isWaitingOfficial(n) && n.dueDate && (n.daysRemaining ?? 99) <= 3).length,
-            sub: overdueOrTodayNodes[0] ? `最近: ${overdueOrTodayNodes[0].title.slice(0, 14)}` : "暂无紧迫逾期",
+            sub: overdueOrTodayNodes[0] ? `最近: ${overdueOrTodayNodes[0].title.slice(0, 14)}` : "暂无逾期事项",
             active: focusScope === "urgent_now",
             accent: "var(--c-danger)",
           },
           {
             id: "near7" as const,
-            label: "⚡ 7日内紧迫推进",
+            label: "7日内待推进",
             value: near7dNodes.length,
-            sub: "点击仅看未来7日排期",
+            sub: "仅看未来 7 日排期",
             active: focusScope === "near7",
             accent: "var(--c-primary)",
           },
           {
             id: "client" as const,
-            label: "💬 待客户反馈跟进",
+            label: "待客户确认",
             value: clientGateNodes.length,
-            sub: "需要催办或客户拍板",
+            sub: "需催办或客户确认",
             active: focusScope === "client",
             accent: "var(--c-waiting)",
           },
           {
             id: "all" as const,
-            label: "✅ 随手待办 / 全部视图",
+            label: "轻量待办 / 全部",
             value: openTodos.length,
-            sub: `未完 ${openTodos.length} · 已完今日 ${doneTodayTodos.length}`,
+            sub: `待办 ${openTodos.length} · 今日已完成 ${doneTodayTodos.length}`,
             active: focusScope === "all",
             accent: "var(--c-success)",
           },
@@ -1162,25 +1496,41 @@ export const TodayView: React.FC<Props> = ({
                 onClick={() => void handleAutoRecommendTop3()}
                 title="按逾期与临期规则自动补满今日 3 项聚焦事项"
               >
-                <Sparkles size={12} /> {recommendingTop3 ? "挑选中…" : "AI/规则自动挑 3 项"}
+                <Sparkles size={12} /> {recommendingTop3 ? "挑选中…" : "自动推荐 3 项"}
               </button>
             </div>
 
-            {/* 3 Tactile Slots */}
+            {/* 3 Tactile Slots (Drag-In + Right-Click Remove) */}
             <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
               {[0, 1, 2].map((slotIdx) => {
                 const pinned = pinnedNodes[slotIdx];
+                const slotKey = String(slotIdx);
+                const isDropActive = top3Drag?.hoverSlot === slotKey;
                 if (!pinned) {
                   return (
-                    <div key={`empty-${slotIdx}`} className="top3-slot-empty">
-                      <span>空位 #{slotIdx + 1} · 在下方列表中点击图钉图标钉选，或使用右上角「自动挑 3 项」</span>
+                    <div
+                      key={`empty-${slotIdx}`}
+                      data-top3-slot={slotKey}
+                      className={`top3-slot-empty${isDropActive ? " top3-drop-active" : ""}`}
+                    >
+                      <span>空位 #{slotIdx + 1} · 拖拽下方节点或轻待办到此处钉入，或点击右上角「自动推荐 3 项」</span>
                     </div>
                   );
                 }
                 const m = matterByCode.get(pinned.matterCode);
                 const closed = isNodeClosed(pinned.status);
                 return (
-                  <div key={pinned.nodeCode} className="top3-slot-filled" style={{ opacity: closed ? 0.65 : 1 }}>
+                  <div
+                    key={pinned.nodeCode}
+                    data-top3-slot={slotKey}
+                    className={`top3-slot-filled${isDropActive ? " top3-drop-active" : ""}`}
+                    style={{ opacity: closed ? 0.65 : 1 }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      void handleTogglePin(pinned.nodeCode);
+                    }}
+                    title="左键查看详情 · 右键从 Top-3 移出"
+                  >
                     <div
                       style={{ minWidth: 0, flex: 1, cursor: "pointer" }}
                       onClick={() => onInspectNode(pinned.nodeCode)}
@@ -1218,7 +1568,7 @@ export const TodayView: React.FC<Props> = ({
                         className="btn-ghost"
                         style={{ fontSize: 11, padding: "3px 6px", color: "var(--c-primary)" }}
                         onClick={() => setFocusTargetCode(pinned.nodeCode)}
-                        title="绑定到下方番茄专注计时器"
+                        title="绑定到下方专注计时器"
                       >
                         <Timer size={12} /> 专注
                       </button>
@@ -1227,9 +1577,9 @@ export const TodayView: React.FC<Props> = ({
                           type="button"
                           className="btn-secondary"
                           style={{ fontSize: 11, padding: "3px 8px" }}
-                          onClick={() => onCompleteNode(pinned, `${today} Top-3 聚焦办结`)}
+                          onClick={() => onCompleteNode(pinned, `${today} Top-3 标记完成`)}
                         >
-                          <Check size={11} /> 办结
+                          <Check size={11} /> 标记完成
                         </button>
                       )}
                       <button
@@ -1237,7 +1587,7 @@ export const TodayView: React.FC<Props> = ({
                         className="btn-ghost"
                         style={{ padding: 4, color: "var(--c-text-secondary)" }}
                         onClick={() => void handleTogglePin(pinned.nodeCode)}
-                        title="取消钉选"
+                        title="移出 Top-3"
                       >
                         <PinOff size={12} />
                       </button>
@@ -1245,6 +1595,83 @@ export const TodayView: React.FC<Props> = ({
                   </div>
                 );
               })}
+            </div>
+
+            {/* Auto-Folding Companion Pool (QuickTodo + Backlog Nodes) */}
+            <div className="companion-pool-tray">
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", paddingRight: 8 }}>
+                <button
+                  type="button"
+                  className="companion-pool-header"
+                  style={{ flex: 1 }}
+                  onClick={() => setManualCompanionOpen(companionCollapsed)}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    {companionCollapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                    <span>待选聚焦池（轻待办 {openTodos.length} · 排期节点 {companionBacklogNodes.length}）</span>
+                    {companionCollapsed && (
+                      <span style={{ fontSize: 11, fontWeight: 400, color: "var(--c-text-secondary)" }}>
+                        点击展开并拖拽至 Top-3 槽位
+                      </span>
+                    )}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ fontSize: 11, padding: "2px 6px" }}
+                  onClick={() => onOpenTaskCreate({ mode: "single" })}
+                  title="新建节点"
+                >
+                  <Plus size={12} />
+                </button>
+              </div>
+              {!companionCollapsed && (
+                <div className="companion-pool-body">
+                  {openTodos.length === 0 && companionBacklogNodes.length === 0 ? (
+                    <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)" }}>
+                      暂无可拖入的待办或未钉选节点。
+                    </div>
+                  ) : (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {openTodos.slice(0, 8).map((todo) => (
+                        <div
+                          key={`pool-todo-${todo.id}`}
+                          className="cal-pill-todo"
+                          onPointerDown={(ev) => startTodoTop3Drag(ev, todo)}
+                          title="拖拽至上方 Top-3 槽位（将自动转为正式节点并钉选）"
+                        >
+                          <span style={{ fontSize: 10, color: "var(--c-accent)", fontWeight: 700 }}>待办</span>
+                          <span style={{ maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {todo.title}
+                          </span>
+                          {todo.matterCode && (
+                            <span className="font-mono-code" style={{ fontSize: 10, color: "var(--c-text-secondary)" }}>
+                              {todo.matterCode}
+                            </span>
+                          )}
+                        </div>
+                      ))}
+                      {companionBacklogNodes.slice(0, 8).map((n) => (
+                        <div
+                          key={`pool-node-${n.nodeCode}`}
+                          className="cal-pill-event"
+                          style={{ cursor: "grab" }}
+                          onPointerDown={(ev) => startNodeTop3Drag(ev, n, () => onInspectNode(n.nodeCode))}
+                          title="拖拽至上方 Top-3 槽位钉选 · 点击查看详情"
+                        >
+                          <span className="font-mono-code" style={{ fontSize: 10, color: "var(--c-primary)", fontWeight: 700 }}>
+                            {n.matterCode}
+                          </span>
+                          <span style={{ maxWidth: 180, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {n.title}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Persistent Non-Blocking Pomodoro Timer Bar */}
@@ -1358,7 +1785,7 @@ export const TodayView: React.FC<Props> = ({
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10, flexWrap: "wrap" }}>
                 <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <span className="dl-chip dl-chip--r1" style={{ fontSize: 11 }}>
-                    🎯 头号聚焦事项
+                    优先焦点事项
                   </span>
                   <button
                     type="button"
@@ -1453,9 +1880,9 @@ export const TodayView: React.FC<Props> = ({
                     type="button"
                     className="btn-primary"
                     style={{ fontSize: 12 }}
-                    onClick={() => onCompleteNode(spotlightNode, `${today} 头号聚焦办结`)}
+                    onClick={() => onCompleteNode(spotlightNode, `${today} 焦点事项标记完成`)}
                   >
-                    <CheckCircle2 size={13} /> 立即办结
+                    <CheckCircle2 size={13} /> 标记完成
                   </button>
                 </div>
               </div>
@@ -1466,9 +1893,11 @@ export const TodayView: React.FC<Props> = ({
           <div className="ui-card" style={{ padding: "12px 14px", display: "flex", flexDirection: "column", gap: 12 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                <strong style={{ fontSize: 14, color: "var(--c-text-heading)" }}>近期紧迫推进清单</strong>
+                <strong style={{ fontSize: 14, color: "var(--c-text-heading)" }}>
+                  {horizon === "today" ? "今日聚焦节点" : horizon === "3d" ? "近 3 日待推进节点" : "近 7 日排期推进"}
+                </strong>
                 <span style={{ fontSize: 11.5, color: "var(--c-text-secondary)" }}>
-                  ({visibleStreamNodes.length} 项在途)
+                  ({visibleStreamNodes.length} 项)
                 </span>
               </div>
               <div style={{ position: "relative", minWidth: 200 }}>
@@ -1478,6 +1907,10 @@ export const TodayView: React.FC<Props> = ({
                   style={{ paddingLeft: 28, fontSize: 12, width: "100%" }}
                   placeholder="搜客户、案名、任务或要点..."
                   value={searchText}
+                  onKeyDown={(e) => {
+                    if (isImeComposing(e)) return;
+                    if (e.key === "Escape") setSearchText("");
+                  }}
                   onChange={(e) => setSearchText(e.target.value)}
                 />
               </div>
@@ -1486,7 +1919,7 @@ export const TodayView: React.FC<Props> = ({
             {urgent3dGroup.length > 0 && (
               <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
                 <div style={{ fontSize: 12, fontWeight: 700, color: "var(--c-danger)" }}>
-                  🔥 逾期与 3 日内硬截点 ({urgent3dGroup.length})
+                  {horizon === "today" ? "今日到期与逾期事项" : "逾期与 3 日内事项"} ({urgent3dGroup.length})
                 </div>
                 {urgent3dGroup.map(renderNodeRow)}
               </div>
@@ -1495,7 +1928,7 @@ export const TodayView: React.FC<Props> = ({
             {near14dGroup.length > 0 && (
               <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
                 <div style={{ fontSize: 12, fontWeight: 700, color: "var(--c-primary)" }}>
-                  📅 近 14 日重要排期 ({near14dGroup.length})
+                  {horizon === "7d" ? "4–7 日排期事项" : "近期排期事项"} ({near14dGroup.length})
                 </div>
                 {near14dGroup.slice(0, 12).map(renderNodeRow)}
               </div>
@@ -1504,15 +1937,25 @@ export const TodayView: React.FC<Props> = ({
             {clientFollowGroup.length > 0 && (
               <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
                 <div style={{ fontSize: 12, fontWeight: 700, color: "var(--c-waiting)" }}>
-                  💬 待客户反馈与外部协同 ({clientFollowGroup.length})
+                  待客户确认与协同 ({clientFollowGroup.length})
                 </div>
                 {clientFollowGroup.slice(0, 10).map(renderNodeRow)}
               </div>
             )}
 
             {urgent3dGroup.length === 0 && near14dGroup.length === 0 && clientFollowGroup.length === 0 && (
-              <div style={{ fontSize: 12.5, color: "var(--c-text-secondary)", padding: "8px 0" }}>
-                当前筛选下无额外待推进节点；你可在下方查看其余远期排期或右侧随手待办。
+              <div style={{ fontSize: 12.5, color: "var(--c-text-secondary)", padding: "8px 0", display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span>当前视野下无额外待推进节点。</span>
+                {horizon === "today" && near7dNodes.length > 0 && (
+                  <>
+                    <button type="button" className="pill-btn" style={{ fontSize: 11, padding: "2px 8px" }} onClick={() => setHorizon("3d")}>
+                      切换至近3日
+                    </button>
+                    <button type="button" className="pill-btn" style={{ fontSize: 11, padding: "2px 8px" }} onClick={() => setHorizon("7d")}>
+                      查看近7日 ({near7dNodes.length})
+                    </button>
+                  </>
+                )}
               </div>
             )}
 
@@ -1526,10 +1969,10 @@ export const TodayView: React.FC<Props> = ({
               >
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                   {showAllCasesDrawer ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                  在办案件全景阶段速览 ({matters.length} 宗)
+                  在办案件阶段速览 ({matters.length} 宗)
                 </span>
                 <span style={{ fontSize: 11, color: "var(--c-text-secondary)", fontWeight: 500 }}>
-                  按人类客户名展示最新进展
+                  按客户与案件查看阶段进展
                 </span>
               </button>
               {showAllCasesDrawer && (
@@ -1580,6 +2023,112 @@ export const TodayView: React.FC<Props> = ({
               )}
             </div>
           </div>
+
+          {/* Layer 3: ProcessEvent (过程记录，可点击编辑或一键升格为正式节点) */}
+          <div className="ui-card" style={{ padding: "12px 14px", display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <FileText size={15} style={{ color: "var(--c-accent)" }} />
+                <strong style={{ fontSize: 13.5, color: "var(--c-text-heading)" }}>
+                  {horizon === "today" ? "今日过程记录" : horizon === "3d" ? "近 3 日过程记录" : "近 7 日过程记录"}
+                </strong>
+                <span className="font-mono-code" style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>
+                  ({horizonEvents.length})
+                </span>
+              </div>
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ fontSize: 11.5, padding: "3px 9px" }}
+                onClick={() =>
+                  onOpenEventModal ? onOpenEventModal({ eventDate: today }) : onOpenQuickCapture()
+                }
+              >
+                <Plus size={12} /> 记录过程事件
+              </button>
+            </div>
+
+            {horizonEvents.length === 0 ? (
+              <div style={{ fontSize: 12, color: "var(--c-text-secondary)", padding: "4px 2px" }}>
+                当前时间视野内暂无过程记录；常规沟通、送达或纪要可通过「记录过程事件」归集，不污染正式排期。
+              </div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {horizonEvents.slice(0, 10).map((ev) => {
+                  const m = matterByCode.get(ev.matterCode);
+                  return (
+                    <div
+                      key={ev.id}
+                      style={{
+                        padding: "8px 10px",
+                        borderRadius: 8,
+                        background: "var(--c-bg-page)",
+                        border: "1px solid var(--c-border-light)",
+                        display: "flex",
+                        alignItems: "flex-start",
+                        justifyContent: "space-between",
+                        gap: 8,
+                      }}
+                    >
+                      <div
+                        style={{ flex: 1, minWidth: 0, cursor: "pointer" }}
+                        onClick={() =>
+                          onOpenEventModal
+                            ? onOpenEventModal({ event: ev })
+                            : onOpenMatter(ev.matterCode)
+                        }
+                        title={onOpenEventModal ? "点击查看或编辑该过程记录" : "查看所属案件"}
+                      >
+                        <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap", marginBottom: 2 }}>
+                          <span className="font-mono-code" style={{ fontSize: 10.5, color: "var(--c-text-secondary)" }}>
+                            {ev.eventDate}
+                          </span>
+                          <span className="dl-chip" style={{ fontSize: 10 }}>
+                            {ev.category}
+                          </span>
+                          {ev.importance === "key" && (
+                            <span className="dl-chip dl-chip--r2" style={{ fontSize: 10 }}>
+                              关键进展
+                            </span>
+                          )}
+                          <span style={{ fontSize: 11, fontWeight: 600, color: "var(--c-primary)" }}>
+                            {m ? formatShortCaseName(m) : ev.matterCode}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--c-text-heading)", lineHeight: 1.4 }}>
+                          {ev.title}
+                        </div>
+                        {ev.detail && (
+                          <div
+                            style={{
+                              fontSize: 11,
+                              color: "var(--c-text-secondary)",
+                              marginTop: 2,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {ev.detail}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ fontSize: 11, padding: "3px 7px", color: "var(--c-primary)", flexShrink: 0 }}
+                        disabled={promotingEventId === ev.id}
+                        onClick={() => void handlePromoteEvent(ev)}
+                        title="将该过程记录转为正式排期节点"
+                      >
+                        <ArrowUpRight size={12} /> {promotingEventId === ev.id ? "转换中…" : "转为正式节点"}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </div>
 
         {/* RIGHT COLUMN: Always-Visible Quick Todo Checklist + Morning/Evening Brief Card */}
@@ -1589,9 +2138,9 @@ export const TodayView: React.FC<Props> = ({
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                 <CheckCircle2 size={16} style={{ color: "var(--c-primary)" }} />
-                <strong style={{ fontSize: 14.5 }}>今日随手待办</strong>
+                <strong style={{ fontSize: 14.5 }}>轻量待办</strong>
                 <span className="font-mono-code" style={{ fontSize: 11.5, color: "var(--c-text-secondary)" }}>
-                  {openTodos.length} 未完
+                  {openTodos.length} 未完成
                 </span>
               </div>
               <button
@@ -1599,9 +2148,9 @@ export const TodayView: React.FC<Props> = ({
                 className="btn-secondary"
                 style={{ fontSize: 11.5, padding: "4px 9px" }}
                 onClick={() => onOpenReports({ tab: "keepsake", personalKind: "todo" })}
-                title="生成今日待办事项专报与打印勾选单"
+                title="生成待办清单报告"
               >
-                <ClipboardList size={12} /> 待办专报
+                <ClipboardList size={12} /> 待办清单
               </button>
             </div>
 
@@ -1611,7 +2160,7 @@ export const TodayView: React.FC<Props> = ({
                 <input
                   className="input-token"
                   style={{ flex: 1, fontSize: 12.5 }}
-                  placeholder="记一条随手待办（回车立即加入清单）…"
+                  placeholder="记一条轻量待办（回车加入，可拖拽至 Top-3）…"
                   value={todoInput}
                   onChange={(e) => setTodoInput(e.target.value)}
                   onKeyDown={(e) => {
@@ -1691,6 +2240,7 @@ export const TodayView: React.FC<Props> = ({
                   return (
                     <div
                       key={t.id}
+                      onPointerDown={!isEditing && !t.done ? (ev) => startTodoTop3Drag(ev, t) : undefined}
                       style={{
                         padding: "7px 9px",
                         borderRadius: 8,
@@ -1700,7 +2250,9 @@ export const TodayView: React.FC<Props> = ({
                         flexDirection: "column",
                         gap: 6,
                         opacity: t.done && !isEditing ? 0.65 : 1,
+                        cursor: !isEditing && !t.done ? "grab" : undefined,
                       }}
+                      title={!isEditing && !t.done ? "可拖拽至左侧 Top-3 槽位升格并钉选" : undefined}
                     >
                       {isEditing ? (
                         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -1859,7 +2411,7 @@ export const TodayView: React.FC<Props> = ({
                     gap: 5,
                   }}
                 >
-                  <Sunrise size={13} /> 晨报 · 今日规划
+                  <Sunrise size={13} /> 晨间计划
                 </button>
                 <button
                   type="button"
@@ -1878,7 +2430,7 @@ export const TodayView: React.FC<Props> = ({
                     gap: 5,
                   }}
                 >
-                  <Moon size={13} /> 晚报 · 总结与明日
+                  <Moon size={13} /> 晚间复盘
                 </button>
               </div>
 
@@ -1890,14 +2442,14 @@ export const TodayView: React.FC<Props> = ({
                   onOpenReports({ tab: "keepsake", personalKind: briefMode })
                 }
               >
-                <BookOpenText size={12} /> 36款典藏手账 ↗
+                <BookOpenText size={12} /> 打开工作汇报 ↗
               </button>
             </div>
 
             {briefMode === "morning" ? (
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 <div style={{ fontSize: 12, fontWeight: 700, color: "var(--c-text-heading)" }}>
-                  今日焦点规划（共 {overdueOrTodayNodes.length + near7dNodes.length} 项重点排期 · {openTodos.length} 条待办）
+                  今日重点排期（{overdueOrTodayNodes.length + near7dNodes.length} 项排期 · {openTodos.length} 条待办）
                 </div>
                 <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                   {openActionNodes.slice(0, 3).map((n) => {
@@ -1926,7 +2478,7 @@ export const TodayView: React.FC<Props> = ({
                   })}
                 </div>
                 <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" }}>
-                  <span style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>心境：</span>
+                  <span style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>状态：</span>
                   {JOURNAL_MOODS.map((mood) => (
                     <button
                       key={mood}
@@ -1946,32 +2498,60 @@ export const TodayView: React.FC<Props> = ({
                 </div>
                 <textarea
                   className="input-token"
-                  rows={3}
+                  rows={4}
                   style={{ fontSize: 12, resize: "vertical" }}
-                  placeholder="写下今日晨间作战重心、客户沟通重点或开庭提醒…"
+                  placeholder="补充今日工作重点、客户沟通或庭审备注…"
                   value={morningNote}
+                  onKeyDown={(e) => {
+                    if (isImeComposing(e)) return;
+                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      void handleSaveBriefNote("morning");
+                    }
+                  }}
                   onChange={(e) => setMorningNote(e.target.value)}
                 />
-                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                   <button
                     type="button"
-                    className={isMorningDirty ? "btn-primary" : "btn-secondary"}
+                    className="btn-secondary"
                     style={{ fontSize: 11.5 }}
-                    disabled={savingNote}
-                    onClick={() => void handleSaveBriefNote("morning")}
+                    disabled={journalDraftLoading}
+                    onClick={() => void handleGenerateJournalDraft("morning")}
                   >
-                    保存今日晨报规划
+                    <Sparkles size={12} /> {journalDraftLoading ? "生成中…" : "生成晨报草稿"}
                   </button>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    {morningNote.trim() && (
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ fontSize: 11.5 }}
+                        onClick={() => void handleCopyJournalDraft("morning")}
+                      >
+                        <Copy size={12} /> 复制日志
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={isMorningDirty ? "btn-primary" : "btn-secondary"}
+                      style={{ fontSize: 11.5 }}
+                      disabled={savingNote}
+                      onClick={() => void handleSaveBriefNote("morning")}
+                    >
+                      保存晨间计划
+                    </button>
+                  </div>
                 </div>
               </div>
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 <div style={{ padding: "8px 10px", borderRadius: 8, background: "var(--c-bg-page)", border: "1px solid var(--c-border-light)" }}>
                   <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--c-success)", marginBottom: 4 }}>
-                    ✅ 今日战果汇总（办结 {nodesDoneToday.length} 项节点 · 完成 {doneTodayTodos.length} 条待办）
+                    今日已完成（节点 {nodesDoneToday.length} 项 · 轻待办 {doneTodayTodos.length} 条 · 过程记录 {todayEvents.length} 条）
                   </div>
-                  {nodesDoneToday.length === 0 && doneTodayTodos.length === 0 ? (
-                    <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)" }}>今日尚无已打勾办结记录，完成任意节点将自动收录。</div>
+                  {nodesDoneToday.length === 0 && doneTodayTodos.length === 0 && todayEvents.length === 0 ? (
+                    <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)" }}>今日尚无已完成记录或新增过程记录。</div>
                   ) : (
                     <div style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 11.5 }}>
                       {nodesDoneToday.slice(0, 4).map((n) => (
@@ -1980,16 +2560,19 @@ export const TodayView: React.FC<Props> = ({
                       {doneTodayTodos.slice(0, 4).map((t) => (
                         <div key={t.id}>· [待办] {t.title}</div>
                       ))}
+                      {todayEvents.slice(0, 3).map((ev) => (
+                        <div key={ev.id}>· [记录] {ev.title}</div>
+                      ))}
                     </div>
                   )}
                 </div>
 
                 <div style={{ padding: "8px 10px", borderRadius: 8, background: "var(--c-bg-page)", border: "1px solid var(--c-border-light)" }}>
                   <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--c-primary)", marginBottom: 4 }}>
-                    🌅 明日及近 3 日待办预告（{tomorrowNodes.length} 项排期 · {openTodos.length} 条待办）
+                    明日及近 3 日待跟进（{tomorrowNodes.length} 项排期 · {openTodos.length} 条待办）
                   </div>
                   {tomorrowNodes.length === 0 ? (
-                    <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)" }}>未来 3 日暂无临期硬截点。</div>
+                    <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)" }}>未来 3 日暂无临期排期。</div>
                   ) : (
                     <div style={{ display: "flex", flexDirection: "column", gap: 2, fontSize: 11.5 }}>
                       {tomorrowNodes.slice(0, 4).map((n) => {
@@ -2008,7 +2591,7 @@ export const TodayView: React.FC<Props> = ({
                 </div>
 
                 <div style={{ display: "flex", gap: 5, alignItems: "center", flexWrap: "wrap" }}>
-                  <span style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>心境：</span>
+                  <span style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>状态：</span>
                   {JOURNAL_MOODS.map((mood) => (
                     <button
                       key={mood}
@@ -2028,28 +2611,107 @@ export const TodayView: React.FC<Props> = ({
                 </div>
                 <textarea
                   className="input-token"
-                  rows={3}
+                  rows={4}
                   style={{ fontSize: 12, resize: "vertical" }}
-                  placeholder="记录今晚办案小结、未竟卡点与明日优先安排…"
+                  placeholder="记录今日办案小结、阻塞点与明日优先事项…"
                   value={eveningNote}
+                  onKeyDown={(e) => {
+                    if (isImeComposing(e)) return;
+                    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                      e.preventDefault();
+                      void handleSaveBriefNote("evening");
+                    }
+                  }}
                   onChange={(e) => setEveningNote(e.target.value)}
                 />
-                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                   <button
                     type="button"
-                    className={isEveningDirty ? "btn-primary" : "btn-secondary"}
+                    className="btn-secondary"
                     style={{ fontSize: 11.5 }}
-                    disabled={savingNote}
-                    onClick={() => void handleSaveBriefNote("evening")}
+                    disabled={journalDraftLoading}
+                    onClick={() => void handleGenerateJournalDraft("evening")}
                   >
-                    保存今日晚间复盘
+                    <Sparkles size={12} /> {journalDraftLoading ? "生成中…" : "生成晚报草稿"}
                   </button>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    {eveningNote.trim() && (
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ fontSize: 11.5 }}
+                        onClick={() => void handleCopyJournalDraft("evening")}
+                      >
+                        <Copy size={12} /> 复制日志
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={isEveningDirty ? "btn-primary" : "btn-secondary"}
+                      style={{ fontSize: 11.5 }}
+                      disabled={savingNote}
+                      onClick={() => void handleSaveBriefNote("evening")}
+                    >
+                      保存晚间复盘
+                    </button>
+                  </div>
                 </div>
               </div>
+            )}
+
+            {journalDraftPreview && (
+              <AiPreviewFillCard
+                title={journalDraftPreview.title}
+                aiUsed={journalDraftPreview.aiUsed}
+                beforeText={briefMode === "morning" ? morningNote : eveningNote}
+                afterText={journalDraftPreview.draftMarkdown}
+                beforeLabel="当前手记"
+                afterLabel="建议日志草稿"
+                chips={journalDraftPreview.highlights.slice(0, 3).map((h) => ({ label: h, tone: "accent" }))}
+                adoptLabel="采纳填入"
+                loading={journalDraftLoading}
+                onAdopt={() => {
+                  if (briefMode === "morning") {
+                    setMorningNote(journalDraftPreview.draftMarkdown);
+                  } else {
+                    setEveningNote(journalDraftPreview.draftMarkdown);
+                  }
+                  setJournalDraftPreview(null);
+                }}
+                onRegenerate={() => void handleGenerateJournalDraft(briefMode)}
+                onDismiss={() => setJournalDraftPreview(null)}
+              />
             )}
           </div>
         </div>
       </div>
+
+      {top3Drag && (
+        <div
+          style={{
+            position: "fixed",
+            left: top3Drag.x + 12,
+            top: top3Drag.y + 12,
+            zIndex: 120,
+            pointerEvents: "none",
+            padding: "5px 10px",
+            borderRadius: 8,
+            background: "var(--c-bg-elevated)",
+            border: "1.5px solid var(--c-primary)",
+            boxShadow: "var(--c-shadow-pop)",
+            fontSize: 12,
+            fontWeight: 600,
+            color: "var(--c-text-heading)",
+            maxWidth: 260,
+            overflow: "hidden",
+            textOverflow: "ellipsis",
+            whiteSpace: "nowrap",
+          }}
+        >
+          {top3Drag.kind === "todo" ? "升格并钉入 Top-3：" : "钉入 Top-3："}
+          {top3Drag.label}
+        </div>
+      )}
     </div>
   );
 };

@@ -118,7 +118,7 @@ export const CommandPalette: React.FC<Props> = ({
               key: "act-task-create",
               section: "高频动作",
               icon: <ListPlus size={14} style={{ color: "var(--c-primary)" }} />,
-              title: <strong>新建案件任务 / 粘贴邮件一键批量拆多条排期</strong>,
+              title: <strong>新建排期任务 / 粘贴文本批量拆分</strong>,
               shortcut: "⌘N",
               searchText: "新建任务 排期 节点 task create",
               onExecute: () => {
@@ -130,7 +130,7 @@ export const CommandPalette: React.FC<Props> = ({
               key: "act-task-extract",
               section: "高频动作",
               icon: <Sparkles size={14} style={{ color: "var(--c-primary)" }} />,
-              title: <strong>邮件 / 纪要智能拆任务（自动识别截止日与平行案件）</strong>,
+              title: <strong>文本拆解多条排期（识别截止日与关联案件）</strong>,
               searchText: "邮件 纪要 智能拆任务 extract",
               onExecute: () => {
                 onClose();
@@ -145,8 +145,8 @@ export const CommandPalette: React.FC<Props> = ({
               key: "act-event-create",
               section: "高频动作",
               icon: <FileText size={14} style={{ color: "var(--c-accent)" }} />,
-              title: <strong>记录案件过程事件（送达文书 / 沟通 / 庭审 · AI 补充细节预览）</strong>,
-              searchText: "记录案件事件 过程动态 送达 文书 ai 补充预览 event",
+              title: <strong>记录过程事件（送达 / 沟通 / 庭审）</strong>,
+              searchText: "记录过程事件 过程动态 送达 文书 ai 整理 event",
               onExecute: () => {
                 onClose();
                 onOpenEventCreate();
@@ -158,9 +158,9 @@ export const CommandPalette: React.FC<Props> = ({
         key: "act-pocket",
         section: "高频动作",
         icon: <Inbox size={14} style={{ color: "var(--c-primary)" }} />,
-        title: <strong>大口袋（投文件 · 随手待办 · 排期 · 沟通动态 · 12368取件）</strong>,
+        title: <strong>大口袋（归档文件 · 待办 · 排期 · 过程记录 · 12368）</strong>,
         shortcut: "⌘I",
-        searchText: "万能大口袋 投文件 随手待办 12368 取件 pocket",
+        searchText: "大口袋 投文件 随手待办 12368 取件 pocket",
         onExecute: () => {
           onClose();
           onOpenPocket();
@@ -170,9 +170,9 @@ export const CommandPalette: React.FC<Props> = ({
         key: "act-intake",
         section: "高频动作",
         icon: <FolderPlus size={14} style={{ color: "var(--c-primary)" }} />,
-        title: <strong>一屏智能立案 · 四轨程序建档（民事 / 行政裁决 / 无效 / 行诉）</strong>,
+        title: <strong>新建案件 · 四轨程序建档</strong>,
         shortcut: "⌘⇧N",
-        searchText: "一屏智能立案 四轨程序建档 民事 行政裁决 无效 行诉 intake",
+        searchText: "新建案件 四轨程序建档 民事 行政裁决 无效 行诉 intake",
         onExecute: () => {
           onClose();
           onOpenCaseIntake();
@@ -213,9 +213,9 @@ export const CommandPalette: React.FC<Props> = ({
         key: "act-reports",
         section: "高频动作",
         icon: <FileDown size={14} style={{ color: "var(--c-primary)" }} />,
-        title: <strong>报告 · 手账中心（勾选确认导出 PDF/Excel · 晨晚待办周报 × 36皮肤）</strong>,
+        title: <strong>工作汇报（导出 PDF/Excel · 晨晚报与周报）</strong>,
         shortcut: "⌘5",
-        searchText: "报告 手账中心 导出 pdf excel 周报 晨报 reports",
+        searchText: "工作汇报 报告 导出 pdf excel 周报 晨报 reports",
         onExecute: () => {
           onOpenReportsTab();
           onClose();
@@ -225,9 +225,9 @@ export const CommandPalette: React.FC<Props> = ({
         ? [
             {
               key: "act-board",
-              section: "Linear / Jira 视图切换",
+              section: "视图切换",
               icon: <Kanban size={14} style={{ color: "var(--c-primary)" }} />,
-              title: <strong>打开「看板流 Board」拖拽流转任务与泳道视图</strong>,
+              title: <strong>打开「看板 Board」</strong>,
               searchText: "看板流 board 拖拽 泳道 schedule",
               onExecute: () => {
                 onOpenScheduleTab("board");
@@ -236,9 +236,9 @@ export const CommandPalette: React.FC<Props> = ({
             },
             {
               key: "act-gantt",
-              section: "Linear / Jira 视图切换",
+              section: "视图切换",
               icon: <GanttChartSquare size={14} style={{ color: "var(--c-primary)" }} />,
-              title: <strong>打开「甘特时间轴 Timeline」WBS 路线图与周期</strong>,
+              title: <strong>打开「甘特排期 Timeline」</strong>,
               searchText: "甘特时间轴 timeline gantt wbs 路线图",
               onExecute: () => {
                 onOpenScheduleTab("gantt");
@@ -247,9 +247,9 @@ export const CommandPalette: React.FC<Props> = ({
             },
             {
               key: "act-calendar",
-              section: "Linear / Jira 视图切换",
+              section: "视图切换",
               icon: <CalendarDays size={14} style={{ color: "var(--c-primary)" }} />,
-              title: <strong>打开「法定日历视图 Calendar」开庭/绝限月历</strong>,
+              title: <strong>打开「排期日历 Calendar」</strong>,
               searchText: "法定日历视图 calendar 开庭 绝限 月历",
               onExecute: () => {
                 onOpenScheduleTab("calendar");
@@ -258,9 +258,9 @@ export const CommandPalette: React.FC<Props> = ({
             },
             {
               key: "act-ledger",
-              section: "Linear / Jira 视图切换",
+              section: "视图切换",
               icon: <Table2 size={14} style={{ color: "var(--c-primary)" }} />,
-              title: <strong>打开「排期台账明细表 Ledger」批量筛选与编辑</strong>,
+              title: <strong>打开「排期台账 Ledger」</strong>,
               searchText: "排期台账明细表 ledger 表格 批量编辑",
               onExecute: () => {
                 onOpenScheduleTab("ledger");
@@ -271,9 +271,9 @@ export const CommandPalette: React.FC<Props> = ({
         : []),
       {
         key: "act-cases",
-        section: "Linear / Jira 视图切换",
+        section: "视图切换",
         icon: <Briefcase size={14} style={{ color: "var(--c-primary)" }} />,
-        title: <strong>打开「案件 · 项目」项目健康看板与分阶段进度</strong>,
+        title: <strong>打开「案件管理」</strong>,
         shortcut: "⌘3",
         searchText: "案件 项目 健康看板 cases",
         onExecute: () => {
@@ -283,9 +283,9 @@ export const CommandPalette: React.FC<Props> = ({
       },
       {
         key: "act-dossier",
-        section: "Linear / Jira 视图切换",
+        section: "视图切换",
         icon: <FileText size={14} style={{ color: "var(--c-primary)" }} />,
-        title: <strong>打开「案卷 · 证据档案」分屏阅卷与目录编排</strong>,
+        title: <strong>打开「案卷与证据库」</strong>,
         shortcut: "⌘4",
         searchText: "案卷 证据档案 分屏阅卷 dossier",
         onExecute: () => {
@@ -385,7 +385,7 @@ export const CommandPalette: React.FC<Props> = ({
         icon: <Sparkles size={15} style={{ color: "var(--c-primary)" }} />,
         title: (
           <span style={{ color: "var(--c-primary)", fontWeight: 600 }}>
-            让 Rust AI 副驾检索并回答：「{trimmed}」
+            让 AI 助手检索并回答：「{trimmed}」
           </span>
         ),
         shortcut: "AI",
@@ -465,7 +465,7 @@ export const CommandPalette: React.FC<Props> = ({
       const closed = isNodeClosed(n.status);
       list.push({
         key: `node-${n.id}`,
-        section: "排期节点（未办结优先 · 回车直接编辑）",
+        section: "排期节点",
         icon: (
           <span style={{ display: "inline-flex", alignItems: "center", gap: 5, opacity: closed ? 0.65 : 1 }}>
             <LinearPriorityBars node={n} size={12} />
@@ -593,7 +593,7 @@ export const CommandPalette: React.FC<Props> = ({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={handleInputKeyDown}
-            placeholder="快速跳转：搜案号、案由、节点、证据、公证书、皮肤名或问 AI（↑↓ 选择，Enter 执行）"
+            placeholder="快捷指令与检索：搜案号、节点、证据、主题或问 AI…"
             style={{
               flex: 1,
               border: 0,

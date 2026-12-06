@@ -82,7 +82,7 @@ const SLASH_SKILLS: SlashSkill[] = [
   { cmd: "/套用程序", title: "/套用程序", desc: "为当前案件预览并推荐全流程节点模板" },
   { cmd: "/拆解任务", title: "/拆解任务", desc: "打开多任务批量拆解弹窗（或粘贴文书直提节点）" },
   { cmd: "/待核对巡检", title: "/待核对巡检", desc: "全面排查 [待核对] 事项与 2027+ 年待校验绝限" },
-  { cmd: "/生成晨晚报", title: "/生成晨晚报", desc: "提炼今日最重要 3 件事并输出专业战报" },
+  { cmd: "/生成晨晚报", title: "/生成晨晚报", desc: "提炼今日重点事项并生成工作汇报" },
 ];
 
 interface LiveToolChip {
@@ -1690,7 +1690,7 @@ export const AgentDrawer: React.FC<Props> = ({
                         onOpenReports({ tab: "keepsake" });
                       }}
                     >
-                      打开战报页
+                      打开汇报页
                     </button>
                   )}
                 </div>

@@ -1125,9 +1125,9 @@ export const SettingsModal: React.FC<Props> = ({
               <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
                   <div>
-                    <h3 style={{ margin: 0, fontSize: 15 }}>6 套法律执业主题皮肤</h3>
+                    <h3 style={{ margin: 0, fontSize: 15 }}>界面主题</h3>
                     <div style={{ fontSize: 12, color: "var(--c-text-secondary)", marginTop: 2 }}>
-                      含手工宣纸纹理与黑金夜间法官室，全局即时生效
+                      选择界面配色与纸张纹理
                     </div>
                   </div>
                   <div style={{ display: "flex", gap: 8 }}>
@@ -1150,7 +1150,7 @@ export const SettingsModal: React.FC<Props> = ({
                         onPreviewDuckEgg();
                       }}
                     >
-                      <Sparkles size={14} /> 预览小达鸭送达彩蛋
+                      <Sparkles size={14} /> 预览送达完成提示
                     </button>
                   </div>
                 </div>
@@ -1201,9 +1201,9 @@ export const SettingsModal: React.FC<Props> = ({
               <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
                   <div>
-                    <h3 style={{ margin: 0, fontSize: 15 }}>数据存储与四轨沙盒演练模式</h3>
+                    <h3 style={{ margin: 0, fontSize: 15 }}>数据存储与沙盒演练</h3>
                     <div style={{ fontSize: 12, color: "var(--c-text-secondary)", marginTop: 2 }}>
-                      沙盒模式彻底隔离真实台账与远端飞书多维表，适合演示、压测与全流程演练
+                      沙盒模式与真实台账及远端同步隔离，用于演示与测试
                     </div>
                   </div>
                   <span className={localSandbox?.sandboxMode ? "dl-chip dl-chip--r2" : "dl-chip dl-chip--r4"}>
@@ -1222,7 +1222,7 @@ export const SettingsModal: React.FC<Props> = ({
                     <span className="font-mono-code" style={{ wordBreak: "break-all" }}>{localSandbox?.workbenchDbPath || "-"}</span>
                     <span style={{ color: "var(--c-text-secondary)" }}>飞书远程读写</span>
                     <span style={{ color: localSandbox?.feishuIsolated ? "var(--c-success)" : "var(--c-text)" }}>
-                      {localSandbox?.feishuIsolated ? "已物理阻断（禁止拉取、推送与覆盖配置）" : "受控可用（显式按钮触发）"}
+                      {localSandbox?.feishuIsolated ? "已停用飞书远程同步（仅本地保存）" : "可用（手动触发）"}
                     </span>
                     <span style={{ color: "var(--c-text-secondary)" }}>当前体量</span>
                     <span className="font-mono-code">
@@ -1328,9 +1328,9 @@ export const SettingsModal: React.FC<Props> = ({
               <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
                   <div>
-                    <h3 style={{ margin: 0, fontSize: 15 }}>飞书多维表 · 原生双向同步</h3>
+                    <h3 style={{ margin: 0, fontSize: 15 }}>飞书多维表同步</h3>
                     <div style={{ fontSize: 12, color: "var(--c-text-secondary)", marginTop: 2 }}>
-                      零 Python 依赖直连飞书开放平台。凭据仅保存在当前设备（~/.casy-next/feishu_config.json）。
+                      凭据仅保存在当前设备（~/.casy-next/feishu_config.json）。
                     </div>
                   </div>
                   {feishuStatus?.appUrl && (
@@ -1363,7 +1363,7 @@ export const SettingsModal: React.FC<Props> = ({
                   >
                     <AlertTriangle size={14} style={{ flexShrink: 0 }} />
                     <span>
-                      当前处于<strong>沙盒隔离模式</strong>：飞书远程拉取、推送与覆盖配置均已物理阻断，不会写入线上多维表或真实台账。
+                      当前处于<strong>沙盒隔离模式</strong>：已停用飞书远程拉取、推送与覆盖写入，仅保存在本地。
                     </span>
                   </div>
                 )}
@@ -1510,9 +1510,9 @@ export const SettingsModal: React.FC<Props> = ({
             {tab === "webdav" && (
               <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
                 <div>
-                  <h3 style={{ margin: 0, fontSize: 15 }}>WebDAV 跨设备全库同步与网盘根目录映射</h3>
+                  <h3 style={{ margin: 0, fontSize: 15 }}>WebDAV 跨设备同步与目录映射</h3>
                   <div style={{ fontSize: 12, color: "var(--c-text-secondary)", marginTop: 2 }}>
-                    通过 WebDAV 同步 Pepin + Workbench 完整 SQLite 状态快照（含 VACUUM 零锁快照、Pull 前自动备份与完整性校验），大附件由 iCloud / 坚果云 / OneDrive 网盘直接承接。
+                    同步本地数据库快照并在 Pull 前自动备份，附件目录通过网盘映射。
                   </div>
                 </div>
 
@@ -1867,9 +1867,9 @@ export const SettingsModal: React.FC<Props> = ({
             {tab === "pocket" && rules && (
               <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
                 <div>
-                  <h3 style={{ margin: 0, fontSize: 15 }}>万能大口袋三公式归档规范</h3>
+                  <h3 style={{ margin: 0, fontSize: 15 }}>大口袋归档规则</h3>
                   <div style={{ fontSize: 12, color: "var(--c-text-secondary)", marginTop: 2 }}>
-                    无论拖入扫描件、微信截图或 Word 草稿，大口袋均按此规则确定落盘目录与防重名文件名
+                    按以下规则自动生成归档目录与安全文件名（不覆盖原文件）
                   </div>
                 </div>
                 <div className="ui-panel-subtle" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
@@ -2364,9 +2364,9 @@ export const SettingsModal: React.FC<Props> = ({
               <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
                   <div>
-                    <h3 style={{ margin: 0, fontSize: 15 }}>12368 电子送达静默引擎（小达鸭后台守护）</h3>
+                    <h3 style={{ margin: 0, fontSize: 15 }}>12368 电子送达取件队列</h3>
                     <div style={{ fontSize: 12, color: "var(--c-text-secondary)", marginTop: 2 }}>
-                      粘贴送达短信至万能输入栏自动排队；此处可实时管控队列、重试失败项、配置归档命名模板或运行离线演示。
+                      管理 12368 取件队列、重试失败项及归档命名规则。
                     </div>
                   </div>
                   <button

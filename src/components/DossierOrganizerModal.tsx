@@ -238,9 +238,9 @@ export const DossierOrganizerModal: React.FC<Props> = ({
       );
       setLastBatch(sum);
       setStatusMsg(
-        `已完成物理整卷：移动 ${sum.movedCount}，改名 ${sum.renamedCount}，复制 ${sum.copiedCount}（支持下方 1-Click 撤销）`
+        `已完成归整：移动 ${sum.movedCount}，重命名 ${sum.renamedCount}，复制 ${sum.copiedCount}`
       );
-      onTriggerSeal("智能物理整卷已完成", `批次 ${sum.batchId} · 处理 ${sum.appliedCount} 份文件`, "gold");
+      onTriggerSeal("目录归整已完成", `批次 ${sum.batchId} · 处理 ${sum.appliedCount} 份文件`, "gold");
       await loadAuxData();
       onDone();
       // Rescan to reflect new Tidy Score cleanly
@@ -261,7 +261,7 @@ export const DossierOrganizerModal: React.FC<Props> = ({
     try {
       const res = await api.organizerUndoBatch(batchId);
       setStatusMsg(`已撤销批次 ${batchId}：恢复 ${res.restoredCount} 项文件与备份`);
-      onTriggerSeal("已一键撤销整卷操作", `还原 ${res.restoredCount} 份原文件与元数据`, "gold");
+      onTriggerSeal("已撤销归整批次", `还原 ${res.restoredCount} 份原文件与编目信息`, "gold");
       await loadAuxData();
       onDone();
       if (folderPath.trim() && tab === "tidy") {
@@ -358,7 +358,7 @@ export const DossierOrganizerModal: React.FC<Props> = ({
     setErrorMsg(null);
     try {
       const sum = await api.organizerRunRules(ruleFolder.trim());
-      setStatusMsg(`Forel 规则已执行：命中处理 ${sum.appliedCount} 项（批次 ${sum.batchId} 可撤销）`);
+      setStatusMsg(`规则已执行：处理 ${sum.appliedCount} 项（批次 ${sum.batchId} 可撤销）`);
       onTriggerSeal("自动规则执行完成", `命中 ${sum.appliedCount} 份文件 · 批次 ${sum.batchId}`, "gold");
       await loadAuxData();
       onDone();
@@ -394,12 +394,12 @@ export const DossierOrganizerModal: React.FC<Props> = ({
       const res = await api.syncTargetExecute(selectedTargetId, pushMissing, pushOutdated, pullExtra);
       setSyncExecResult(res);
       setStatusMsg(
-        `镜像同步完成：新推 ${res.pushedCount}，安全覆盖 ${res.updatedCount}，拉回 ${res.pulledCount}${
+        `同步完成：推送 ${res.pushedCount}，更新 ${res.updatedCount}，拉回 ${res.pulledCount}${
           res.backupDir ? "（旧版已备份至 .casy_backup）" : ""
         }`
       );
       onTriggerSeal(
-        "双轨镜像同步完成",
+        "目录同步完成",
         `推送 ${res.pushedCount + res.updatedCount} · 拉回 ${res.pulledCount}`,
         "gold"
       );
@@ -486,28 +486,28 @@ export const DossierOrganizerModal: React.FC<Props> = ({
         >
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             <Wand2 size={16} style={{ color: "var(--c-primary)" }} />
-            <strong style={{ fontSize: 15 }}>本地物理整卷、自动规则与双轨镜像中心</strong>
+            <strong style={{ fontSize: 15 }}>卷宗归整与同步</strong>
             <div className="seg-tabs" role="tablist" style={{ marginLeft: 8 }}>
               <button
                 type="button"
                 className={`seg-tab ${tab === "tidy" ? "is-active" : ""}`}
                 onClick={() => setTab("tidy")}
               >
-                <Sparkles size={12} /> 智能物理整卷
+                <Sparkles size={12} /> 目录归整
               </button>
               <button
                 type="button"
                 className={`seg-tab ${tab === "rules" ? "is-active" : ""}`}
                 onClick={() => setTab("rules")}
               >
-                <Play size={12} /> 自动整理规则
+                <Play size={12} /> 自动规则
               </button>
               <button
                 type="button"
                 className={`seg-tab ${tab === "sync" ? "is-active" : ""}`}
                 onClick={() => setTab("sync")}
               >
-                <FolderSync size={12} /> 镜像同步与双语交付
+                <FolderSync size={12} /> 同步与交付
               </button>
             </div>
           </div>
@@ -556,7 +556,7 @@ export const DossierOrganizerModal: React.FC<Props> = ({
                   <input
                     className="input-token font-mono-code"
                     style={{ flex: 1, minWidth: 260, fontSize: 12 }}
-                    placeholder="输入或选择需要物理整卷的本地目录（如 NAS 拷贝文件夹 / 下载散件箱）"
+                    placeholder="输入或选择待归整的本地目录"
                     value={folderPath}
                     onChange={(e) => setFolderPath(e.target.value)}
                   />
@@ -594,7 +594,7 @@ export const DossierOrganizerModal: React.FC<Props> = ({
                     ]}
                   />
                   <button type="button" className="btn-primary" disabled={scanning} onClick={() => void handleScanFolder()}>
-                    <RefreshCw size={13} /> {scanning ? "扫描评分中..." : "扫描并生成整卷方案"}
+                    <RefreshCw size={13} /> {scanning ? "扫描中..." : "扫描目录"}
                   </button>
                 </div>
               </div>
@@ -622,7 +622,7 @@ export const DossierOrganizerModal: React.FC<Props> = ({
                         fontSize: 14,
                       }}
                     >
-                      Tidy Score: <span className="tabular-nums">{plan.tidyScore}</span> / 100 · {tone.label}
+                      整洁度：<span className="tabular-nums">{plan.tidyScore}</span> / 100 · {tone.label}
                     </div>
                     <div style={{ fontSize: 12, color: "var(--c-text-secondary)", display: "flex", gap: 12 }}>
                       <span>共 {plan.totalFiles} 份</span>
@@ -651,7 +651,7 @@ export const DossierOrganizerModal: React.FC<Props> = ({
                       disabled={applying || selectedCount === 0}
                       onClick={() => void handleExecuteTidyPlan()}
                     >
-                      <CheckCircle2 size={13} /> {applying ? "物理整卷执行中..." : `确认物理执行 (${selectedCount})`}
+                      <CheckCircle2 size={13} /> {applying ? "执行中..." : `执行归整 (${selectedCount})`}
                     </button>
                   </div>
                 </div>
@@ -678,7 +678,7 @@ export const DossierOrganizerModal: React.FC<Props> = ({
                     style={{ fontSize: 11.5 }}
                     onClick={() => void handleUndoBatch(lastBatch.batchId)}
                   >
-                    <RotateCcw size={12} /> 1-Click 撤销本批
+                    <RotateCcw size={12} /> 撤销本批
                   </button>
                 </div>
               )}
@@ -756,7 +756,7 @@ export const DossierOrganizerModal: React.FC<Props> = ({
 
               {groupedBatches.length > 0 && (
                 <div className="ui-panel-subtle" style={{ padding: 10 }}>
-                  <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 6 }}>最近物理整卷与同步批次（支持 1-Click 撤销）</div>
+                  <div style={{ fontSize: 12, fontWeight: 700, marginBottom: 6 }}>最近操作批次</div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                     {groupedBatches.map((b) => (
                       <div
@@ -802,7 +802,7 @@ export const DossierOrganizerModal: React.FC<Props> = ({
                 <input
                   className="input-token font-mono-code"
                   style={{ flex: 1, minWidth: 260, fontSize: 12 }}
-                  placeholder="输入待运行 Forel 规则的监听目录路径"
+                  placeholder="输入待检查的本地目录路径"
                   value={ruleFolder}
                   onChange={(e) => setRuleFolder(e.target.value)}
                 />
@@ -819,17 +819,17 @@ export const DossierOrganizerModal: React.FC<Props> = ({
                   </button>
                 )}
                 <button type="button" className="btn-secondary" disabled={ruleBusy} onClick={() => void handleDryRunRules()}>
-                  🧪 Dry Run 零写入预演
+                  预演匹配
                 </button>
                 <button type="button" className="btn-primary" disabled={ruleBusy} onClick={() => void handleRunRulesNow()}>
-                  <Play size={13} /> 立即执行规则 (Run Now)
+                  <Play size={13} /> 执行规则
                 </button>
               </div>
 
               {rulePlan && (
                 <div className="ui-card" style={{ padding: 12, display: "flex", flexDirection: "column", gap: 8 }}>
                   <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5 }}>
-                    <strong>规则匹配预演结果：命中 {rulePlan.items.length} 份文件（零磁盘改动）</strong>
+                    <strong>规则预演结果：命中 {rulePlan.items.length} 份文件（未写入磁盘）</strong>
                     <span className="font-mono-code">{rulePlan.folderPath}</span>
                   </div>
                   {rulePlan.warnings.map((w, i) => (
@@ -1085,11 +1085,11 @@ export const DossierOrganizerModal: React.FC<Props> = ({
             <>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                 <span style={{ fontSize: 12.5, color: "var(--c-text-secondary)" }}>
-                  管理「律所共享盘（自动排除内部草稿）」与「客户英文交付目录（仅同步 EN / BI / client 件）」，每次覆盖前自动备份至{" "}
+                  同步律所共享盘（排除内部底稿）与客户英文交付目录，覆盖前自动备份至{" "}
                   <code className="font-mono-code">.casy_backup</code>。
                 </span>
                 <button type="button" className="btn-secondary" onClick={() => setNewSyncOpen((v) => !v)}>
-                  <Plus size={13} /> {newSyncOpen ? "收起新建" : "新建镜像同步目标"}
+                  <Plus size={13} /> {newSyncOpen ? "收起新建" : "新建同步目标"}
                 </button>
               </div>
 
@@ -1170,7 +1170,7 @@ export const DossierOrganizerModal: React.FC<Props> = ({
                   <strong style={{ fontSize: 13 }}>同步目标 ({syncTargets.length})</strong>
                   {syncTargets.length === 0 ? (
                     <div style={{ fontSize: 12, color: "var(--c-text-muted)" }}>
-                      暂无同步目标，点击右上角「新建镜像同步目标」添加。
+                      暂无同步目标，点击右上角「新建同步目标」添加。
                     </div>
                   ) : (
                     syncTargets.map((t) => (
@@ -1232,7 +1232,7 @@ export const DossierOrganizerModal: React.FC<Props> = ({
                             disabled={syncBusy}
                             onClick={() => void handlePreviewSyncTarget(t.id)}
                           >
-                            对比 Diff 预演
+                            对比差异
                           </button>
                         </div>
                       </div>
@@ -1241,10 +1241,10 @@ export const DossierOrganizerModal: React.FC<Props> = ({
                 </div>
 
                 <div className="ui-card" style={{ padding: 12, display: "flex", flexDirection: "column", gap: 10 }}>
-                  <strong style={{ fontSize: 13 }}>同步差异预演与安全执行</strong>
+                  <strong style={{ fontSize: 13 }}>同步差异预演</strong>
                   {!syncPreview ? (
                     <div style={{ fontSize: 12, color: "var(--c-text-muted)", padding: 16 }}>
-                      请点击左侧任意同步目标的「对比 Diff 预演」查看本地与共享/交付目录的精确差异。
+                      选择左侧同步目标并点击「对比差异」查看本地与目标目录的差异。
                     </div>
                   ) : (
                     <>
@@ -1283,7 +1283,7 @@ export const DossierOrganizerModal: React.FC<Props> = ({
                           disabled={syncBusy || !syncPreview.target.targetOnline}
                           onClick={() => void handleExecuteSyncTarget()}
                         >
-                          <Globe size={13} /> {syncBusy ? "同步执行中..." : "执行安全镜像同步"}
+                          <Globe size={13} /> {syncBusy ? "同步中..." : "执行同步"}
                         </button>
                         {syncExecResult && (
                           <button

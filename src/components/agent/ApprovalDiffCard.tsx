@@ -212,7 +212,7 @@ export const ApprovalDiffCard: React.FC<Props> = ({
         <div style={{ background: "var(--c-bg-card)", borderRadius: 7, padding: "8px 10px", marginBottom: 8, display: "flex", flexDirection: "column", gap: 6 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
             <span style={{ fontSize: 11.5, fontWeight: 700, color: isDeleteNodes ? "var(--c-danger)" : "var(--c-success)" }}>
-              {isDeleteNodes ? `拟删除排期节点 (${targetNodeCodes.length} 项)` : `拟办结排期节点 (${targetNodeCodes.length} 项)`}
+              {isDeleteNodes ? `拟删除排期节点 (${targetNodeCodes.length} 项)` : `拟标记完成节点 (${targetNodeCodes.length} 项)`}
             </span>
             {Object.prototype.hasOwnProperty.call(afterObj, "sync_feishu") && (
               <span className="dl-chip" style={{ fontSize: 10.5 }}>
@@ -245,7 +245,7 @@ export const ApprovalDiffCard: React.FC<Props> = ({
           </div>
           {typeof afterObj.note === "string" && afterObj.note.trim() && (
             <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)", borderTop: "1px solid var(--c-border-light)", paddingTop: 5 }}>
-              <strong>办结备注：</strong>{afterObj.note}
+              <strong>完成备注：</strong>{afterObj.note}
             </div>
           )}
           {isDeleteNodes && (

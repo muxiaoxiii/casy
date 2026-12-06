@@ -24,20 +24,24 @@ export function getOverflowItemCount(totalCount: number, limit: number): number 
   return Math.max(0, totalCount - limit);
 }
 
+export type ReportDetailLevel = "summary" | "standard" | "detailed";
+
 export function serializeKeepsakeMarkdown(
   payload: PersonalBriefPayload,
   opts?: {
     hiddenBlocks?: string[];
     customBlocks?: KeepsakeBlockInput[];
     polishedNarrative?: string;
+    detailLevel?: ReportDetailLevel;
   }
 ): string {
+  const detailLevel = opts?.detailLevel ?? "standard";
   const hiddenSet = new Set(opts?.hiddenBlocks ?? []);
   const isVisible = (id: string) => !hiddenSet.has(id);
   const lines: string[] = [];
 
   lines.push(`# ${payload.headline}`);
-  if (payload.subtitle) {
+  if (payload.subtitle && detailLevel !== "summary") {
     lines.push(`_${payload.subtitle}_`);
   }
   const dateLabel =
@@ -68,14 +72,19 @@ export function serializeKeepsakeMarkdown(
 
   if (isVisible("todos") && (payload.todosOpen.length > 0 || payload.todosDoneToday.length > 0)) {
     lines.push("## 个人随手待办");
-    for (const t of payload.todosDoneToday) {
+    const doneList = detailLevel === "summary" ? payload.todosDoneToday.slice(0, 5) : payload.todosDoneToday;
+    const openList = detailLevel === "summary" ? payload.todosOpen.slice(0, 5) : payload.todosOpen;
+    for (const t of doneList) {
       const caseSuffix = t.clientGroup || t.matterCode ? ` (${t.clientGroup || t.matterCode})` : "";
       lines.push(`- [x] ${t.title}${caseSuffix}`);
     }
-    for (const t of payload.todosOpen) {
+    for (const t of openList) {
       const caseSuffix = t.clientGroup || t.matterCode ? ` (${t.clientGroup || t.matterCode})` : "";
       const dueSuffix = t.dueDate ? ` · ${t.dueDate}` : "";
       lines.push(`- [ ] ${t.title}${caseSuffix}${dueSuffix}`);
+    }
+    if (detailLevel === "summary" && (payload.todosDoneToday.length > 5 || payload.todosOpen.length > 5)) {
+      lines.push(`- （精简摘要模式：其余待办已略，共 ${payload.todosDoneToday.length + payload.todosOpen.length} 条）`);
     }
     lines.push("");
   }
@@ -83,17 +92,25 @@ export function serializeKeepsakeMarkdown(
   const visibleSections = payload.sections.filter((sec) => isVisible(`section:${sec.key}`));
   for (const sec of visibleSections) {
     lines.push(`## ${sec.title}`);
-    if (sec.subtitle) {
+    if (sec.subtitle && detailLevel !== "summary") {
       lines.push(`_${sec.subtitle}_`);
     }
     if (sec.items.length === 0) {
       lines.push("- 当前时段暂无该类别事项。");
     } else {
-      for (const item of sec.items) {
+      const itemsToRender = detailLevel === "summary" ? sec.items.slice(0, 5) : sec.items;
+      for (const item of itemsToRender) {
         const due = item.dueDate || item.windowLabel || "待定";
-        const action = item.nextAction ? ` · ${item.nextAction}` : "";
+        const action = detailLevel !== "summary" && item.nextAction ? ` · ${item.nextAction}` : "";
         const caseLabel = item.clientGroup || item.matterCode;
-        lines.push(`- **${item.title}** [${caseLabel} · ${item.status} · ${due}]${action}`);
+        const extraDetail =
+          detailLevel === "detailed"
+            ? `（${[item.nodeKind, item.dateCertainty, item.matterTitle].filter(Boolean).join(" / ")}）`
+            : "";
+        lines.push(`- **${item.title}** [${caseLabel} · ${item.status} · ${due}]${extraDetail}${action}`);
+      }
+      if (detailLevel === "summary" && sec.items.length > 5) {
+        lines.push(`- （其余 ${sec.items.length - 5} 项已折叠）`);
       }
     }
     lines.push("");
@@ -110,7 +127,7 @@ export function serializeKeepsakeMarkdown(
     lines.push("");
   }
 
-  if (payload.reflectionQuote.trim()) {
+  if (payload.reflectionQuote.trim() && detailLevel !== "summary") {
     lines.push(`---`);
     lines.push(`> ${payload.reflectionQuote.trim()}`);
   }

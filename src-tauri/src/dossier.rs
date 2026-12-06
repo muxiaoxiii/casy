@@ -4258,6 +4258,340 @@ fn html_escape(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DossierEvidenceAiInput {
+    #[serde(default)]
+    pub entry_id: Option<i64>,
+    #[serde(default)]
+    pub file_path: String,
+    #[serde(default)]
+    pub matter_code: Option<String>,
+    #[serde(default)]
+    pub existing_name: Option<String>,
+    #[serde(default)]
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DossierEvidenceAiPreview {
+    pub evidence_content: String,
+    pub proof_purpose: String,
+    pub source_label: String,
+    pub stage_folder: String,
+    pub party_role: String,
+    pub abstract_text: String,
+    pub ai_used: bool,
+}
+
+fn contains_any_kw(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|k| haystack.contains(k))
+}
+
+pub fn build_evidence_ai_heuristic(
+    wb: Option<&Connection>,
+    input: &DossierEvidenceAiInput,
+) -> (DossierEvidenceAiPreview, String) {
+    let entry_opt = input
+        .entry_id
+        .and_then(|eid| wb.and_then(|conn| get_entry_by_id(conn, eid).ok()));
+
+    let effective_path = if !input.file_path.trim().is_empty() {
+        input.file_path.trim().to_string()
+    } else {
+        entry_opt
+            .as_ref()
+            .map(|e| e.full_path.clone())
+            .unwrap_or_default()
+    };
+
+    let existing_name = input
+        .existing_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| entry_opt.as_ref().map(|e| e.original_name.clone()))
+        .unwrap_or_else(|| {
+            Path::new(&effective_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("未命名证据")
+                .to_string()
+        });
+
+    let stem = Path::new(&existing_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&existing_name)
+        .trim()
+        .to_string();
+
+    let head_text = if !effective_path.is_empty() && Path::new(&effective_path).is_file() {
+        crate::recommender::extract_doc_head_text(Path::new(&effective_path))
+    } else {
+        String::new()
+    };
+    let head_clean: String = head_text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(600)
+        .collect();
+
+    let matter_code = input
+        .matter_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            entry_opt
+                .as_ref()
+                .map(|e| e.matter_code.clone())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+
+    let hint = input.hint.as_deref().map(str::trim).unwrap_or("");
+    let combined = format!("{stem} {effective_path} {head_clean} {hint}");
+
+    let stage_folder = if let Some(sf) = entry_opt
+        .as_ref()
+        .map(|e| e.stage_folder.trim())
+        .filter(|s| !s.is_empty() && *s != "待归类")
+    {
+        sf.to_string()
+    } else if contains_any_kw(
+        &combined,
+        &["传票", "裁定", "判决", "决定书", "通知书", "受理", "送达"],
+    ) {
+        "01 官方文书".to_string()
+    } else if contains_any_kw(
+        &combined,
+        &["起诉状", "答辩状", "代理词", "陈述意见", "上诉状", "申请书", "无效请求"],
+    ) {
+        "02 代理文书".to_string()
+    } else if contains_any_kw(&combined, &["公证书", "公证", "取证", "购买记录", "发票", "收据"]) {
+        "03 证据材料".to_string()
+    } else if contains_any_kw(
+        &combined,
+        &["检测", "鉴定", "实验", "比对", "测试", "谱图", "分析报告"],
+    ) {
+        "04 检测与技术分析".to_string()
+    } else if contains_any_kw(&combined, &["合同", "协议", "委托", "授权", "报价"]) {
+        "05 合同与委托手续".to_string()
+    } else if contains_any_kw(&combined, &["函", "邮件", "记录", "底稿", "纪要"]) {
+        "06 往来函件与底稿".to_string()
+    } else {
+        "03 证据材料".to_string()
+    };
+
+    let party_role = if let Some(pr) = entry_opt
+        .as_ref()
+        .map(|e| e.party_role.trim())
+        .filter(|s| !s.is_empty())
+    {
+        pr.to_string()
+    } else if contains_any_kw(&combined, &["被告", "被上诉人", "请求人", "对方"]) {
+        "对方".to_string()
+    } else if contains_any_kw(&combined, &["法院", "国知局", "合议组", "专利局", "仲裁"]) {
+        "官方".to_string()
+    } else if contains_any_kw(&combined, &["公证", "鉴定", "检测中心", "第三方"]) {
+        "第三方".to_string()
+    } else {
+        "我方".to_string()
+    };
+
+    let source_label = if contains_any_kw(&combined, &["公证书", "公证", "时间戳"]) {
+        "公证取证原件"
+    } else if contains_any_kw(&combined, &["复印件", "扫描件"]) {
+        "复印件（核对原件）"
+    } else if contains_any_kw(&combined, &["邮件", "微信", "网页", "电子", "截图"]) {
+        "电子数据 / 截屏"
+    } else if contains_any_kw(&combined, &["检测", "鉴定", "实验"]) {
+        "检测机构出具"
+    } else if stage_folder == "01 官方文书" {
+        "官方送达文书"
+    } else if contains_any_kw(&combined, &["原件"]) {
+        "原件"
+    } else {
+        "原件核对"
+    }
+    .to_string();
+
+    let (evidence_content, mut proof_purpose) = if contains_any_kw(&combined, &["公证书", "公证", "购买", "取证"]) {
+        (
+            format!("{stem}（公证取证过程及封存物品/网页固定记录）"),
+            "证明被诉侵权产品的公证购买/取证过程合法真实，及相关侵权行为与产品技术特征客观存在。".to_string(),
+        )
+    } else if contains_any_kw(&combined, &["合同", "协议", "订单"]) {
+        (
+            format!("{stem}（双方签署文本及履行约定条款）"),
+            "证明双方合同关系成立、权利义务约定及实际履行情况。".to_string(),
+        )
+    } else if contains_any_kw(&combined, &["发票", "收据", "付款", "转账", "报价"]) {
+        (
+            format!("{stem}（交易票据、金额及开票明细）"),
+            "证明相关交易金额、款项支付事实或维权合理开支数额。".to_string(),
+        )
+    } else if contains_any_kw(&combined, &["判决", "裁定", "决定书"]) {
+        (
+            format!("{stem}（生效/在先裁判或审查决定文书）"),
+            "证明在先司法/行政程序认定事实、权利效力状态及相关法律依据。".to_string(),
+        )
+    } else if contains_any_kw(&combined, &["检测", "鉴定", "比对", "测试"]) {
+        (
+            format!("{stem}（技术检测数据及对比分析结论）"),
+            "证明涉案产品或工艺的技术特征及其与权利要求/对比文件的对应关系。".to_string(),
+        )
+    } else if contains_any_kw(&combined, &["专利", "证书", "登记簿", "授权"]) {
+        (
+            format!("{stem}（权利权属及法律状态证明文件）"),
+            "证明权利人享有合法有效的知识产权及权利保护范围。".to_string(),
+        )
+    } else if contains_any_kw(&combined, &["邮件", "微信", "沟通", "函"]) {
+        (
+            format!("{stem}（往来沟通记录及发送时间线）"),
+            "证明各方意思表示、沟通协商经过及催告/通知送达事实。".to_string(),
+        )
+    } else {
+        let content = if head_clean.is_empty() {
+            stem.clone()
+        } else {
+            let short: String = head_clean.chars().take(72).collect();
+            format!("{stem}（摘要：{short}）")
+        };
+        let purpose = if matter_code.is_empty() {
+            "证明相关案件事实及我方主张依据。".to_string()
+        } else {
+            format!("证明 {matter_code} 案相关事实及我方主张依据。")
+        };
+        (content, purpose)
+    };
+
+    if !hint.is_empty() {
+        proof_purpose = format!("{proof_purpose}（补充要点：{hint}）");
+    }
+
+    let abstract_text = format!("{evidence_content}；{proof_purpose}");
+    let preview = DossierEvidenceAiPreview {
+        evidence_content,
+        proof_purpose,
+        source_label,
+        stage_folder,
+        party_role,
+        abstract_text,
+        ai_used: false,
+    };
+
+    let ctx_summary = format!(
+        "案件:{}\n文件名:{}\n补充提示:{}\n文档首部文本摘录:{}",
+        if matter_code.is_empty() { "(未指定)" } else { &matter_code },
+        existing_name,
+        if hint.is_empty() { "(无)" } else { hint },
+        if head_clean.is_empty() { "(无可提取文本)" } else { &head_clean }
+    );
+
+    (preview, ctx_summary)
+}
+
+pub async fn enrich_evidence_ai(
+    config: AppConfig,
+    input: DossierEvidenceAiInput,
+) -> Result<DossierEvidenceAiPreview> {
+    let cfg_db = config.clone();
+    let input_clone = input.clone();
+    let (mut base, ctx_summary) = tokio::task::spawn_blocking(move || {
+        let wb = open_workbench_conn(&cfg_db.workbench_db_path).ok();
+        build_evidence_ai_heuristic(wb.as_ref(), &input_clone)
+    })
+    .await?;
+
+    if !config.is_ai_ready() {
+        return Ok(base);
+    }
+
+    let prompt = format!(
+        "请根据下方证据文件信息，提炼用于法院《证据目录》的规范字段，只返回 1 个 JSON 对象（勿带 Markdown 代码块），严禁编造未出现的事实：
+{{
+  \"evidenceContent\": \"证据内容简述（20-60字，概括文件核心载体与事实内容）\",
+  \"proofPurpose\": \"证明目的（以「证明……」开头，法言法语、简明准确，30-90字）\",
+  \"sourceLabel\": \"证据来源（如：原件核对 / 公证取证原件 / 电子数据 / 复印件（核对原件） / 检测机构出具 / 官方送达文书）\",
+  \"stageFolder\": \"01 官方文书 | 02 代理文书 | 03 证据材料 | 04 检测与技术分析 | 05 合同与委托手续 | 06 往来函件与底稿\",
+  \"partyRole\": \"我方 | 对方 | 官方 | 第三方\",
+  \"abstractText\": \"一句话综合摘要\"
+}}
+
+证据上下文:
+{ctx_summary}
+
+本地规则初稿: 内容={} | 证明目的={} | 来源={}",
+        base.evidence_content, base.proof_purpose, base.source_label
+    );
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()?;
+    let resp = config
+        .post_chat_completions(&client)
+        .json(&config.fast_chat_payload(
+            serde_json::json!([
+                {"role": "system", "content": "你是中国知产诉讼律师助理，擅长依据证据原文提炼规范、克制的法院《证据目录》证据内容与证明目的。"},
+                {"role": "user", "content": prompt}
+            ]),
+            0.15,
+            420,
+        ))
+        .send()
+        .await;
+
+    if let Ok(r) = resp {
+        if r.status().is_success() {
+            if let Ok(val) = crate::config::parse_json_response(r).await {
+                let content = val["choices"][0]["message"]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim();
+                let json_slice = content
+                    .find('{')
+                    .and_then(|s| content.rfind('}').map(|e| &content[s..=e]))
+                    .unwrap_or(content);
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_slice) {
+                    if let Some(v) = parsed["evidenceContent"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        base.evidence_content = v.to_string();
+                    }
+                    if let Some(v) = parsed["proofPurpose"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        base.proof_purpose = v.to_string();
+                    }
+                    if let Some(v) = parsed["sourceLabel"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        base.source_label = v.to_string();
+                    }
+                    if let Some(v) = parsed["stageFolder"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        if CANONICAL_STAGE_FOLDERS.contains(&v) {
+                            base.stage_folder = v.to_string();
+                        }
+                    }
+                    if let Some(v) = parsed["partyRole"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        base.party_role = v.to_string();
+                    }
+                    if let Some(v) = parsed["abstractText"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        base.abstract_text = v.to_string();
+                    } else {
+                        base.abstract_text = format!("{}；{}", base.evidence_content, base.proof_purpose);
+                    }
+                    base.ai_used = true;
+                }
+            }
+        }
+    }
+
+    Ok(base)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4777,5 +5111,29 @@ mod tests {
         let txt = res.text_preview.unwrap();
         assert!(txt.contains("技术特征对比分析段落甲乙丙丁"));
         assert!(txt.len() <= 24 * 1024 + 128, "preview exceeded bound: {}", txt.len());
+    }
+
+    #[test]
+    fn test_build_evidence_ai_heuristic_offline() {
+        let dir = TempDir::new().unwrap();
+        let pdf_like = dir.path().join("公证书_购买被诉侵权产品取证记录.txt");
+        fs::write(&pdf_like, "公证员现场监督封存被诉侵权样品并出具公证书。").unwrap();
+
+        let (prev, ctx) = build_evidence_ai_heuristic(
+            None,
+            &DossierEvidenceAiInput {
+                entry_id: None,
+                file_path: pdf_like.to_string_lossy().to_string(),
+                matter_code: Some("P-101".into()),
+                existing_name: None,
+                hint: Some("重点比对密封结构".into()),
+            },
+        );
+        assert!(!prev.ai_used);
+        assert_eq!(prev.stage_folder, "03 证据材料");
+        assert_eq!(prev.source_label, "公证取证原件");
+        assert!(prev.proof_purpose.contains("重点比对密封结构"));
+        assert!(prev.evidence_content.contains("公证书"));
+        assert!(ctx.contains("P-101"));
     }
 }

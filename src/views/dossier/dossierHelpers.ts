@@ -1,4 +1,60 @@
-import type { DossierQueryRequest } from "../../lib/types.ts";
+import type { DossierEntry, DossierQueryRequest } from "../../lib/types.ts";
+
+export type DossierZoomTier = "table" | "card" | "gallery";
+
+export const DOSSIER_ZOOM_LEVELS: readonly DossierZoomTier[] = [
+  "table",
+  "card",
+  "gallery",
+] as const;
+
+export function resolveDossierZoomTier(
+  viewDensity: "table" | "card",
+  galleryZoom: boolean
+): DossierZoomTier {
+  return galleryZoom ? "gallery" : viewDensity;
+}
+
+export function isDossierEntryUnfiled(
+  entry: Pick<DossierEntry, "matterCode" | "stageFolder">
+): boolean {
+  return !entry.matterCode || !entry.stageFolder || entry.stageFolder === "待归类";
+}
+
+export function parseDossierDropTarget(
+  target: string | null
+): { kind: "matter" | "stage"; value: string } | null {
+  if (!target) return null;
+  if (target.startsWith("matter:")) {
+    const val = target.slice("matter:".length).trim();
+    return val ? { kind: "matter", value: val } : null;
+  }
+  if (target.startsWith("stage:")) {
+    const val = target.slice("stage:".length).trim();
+    return val ? { kind: "stage", value: val } : null;
+  }
+  return null;
+}
+
+export function reorderArrayItems<T>(
+  items: readonly T[],
+  fromIdx: number,
+  toIdx: number
+): T[] {
+  if (
+    fromIdx < 0 ||
+    toIdx < 0 ||
+    fromIdx >= items.length ||
+    toIdx >= items.length ||
+    fromIdx === toIdx
+  ) {
+    return [...items];
+  }
+  const next = [...items];
+  const [moved] = next.splice(fromIdx, 1);
+  next.splice(toIdx, 0, moved);
+  return next;
+}
 
 export interface DossierFilterState {
   matterFilter: string;

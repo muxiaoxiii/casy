@@ -38,7 +38,7 @@ const NAV_ITEMS: Array<{
   { id: "schedule", label: "看板 · 排期", shortcut: "⌘2", icon: GanttChartSquare },
   { id: "cases", label: "案件 · 项目", shortcut: "⌘3", icon: Briefcase },
   { id: "dossier", label: "案卷 · 证据", shortcut: "⌘4", icon: FolderOpenDot },
-  { id: "reports", label: "报告 · 手账", shortcut: "⌘5", icon: BookOpenText },
+  { id: "reports", label: "工作汇报", shortcut: "⌘5", icon: BookOpenText },
 ];
 
 export const Sidebar: React.FC<Props> = ({
@@ -128,7 +128,7 @@ export const Sidebar: React.FC<Props> = ({
           <button
             type="button"
             onClick={onOpenSandbox}
-            title="当前处于沙盒演练模式，真实库与远端飞书已物理隔离"
+            title="当前处于沙盒演练模式，已停用真实库与远端飞书写入"
             style={{
               margin: "8px 10px 0",
               padding: "5px 9px",
@@ -145,7 +145,7 @@ export const Sidebar: React.FC<Props> = ({
               gap: 6,
             }}
           >
-            <span>🧪 沙盒演练模式</span>
+            <span>沙盒演练模式</span>
             <span style={{ fontSize: 10, opacity: 0.85 }}>已隔离</span>
           </button>
         )}

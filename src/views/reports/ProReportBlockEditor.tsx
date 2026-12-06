@@ -9,6 +9,7 @@ import {
   RotateCcw,
   Trash2,
 } from "lucide-react";
+import { isImeComposing } from "../../lib/keyboard";
 import { formatShortCaseName } from "../../lib/nodeSemantics";
 import type {
   Matter,
@@ -250,7 +251,7 @@ export const ProReportBlockEditor: React.FC<Props> = ({
             style={{ fontSize: 11, padding: "3px 8px" }}
             onClick={() => setSubMode("items")}
           >
-            案件/节点改字 ({Object.keys(matterOverrides).length + Object.keys(nodeOverrides).length})
+            单条内容微调 ({Object.keys(matterOverrides).length + Object.keys(nodeOverrides).length})
           </button>
         </div>
         {overrideCount > 0 && (
@@ -275,7 +276,7 @@ export const ProReportBlockEditor: React.FC<Props> = ({
           padding: "5px 8px",
         }}
       >
-        此处修改仅作用于本次导出预览与成稿（PDF / PNG / HTML），不会改写底座台账。
+        仅作用于本次导出预览与成稿（PDF / PNG / HTML），不修改案件台账。
       </div>
 
       {subMode === "blocks" ? (
@@ -332,6 +333,10 @@ export const ProReportBlockEditor: React.FC<Props> = ({
                       style={{ flex: 1, fontSize: 11.5, padding: "3px 6px" }}
                       value={blockTitles[id] ?? ""}
                       placeholder={builtin.defaultTitle}
+                      onKeyDown={(e) => {
+                        if (isImeComposing(e)) return;
+                        if (e.key === "Escape") (e.currentTarget as HTMLInputElement).blur();
+                      }}
                       onChange={(e) => {
                         const val = e.target.value;
                         const next = { ...blockTitles };
@@ -412,7 +417,7 @@ export const ProReportBlockEditor: React.FC<Props> = ({
             <Plus size={13} /> 插入自定义说明 / 建议板块
           </button>
           <div style={{ flexShrink: 0, display: "flex", gap: 5, flexWrap: "wrap", alignItems: "center" }}>
-            <span style={{ fontSize: 10.5, color: "var(--c-text-secondary)" }}>快捷法律声明：</span>
+            <span style={{ fontSize: 10.5, color: "var(--c-text-secondary)" }}>常用声明：</span>
             {PRO_LEGAL_NOTE_PRESETS.map((preset) => (
               <button
                 key={preset.title}
@@ -478,7 +483,7 @@ export const ProReportBlockEditor: React.FC<Props> = ({
                       style={{ fontSize: 11, padding: "1px 6px" }}
                       onClick={() => setEditingMatterCode(isOpen ? null : m.matterCode)}
                     >
-                      <Pencil size={11} /> {isOpen ? "收起" : "改字"}
+                      <Pencil size={11} /> {isOpen ? "收起" : "微调"}
                     </button>
                   </div>
                 </div>
@@ -563,7 +568,7 @@ export const ProReportBlockEditor: React.FC<Props> = ({
                       style={{ fontSize: 11, padding: "1px 6px" }}
                       onClick={() => setEditingNodeCode(isOpen ? null : n.nodeCode)}
                     >
-                      <Pencil size={11} /> {isOpen ? "收起" : "改字"}
+                      <Pencil size={11} /> {isOpen ? "收起" : "微调"}
                     </button>
                   </div>
                 </div>

@@ -225,8 +225,8 @@ export const DossierSplitPreview: React.FC<Props> = ({
             <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--c-text-secondary)", display: "inline-flex", alignItems: "center", gap: 4 }}>
               <FileText size={12} />{" "}
               {inspect?.previewKind === "text" && extLower
-                ? `${extLower.replace(/^\./, "").toUpperCase()} 正文摘录预看`
-                : "文档摘录预看"}
+                ? `${extLower.replace(/^\./, "").toUpperCase()} 正文摘要`
+                : "文档摘要"}
             </span>
           )}
         </div>
@@ -238,7 +238,7 @@ export const DossierSplitPreview: React.FC<Props> = ({
               className="btn-ghost"
               style={{ fontSize: 11.5, padding: "3px 7px" }}
               onClick={onSwitchToMeta}
-              title="切换编辑编目字段"
+              title="切换至编目属性"
             >
               <SlidersHorizontal size={12} /> 编目属性
             </button>
@@ -257,7 +257,7 @@ export const DossierSplitPreview: React.FC<Props> = ({
             className="btn-ghost"
             style={{ padding: "3px 6px" }}
             onClick={onCloseSplit}
-            title="退出分屏阅卷"
+            title="关闭分屏预览"
           >
             <PanelRightClose size={13} />
           </button>
@@ -270,7 +270,7 @@ export const DossierSplitPreview: React.FC<Props> = ({
           <div style={{ padding: 28, textAlign: "center", display: "flex", flexDirection: "column", alignItems: "center", gap: 8 }}>
             <WifiOff size={22} style={{ color: "var(--c-warning)" }} />
             <div style={{ fontSize: 13, fontWeight: 700, color: "var(--c-text-heading)" }}>
-              文件当前处于离线索引状态
+              文件当前离线
             </div>
             <div className="font-mono-code" style={{ fontSize: 11.5, color: "var(--c-text-secondary)", wordBreak: "break-all" }}>
               {entry.fullPath}
@@ -334,7 +334,7 @@ export const DossierSplitPreview: React.FC<Props> = ({
             <FileText size={24} style={{ color: "var(--c-primary)" }} />
             <div style={{ fontSize: 13, fontWeight: 600 }}>{entry.originalName}</div>
             <div style={{ fontSize: 12, color: "var(--c-text-secondary)" }}>
-              此格式（.{entry.ext || "未知"}）暂不支持浏览器内嵌预览，可调用系统默认应用审阅。
+              此格式（.{entry.ext || "未知"}）暂不支持内嵌预览，可使用系统默认程序打开。
             </div>
             <button
               type="button"
@@ -342,7 +342,7 @@ export const DossierSplitPreview: React.FC<Props> = ({
               style={{ fontSize: 12 }}
               onClick={handleOpenExternal}
             >
-              <ExternalLink size={12} /> 用 macOS 预览打开
+              <ExternalLink size={12} /> 打开原件
             </button>
           </div>
         )}
@@ -437,7 +437,7 @@ export const DossierSplitPreview: React.FC<Props> = ({
         <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <span style={{ fontSize: 11, fontWeight: 700, color: "var(--c-text-secondary)" }}>
-              律师质证 / 阅卷批注（失焦或 ⌘S 自动保存）
+              阅卷批注（失焦或 ⌘S 保存）
             </span>
             {noteSavedFlash && (
               <span style={{ fontSize: 11, color: "var(--c-success)", display: "inline-flex", alignItems: "center", gap: 3 }}>
@@ -449,7 +449,7 @@ export const DossierSplitPreview: React.FC<Props> = ({
             className="input-token"
             rows={2}
             style={{ width: "100%", fontSize: 12, padding: "5px 8px", resize: "vertical" }}
-            placeholder="摘录关键页码、证明要点、原件核对结论…"
+            placeholder="记录关键页码、证明要点或原件核对结论…"
             value={noteDraft}
             onChange={(e) => setNoteDraft(e.target.value)}
             onBlur={() => void handleSaveNote()}

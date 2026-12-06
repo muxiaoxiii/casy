@@ -227,7 +227,7 @@ test("M4 craft & integration invariants hold across AgentDrawer, Reports, Settin
   assert.equal(duckDialog.includes("useOverlayEscape("), true);
 
   assert.equal(
-    settingsModal.split("飞书远程拉取、推送与覆盖配置均已物理阻断").length - 1,
+    settingsModal.split("已停用飞书远程拉取、推送与覆盖写入，仅保存在本地").length - 1,
     1,
     "Feishu sandbox warning should only appear once in feishu tab"
   );

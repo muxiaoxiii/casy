@@ -974,7 +974,7 @@ export const ScheduleCalendar: React.FC<Props> = ({
                     eventDate: selectedCalDate || calAnchorYmd || today,
                   })
                 }
-                title="快速记录案件事件（AI 补充细节并预览填入）"
+                title="记录过程事件（支持 AI 整理）"
               >
                 <FileText size={11} /> + 记事件
               </button>
@@ -1525,7 +1525,7 @@ export const ScheduleCalendar: React.FC<Props> = ({
                   className="btn-ghost"
                   style={{ fontSize: 11, padding: "3px 6px" }}
                   onClick={() => setExpandedDayYmd(selectedCalDate)}
-                  title="展开当日编辑工作台"
+                  title="展开当日日程编辑"
                 >
                   展开
                 </button>
@@ -1772,7 +1772,7 @@ export const ScheduleCalendar: React.FC<Props> = ({
               }}
             >
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <strong style={{ fontSize: 14.5 }}>当日日程编辑工作台 · {expandedDayYmd}</strong>
+                <strong style={{ fontSize: 14.5 }}>当日日程编辑 · {expandedDayYmd}</strong>
                 <button
                   type="button"
                   className="btn-ghost"
@@ -1797,7 +1797,7 @@ export const ScheduleCalendar: React.FC<Props> = ({
                 className="btn-ghost"
                 style={{ padding: 4 }}
                 onClick={() => setExpandedDayYmd(null)}
-                aria-label="关闭当日工作台"
+                aria-label="关闭当日编辑"
               >
                 <X size={15} />
               </button>

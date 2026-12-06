@@ -17,6 +17,7 @@ import {
   FolderOpen,
   FolderPlus,
   Globe,
+  GripVertical,
   HardDrive,
   Hash,
   Inbox,
@@ -42,19 +43,27 @@ import {
 import { DossierOrganizerModal } from "../components/DossierOrganizerModal";
 import { NodeRecommendationPanel } from "../components/NodeRecommendationPanel";
 import { CustomSelect, DataState } from "../components/ui/Primitives";
+import { formatCompanionSummaryLabel, shouldAutoCollapseCompanionPool } from "../lib/companionPool";
+import { beginPointerDrag } from "../lib/dragState";
 import { api, toAssetUrl } from "../lib/ipc";
 import { useOverlayEscape } from "../lib/keyboard";
 import { hasOpenOverlay, isImeComposing } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
+import { useWheelZoom } from "../lib/useWheelZoom";
 import { useViewMemory } from "../lib/viewMemory";
 import { DossierSplitPreview } from "./dossier/DossierSplitPreview";
 import { EvidenceDirectoryModal } from "./dossier/EvidenceDirectoryModal";
 import {
   areSavedViewQueriesEqual,
   deserializeDossierSavedView,
+  DOSSIER_ZOOM_LEVELS,
+  type DossierZoomTier,
   getQuickLookAdjacentIndex,
+  isDossierEntryUnfiled,
   isDossierFiltered,
+  parseDossierDropTarget,
   resetDossierFilters,
+  resolveDossierZoomTier,
   serializeDossierViewQuery,
 } from "./dossier/dossierHelpers";
 import type {
@@ -213,6 +222,15 @@ export const DossierView: React.FC<Props> = ({
   const [sortBy, setSortBy] = useViewMemory<string>("dossier.sortBy", "evidence");
   const [groupByFamily, setGroupByFamily] = useViewMemory<boolean>("dossier.groupByFamily", true);
   const [viewDensity, setViewDensity] = useViewMemory<"table" | "card">("dossier.viewDensity", "table");
+  const [galleryZoom, setGalleryZoom] = useViewMemory<boolean>("dossier.galleryZoom", false);
+  const [unfiledInboxEntries, setUnfiledInboxEntries] = useState<DossierEntry[]>([]);
+  const [manualInboxOpen, setManualInboxOpen] = useState<boolean | null>(null);
+  const [unfiledDrag, setUnfiledDrag] = useState<{
+    entry: DossierEntry;
+    x: number;
+    y: number;
+    hoverTarget: { kind: "matter" | "stage"; value: string } | null;
+  } | null>(null);
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [searchMode, setSearchMode] = useState<"local" | "myna">("local");
@@ -259,7 +277,7 @@ export const DossierView: React.FC<Props> = ({
   const [inspect, setInspect] = useState<DossierInspectResult | null>(null);
   const [quickLookOpen, setQuickLookOpen] = useState(false);
   const [inspectorCollapsed, setInspectorCollapsed] = useState(false);
-  const [splitPreview, setSplitPreview] = useViewMemory<boolean>("dossier.splitPreview", false);
+  const [splitPreview, setSplitPreview] = useViewMemory<boolean>("dossier.splitPreview", true);
   const [evidenceModalCollection, setEvidenceModalCollection] =
     useState<DossierCollectionSummary | null>(null);
   const [editMatter, setEditMatter] = useState("");
@@ -363,12 +381,37 @@ export const DossierView: React.FC<Props> = ({
 
   const currentQueryJson = useMemo(() => JSON.stringify(currentQueryBase), [currentQueryBase]);
 
+  const zoomTier = resolveDossierZoomTier(viewDensity, galleryZoom);
+  const setZoomTier = useCallback(
+    (next: DossierZoomTier) => {
+      if (next === "gallery") {
+        setGalleryZoom(true);
+      } else {
+        setGalleryZoom(false);
+        setViewDensity(next);
+      }
+    },
+    [setGalleryZoom, setViewDensity]
+  );
+
+  useWheelZoom({
+    containerRef: listScrollRef,
+    levels: DOSSIER_ZOOM_LEVELS,
+    current: zoomTier,
+    onChange: setZoomTier,
+    enabled: searchMode === "local",
+  });
+
+  useEffect(() => {
+    setManualInboxOpen(null);
+  }, [matterFilter, stageFolder]);
+
   const loadList = useCallback(
     async (resetScroll = false) => {
       setLoading(true);
       setError(null);
       try {
-        const [sum, pageRes, changesRes] = await Promise.all([
+        const [sum, pageRes, changesRes, unfiledRes] = await Promise.all([
           api.dossierSummary(),
           api.dossierQueryPage({
             ...currentQueryBase,
@@ -376,11 +419,13 @@ export const DossierView: React.FC<Props> = ({
             limit: 2500,
           }),
           api.dossierListSyncChanges(undefined, false, 100).catch(() => []),
+          api.dossierList({ smartView: "unfiled", limit: 80 }).catch(() => []),
         ]);
         setSummary(sum);
         setPage(pageRes);
         setEntries(pageRes.items);
         setSyncChanges(changesRes);
+        setUnfiledInboxEntries(unfiledRes);
         if (resetScroll && listScrollRef.current) {
           listScrollRef.current.scrollTop = 0;
           setScrollTop(0);
@@ -1064,7 +1109,7 @@ export const DossierView: React.FC<Props> = ({
       setManifestModalOpen(false);
       await loadList();
       onRefreshWorkbench();
-      onTriggerSeal("已导入只读 manifest 索引", `共写入 ${n} 条元数据（保留离线容灾状态）`, "gold");
+      onTriggerSeal("已导入只读 manifest 索引", `共写入 ${n} 条编目记录`, "gold");
     } catch (err) {
       onTriggerSeal("manifest 导入失败", String(err), "oxblood");
     }
@@ -1111,6 +1156,114 @@ export const DossierView: React.FC<Props> = ({
     setLangFilter(reset.langFilter);
     setSmartView(reset.smartView);
   };
+
+  const handleClearLocalFilters = useCallback(() => {
+    setSearch("");
+    setDebouncedSearch("");
+    setRelDirPrefix("");
+    setStageFolder("");
+    setPartyRole("");
+    setPinFilter("");
+    setCollectionId(undefined);
+    setExtFilter("");
+    setLangFilter("");
+    setSmartView("all");
+    setStatusBanner("已清除当前局部筛选条件");
+    window.setTimeout(() => setStatusBanner(null), 1600);
+  }, []);
+
+  const unfiledPoolItems = useMemo(() => {
+    const map = new Map<number, DossierEntry>();
+    for (const e of entries) {
+      if (isDossierEntryUnfiled(e)) map.set(e.id, e);
+    }
+    for (const e of unfiledInboxEntries) {
+      if (isDossierEntryUnfiled(e)) map.set(e.id, e);
+    }
+    return Array.from(map.values());
+  }, [entries, unfiledInboxEntries]);
+
+  const filedEntriesCount = useMemo(
+    () => entries.filter((e) => !isDossierEntryUnfiled(e)).length,
+    [entries]
+  );
+
+  const inboxCollapsed = shouldAutoCollapseCompanionPool(filedEntriesCount, manualInboxOpen);
+
+  const handleSelectRow = useCallback(
+    (row: DisplayRow) => {
+      setSelectedId(row.entry.id);
+      if (row.kind === "family_member") {
+        setSelectedFamilyOverride({
+          parentEntry: row.parentEntry,
+          activeMember: row.entry,
+        });
+      } else {
+        setSelectedFamilyOverride(null);
+      }
+      setInspectorCollapsed(false);
+      setSplitPreview(true);
+    },
+    [setSplitPreview]
+  );
+
+  const handleDropUnfiledToTarget = useCallback(
+    async (entry: DossierEntry, targetRaw: string | null) => {
+      const target = parseDossierDropTarget(targetRaw);
+      if (!target) return;
+      try {
+        if (target.kind === "matter") {
+          const nextStage =
+            entry.stageFolder && entry.stageFolder !== "待归类"
+              ? entry.stageFolder
+              : "03 证据材料";
+          await api.dossierUpdate(entry.id, {
+            matterCode: target.value,
+            stageFolder: nextStage,
+          });
+          await api.createEvent({
+            matterCode: target.value,
+            category: "卷宗归档",
+            title: `归档材料：${entry.originalName}`,
+            detail: `从待归类收件箱归入案件 ${target.value}（${nextStage}）`,
+            localFilePath: entry.fullPath,
+          });
+          onTriggerSeal("已归入案件", `${entry.originalName} → ${target.value}`, "gold");
+        } else {
+          const targetMatter = entry.matterCode || matterFilter || "";
+          await api.dossierUpdate(entry.id, {
+            stageFolder: target.value,
+            ...(targetMatter && !entry.matterCode ? { matterCode: targetMatter } : {}),
+          });
+          if (targetMatter) {
+            await api.createEvent({
+              matterCode: targetMatter,
+              category: "卷宗归档",
+              title: `归入阶段「${target.value}」：${entry.originalName}`,
+              detail: `拖拽材料归入阶段目录 ${target.value}`,
+              localFilePath: entry.fullPath,
+            });
+          }
+          onTriggerSeal("已归入阶段目录", `${entry.originalName} → ${target.value}`, "gold");
+        }
+        await loadList();
+        onRefreshWorkbench();
+        onMutated?.();
+      } catch (err) {
+        onTriggerSeal("归档失败", String(err), "oxblood");
+      }
+    },
+    [matterFilter, loadList, onRefreshWorkbench, onMutated, onTriggerSeal]
+  );
+
+  const openDefaultLocalPath = useCallback(
+    (fullPath: string) => {
+      void api
+        .openLocalPath(fullPath, false)
+        .catch((e) => onTriggerSeal(`打开路径失败：${String(e)}`, undefined, "oxblood"));
+    },
+    [onTriggerSeal]
+  );
 
   const isFiltered = isDossierFiltered({
     search,
@@ -1180,6 +1333,33 @@ export const DossierView: React.FC<Props> = ({
               })),
             ]}
           />
+          {matters.length > 0 && (
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 4, maxHeight: 74, overflowY: "auto" }}>
+              {matters.slice(0, 12).map((m) => {
+                const active = matterFilter === m.matterCode;
+                const isDropTarget =
+                  unfiledDrag?.hoverTarget?.kind === "matter" &&
+                  unfiledDrag.hoverTarget.value === m.matterCode;
+                return (
+                  <button
+                    key={m.matterCode}
+                    type="button"
+                    data-dossier-matter={m.matterCode}
+                    data-dossier-drop={`matter:${m.matterCode}`}
+                    className={`${active ? "pill-btn is-active" : "pill-btn"} ${isDropTarget ? "dossier-drop-active" : ""}`}
+                    style={{ fontSize: 10.5, padding: "2px 6px" }}
+                    onClick={() => setMatterFilter(active ? "" : m.matterCode)}
+                    title={`${m.matterCode} · ${m.title}${unfiledDrag ? "（松开鼠标归入此案）" : ""}`}
+                  >
+                    <span className="font-mono-code">{m.matterCode}</span>
+                    <span className="tabular-nums" style={{ opacity: 0.78 }}>
+                      {matterCountMap.get(m.matterCode) ?? 0}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
           {sandboxMode && onSeedMegaDossier && (
             <button
               type="button"
@@ -1435,9 +1615,9 @@ export const DossierView: React.FC<Props> = ({
                           className="btn-ghost"
                           style={{ fontSize: 10.5, padding: "1px 5px", color: "var(--c-primary)", fontWeight: 700 }}
                           onClick={() => setEvidenceModalCollection(col)}
-                          title="编排证明目的、页数并导出法院标准 Word (.docx) 证据目录"
+                          title="编排证明目的、页数并导出 Word (.docx) 证据目录"
                         >
-                          📋 证据目录
+                          证据目录
                         </button>
                         <button
                           type="button"
@@ -1554,22 +1734,33 @@ export const DossierView: React.FC<Props> = ({
               )}
             </div>
 
-            {leftNavMode === "stages" ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+            {(leftNavMode === "stages" || Boolean(unfiledDrag)) && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 2, marginBottom: leftNavMode === "tree" ? 6 : 0 }}>
+                {leftNavMode === "tree" && (
+                  <div style={{ fontSize: 10.5, fontWeight: 700, color: "var(--c-primary)", padding: "2px 4px" }}>
+                    拖拽至 01~06 阶段归类
+                  </div>
+                )}
                 {CANONICAL_FOLDERS.map((folder) => {
                   const cnt = summary?.folderCounts.find((f) => f.folder === folder)?.count ?? 0;
                   const active = stageFolder === folder;
+                  const isDropTarget =
+                    unfiledDrag?.hoverTarget?.kind === "stage" &&
+                    unfiledDrag.hoverTarget.value === folder;
                   return (
                     <button
                       key={folder}
                       type="button"
+                      data-dossier-stage={folder}
+                      data-dossier-drop={`stage:${folder}`}
+                      className={isDropTarget ? "dossier-drop-active" : undefined}
                       onClick={() => {
                         setStageFolder(active ? "" : folder);
                         setSmartView("all");
                       }}
                       style={{
                         width: "100%",
-                        border: 0,
+                        border: isDropTarget ? "1px solid var(--c-primary)" : 0,
                         borderRadius: 6,
                         padding: "5px 7px",
                         background: active ? "var(--c-bg-selected)" : "transparent",
@@ -1587,7 +1778,8 @@ export const DossierView: React.FC<Props> = ({
                   );
                 })}
               </div>
-            ) : (
+            )}
+            {leftNavMode === "tree" && (
               <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
                 {/* Cloud Drive Sync Follower Strip */}
                 <div
@@ -1719,7 +1911,7 @@ export const DossierView: React.FC<Props> = ({
                               className="dl-chip font-mono-code"
                               style={{ fontSize: 9.5, marginLeft: 5, padding: "0 4px" }}
                             >
-                              ☁️ {r.cloudProvider || "云"}{r.syncKey ? `:${r.syncKey}` : ""}
+                              {r.cloudProvider || "云"}{r.syncKey ? `:${r.syncKey}` : ""}
                             </span>
                           )}
                         </span>
@@ -1878,7 +2070,7 @@ export const DossierView: React.FC<Props> = ({
                   setOrganizerTab("tidy");
                   setOrganizerOpen(true);
                 }}
-                title="打开智能物理整卷、自动整理规则与双轨镜像同步中心"
+                title="卷宗归整与同步"
               >
                 <Wand2 size={12} /> 整卷与同步
               </button>
@@ -1888,7 +2080,7 @@ export const DossierView: React.FC<Props> = ({
                   className="btn-secondary"
                   style={{ fontSize: 11, padding: "4px 7px", whiteSpace: "nowrap" }}
                   onClick={() => onOpenPocket([], matterFilter || undefined)}
-                  title="打开万能大口袋 (⌘I)"
+                  title="快速归档 (⌘I)"
                 >
                   <Inbox size={12} /> 归档
                 </button>
@@ -2009,7 +2201,7 @@ export const DossierView: React.FC<Props> = ({
                     return next;
                   });
                 }}
-                title="分屏在线阅卷：右侧直接渲染 PDF/图片、摘录批注并与排期节点双向关联"
+                title="分屏预览文档并与排期节点关联"
               >
                 <BookOpen size={11} /> 分屏阅卷
               </button>
@@ -2018,30 +2210,40 @@ export const DossierView: React.FC<Props> = ({
                 className={groupByFamily ? "pill-btn is-active" : "pill-btn"}
                 style={{ fontSize: 11, padding: "2px 8px", display: "inline-flex", alignItems: "center", gap: 4, whiteSpace: "nowrap" }}
                 onClick={() => setGroupByFamily((v) => !v)}
-                title="自动将同件的 Word 草稿 / 定稿 PDF / 签章扫描 / OCR 双层件折叠为一族"
+                title="折叠同件多格式文件"
               >
                 <Layers size={11} /> 材料族聚合
               </button>
-              <div className="seg-tabs" role="tablist" style={{ padding: 2 }}>
+              <div className="seg-tabs" role="tablist" style={{ padding: 2 }} title="支持触控板捏合或 Ctrl+滚轮切换显示密度">
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={viewDensity === "table"}
-                  className={`seg-tab ${viewDensity === "table" ? "is-active" : ""}`}
+                  aria-selected={zoomTier === "table"}
+                  className={`seg-tab ${zoomTier === "table" ? "is-active" : ""}`}
                   style={{ fontSize: 11, padding: "2px 8px", whiteSpace: "nowrap" }}
-                  onClick={() => setViewDensity("table")}
+                  onClick={() => setZoomTier("table")}
                 >
-                  紧凑表格
+                  列表
                 </button>
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={viewDensity === "card"}
-                  className={`seg-tab ${viewDensity === "card" ? "is-active" : ""}`}
+                  aria-selected={zoomTier === "card"}
+                  className={`seg-tab ${zoomTier === "card" ? "is-active" : ""}`}
                   style={{ fontSize: 11, padding: "2px 8px", whiteSpace: "nowrap" }}
-                  onClick={() => setViewDensity("card")}
+                  onClick={() => setZoomTier("card")}
                 >
-                  卡片视图
+                  卡片
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={zoomTier === "gallery"}
+                  className={`seg-tab ${zoomTier === "gallery" ? "is-active" : ""}`}
+                  style={{ fontSize: 11, padding: "2px 8px", whiteSpace: "nowrap" }}
+                  onClick={() => setZoomTier("gallery")}
+                >
+                  文书画廊
                 </button>
               </div>
               <CustomSelect
@@ -2093,7 +2295,7 @@ export const DossierView: React.FC<Props> = ({
                     style={{ fontSize: 11, padding: "1px 7px" }}
                     onClick={() => setEvidenceModalCollection(activeCollection)}
                   >
-                    📋 编排证据目录 (.docx)
+                    编排证据目录 (.docx)
                   </button>
                 </div>
               )}
@@ -2158,10 +2360,113 @@ export const DossierView: React.FC<Props> = ({
           )}
         </div>
 
-        {/* Scrollable Virtualized File List */}
+        {/* Smart Auto-Folding Unfiled Inbox */}
+        {searchMode === "local" && (
+          <div style={{ padding: "8px 12px 0", flexShrink: 0 }}>
+            <div className="companion-pool-tray">
+              <button
+                type="button"
+                className="companion-pool-header"
+                onClick={() => setManualInboxOpen(inboxCollapsed)}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <Inbox size={13} style={{ color: "var(--c-primary)" }} />
+                  {formatCompanionSummaryLabel(
+                    "待归类收件箱",
+                    unfiledPoolItems.length,
+                    inboxCollapsed,
+                    "当前无待归类材料"
+                  )}
+                </span>
+                <ChevronDown
+                  size={13}
+                  className="casy-chevron"
+                  data-open={!inboxCollapsed ? "true" : "false"}
+                />
+              </button>
+              {!inboxCollapsed && (
+                <div className="companion-pool-body">
+                  {unfiledPoolItems.length === 0 ? (
+                    <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)" }}>
+                      暂无待归类材料。新入库文件未指派案号或阶段时将暂存于此，可直接拖拽到左侧案件或 01~06 阶段目录完成归档。
+                    </div>
+                  ) : (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6, maxHeight: 118, overflowY: "auto" }}>
+                      {unfiledPoolItems.slice(0, 24).map((u) => (
+                        <div
+                          key={u.id}
+                          onPointerDown={(ev) => {
+                            if (ev.button !== 0) return;
+                            beginPointerDrag({
+                              startX: ev.clientX,
+                              startY: ev.clientY,
+                              hitAttr: "data-dossier-drop",
+                              onMove: (x, y, targetVal) => {
+                                setUnfiledDrag({
+                                  entry: u,
+                                  x,
+                                  y,
+                                  hoverTarget: parseDossierDropTarget(targetVal),
+                                });
+                              },
+                              onCancel: () => setUnfiledDrag(null),
+                              onDrop: (targetVal) => {
+                                setUnfiledDrag(null);
+                                void handleDropUnfiledToTarget(u, targetVal);
+                              },
+                            });
+                          }}
+                          onClick={() => {
+                            setSelectedId(u.id);
+                            setSelectedFamilyOverride(null);
+                            setInspectorCollapsed(false);
+                            setSplitPreview(true);
+                          }}
+                          onDoubleClick={() => {
+                            setSelectedId(u.id);
+                            setSelectedFamilyOverride(null);
+                            setQuickLookOpen(true);
+                          }}
+                          title="拖拽至左侧案件或 01~06 阶段目录归档；左键预览，双击全屏阅读"
+                          style={{
+                            padding: "4px 8px",
+                            borderRadius: 7,
+                            border: "1px dashed var(--c-border-strong)",
+                            background: "var(--c-bg-card)",
+                            fontSize: 11.5,
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 5,
+                            cursor: "grab",
+                            userSelect: "none",
+                            maxWidth: 260,
+                          }}
+                        >
+                          <GripVertical size={11} style={{ color: "var(--c-text-secondary)", flexShrink: 0 }} />
+                          <span className="font-mono-code" style={{ fontSize: 10, color: "var(--c-warning)", flexShrink: 0 }}>
+                            {u.matterCode || "未归案"}
+                          </span>
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontWeight: 500 }}>
+                            {u.originalName}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Scrollable Virtualized File List / Gallery */}
         <div
           ref={listScrollRef}
           onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            handleClearLocalFilters();
+          }}
           style={{
             flex: 1,
             overflowY: "auto",
@@ -2200,6 +2505,124 @@ export const DossierView: React.FC<Props> = ({
               onRetry={() => void loadList()}
               onResetFilter={handleResetAllFilters}
             >
+              {zoomTier === "gallery" ? (
+                <div className="dossier-gallery-grid" style={{ padding: 12 }}>
+                  {displayRows.map((row) => {
+                    const item = row.entry;
+                    const active = item.id === selectedId;
+                    const checked = checkedIds.has(item.id);
+                    const extLower = (item.ext || "").toLowerCase().replace(/^\./, "");
+                    const isImg = ["png", "jpg", "jpeg", "webp", "gif", "svg"].includes(extLower);
+                    return (
+                      <div
+                        key={row.rowKey}
+                        data-dossier-row="true"
+                        className={`dossier-gallery-tile ${active ? "is-selected" : ""}`}
+                        onClick={() => handleSelectRow(row)}
+                        onDoubleClick={() => {
+                          handleSelectRow(row);
+                          setQuickLookOpen(true);
+                        }}
+                      >
+                        <div
+                          style={{
+                            height: 112,
+                            borderRadius: 6,
+                            border: "1px solid var(--c-border-light)",
+                            background: "var(--c-bg-page)",
+                            overflow: "hidden",
+                            display: "flex",
+                            flexDirection: "column",
+                            justifyContent: "space-between",
+                            padding: isImg && item.pathOnline ? 0 : 8,
+                            position: "relative",
+                          }}
+                        >
+                          {isImg && item.pathOnline ? (
+                            <img
+                              src={toAssetUrl(item.fullPath)}
+                              alt={item.originalName}
+                              loading="lazy"
+                              style={{ width: "100%", height: "100%", objectFit: "cover" }}
+                            />
+                          ) : (
+                            <>
+                              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
+                                <span className="dl-chip font-mono-code" style={{ fontSize: 9.5, padding: "0 5px" }}>
+                                  {(extLower || "FILE").toUpperCase()}
+                                </span>
+                                {item.evidenceNo && (
+                                  <span className="dl-chip dl-chip--r2" style={{ fontSize: 9.5, padding: "0 5px" }}>
+                                    {item.evidenceNo}
+                                  </span>
+                                )}
+                              </div>
+                              <div
+                                style={{
+                                  fontSize: 11,
+                                  lineHeight: 1.45,
+                                  color: "var(--c-text-secondary)",
+                                  overflow: "hidden",
+                                  display: "-webkit-box",
+                                  WebkitLineClamp: 3,
+                                  WebkitBoxOrient: "vertical",
+                                }}
+                              >
+                                {item.notes || item.standardNameProposal || item.parentRelDir || item.originalName}
+                              </div>
+                              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 10, color: "var(--c-text-muted)" }}>
+                                <span>{item.stageFolder || "待归类"}</span>
+                                <span className="tabular-nums">{formatBytes(item.sizeBytes)}</span>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => {}}
+                              onClick={(ev) => {
+                                ev.stopPropagation();
+                                handleToggleCheck(item.id, ev.shiftKey);
+                              }}
+                              style={{ flexShrink: 0, cursor: "pointer" }}
+                            />
+                            <span className="font-mono-code" style={{ fontSize: 10.5, fontWeight: 700, color: item.matterCode ? "var(--c-primary)" : "var(--c-warning)" }}>
+                              {item.matterCode || "待归案"}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            style={{ padding: 2, color: item.starred ? "var(--c-warning)" : "var(--c-text-placeholder)" }}
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              void handleToggleStar(item);
+                            }}
+                          >
+                            <Star size={12} fill={item.starred ? "currentColor" : "none"} />
+                          </button>
+                        </div>
+                        <div
+                          style={{
+                            fontSize: 12,
+                            fontWeight: 600,
+                            color: "var(--c-text-heading)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                          title={item.originalName}
+                        >
+                          {item.originalName}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
               <div style={{ position: "relative", height: totalHeight, width: "100%" }}>
                 <div
                   style={{
@@ -2222,16 +2645,10 @@ export const DossierView: React.FC<Props> = ({
                           key={row.rowKey}
                           data-dossier-row="true"
                           className={active ? "is-selected" : undefined}
-                          onClick={() => {
-                            setSelectedId(item.id);
-                            if (row.kind === "family_member") {
-                              setSelectedFamilyOverride({
-                                parentEntry: row.parentEntry,
-                                activeMember: item,
-                              });
-                            } else {
-                              setSelectedFamilyOverride(null);
-                            }
+                          onClick={() => handleSelectRow(row)}
+                          onDoubleClick={() => {
+                            handleSelectRow(row);
+                            setQuickLookOpen(true);
                           }}
                           style={{
                             height: row.height,
@@ -2401,16 +2818,10 @@ export const DossierView: React.FC<Props> = ({
                         key={row.rowKey}
                         data-dossier-row="true"
                         className={active ? "is-selected" : undefined}
-                        onClick={() => {
-                          setSelectedId(item.id);
-                          if (row.kind === "family_member") {
-                            setSelectedFamilyOverride({
-                              parentEntry: row.parentEntry,
-                              activeMember: item,
-                            });
-                          } else {
-                            setSelectedFamilyOverride(null);
-                          }
+                        onClick={() => handleSelectRow(row)}
+                        onDoubleClick={() => {
+                          handleSelectRow(row);
+                          setQuickLookOpen(true);
                         }}
                         style={{
                           height: row.height,
@@ -2538,6 +2949,7 @@ export const DossierView: React.FC<Props> = ({
                   })}
                 </div>
               </div>
+              )}
               {page?.hasMore && (
                 <div style={{ padding: 14, textAlign: "center" }}>
                   <button
@@ -2753,11 +3165,7 @@ export const DossierView: React.FC<Props> = ({
                     className="btn-primary"
                     style={{ fontSize: 11.5, padding: "4px 9px" }}
                     disabled={!selected.pathOnline}
-                    onClick={() =>
-                      void api
-                        .openLocalPath(selected.fullPath, false)
-                        .catch((e) => onTriggerSeal(`打开路径失败：${String(e)}`, undefined, "oxblood"))
-                    }
+                    onClick={() => openDefaultLocalPath(selected.fullPath)}
                   >
                     <ExternalLink size={12} /> 打开
                   </button>
@@ -2981,16 +3389,16 @@ export const DossierView: React.FC<Props> = ({
                           try {
                             await api.organizerRenameEntry(selected.id, proposal);
                             await loadList();
-                            onTriggerSeal("已完成磁盘物理重命名", proposal, "gold");
+                            onTriggerSeal("已重命名原件", proposal, "gold");
                           } catch (err) {
-                            onTriggerSeal("磁盘物理改名失败", String(err), "oxblood");
+                            onTriggerSeal("重命名原件失败", String(err), "oxblood");
                           } finally {
                             setPhysicalRenaming(false);
                           }
                         }}
-                        title="按规范编目建议直接重命名磁盘原件（可在整卷中心 1-Click 撤销）"
+                        title="按规范编目建议重命名原件（可在整卷中心撤销）"
                       >
-                        {physicalRenaming ? "改名中..." : "物理改名"}
+                        {physicalRenaming ? "重命名中..." : "重命名原件"}
                       </button>
                       <button
                         type="button"
@@ -3184,7 +3592,7 @@ export const DossierView: React.FC<Props> = ({
                         }
                       }}
                     >
-                      ⚡ 生成英文翻译/汇报任务
+                      生成英文翻译/汇报任务
                     </button>
                     <button
                       type="button"
@@ -3205,7 +3613,7 @@ export const DossierView: React.FC<Props> = ({
                         }
                       }}
                     >
-                      ⚡ 生成共享盘同步待办
+                      生成共享盘同步待办
                     </button>
                   </div>
                 </div>
@@ -3219,10 +3627,10 @@ export const DossierView: React.FC<Props> = ({
                     onClick={() => setShowRecommender((v) => !v)}
                   >
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <Scale size={13} style={{ color: "var(--c-primary)" }} /> 智能节点推演（附件 × 案件流程）
+                      <Scale size={13} style={{ color: "var(--c-primary)" }} /> 关联节点建议
                     </span>
                     <span style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>
-                      {showRecommender ? "收起" : "展开推演"}
+                      {showRecommender ? "收起" : "展开"}
                     </span>
                   </button>
                   {showRecommender && (
@@ -3310,7 +3718,7 @@ export const DossierView: React.FC<Props> = ({
                   </div>
 
                   <div>
-                    <div style={{ color: "var(--c-text-secondary)", marginBottom: 3 }}>律师批注 / 质证要点</div>
+                    <div style={{ color: "var(--c-text-secondary)", marginBottom: 3 }}>阅卷批注</div>
                     <textarea className="input-token" rows={2} style={{ width: "100%", padding: "6px 8px", fontSize: 12 }} value={editNotes} onChange={(e) => setEditNotes(e.target.value)} />
                   </div>
 
@@ -3563,21 +3971,11 @@ export const DossierView: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Fullscreen QuickLook Modal (Spacebar) */}
+      {/* Fullscreen Reading Overlay (Double-Click / Spacebar) */}
       {qlShouldRender && selected && (
         <div
-          className="casy-backdrop"
+          className="casy-backdrop dossier-fullscreen-overlay"
           data-state={qlState}
-          style={{
-            position: "fixed",
-            inset: 0,
-            zIndex: 85,
-            background: "var(--c-overlay)",
-            display: "flex",
-            justifyContent: "center",
-            alignItems: "center",
-            padding: 28,
-          }}
           onClick={() => setQuickLookOpen(false)}
         >
           <div
@@ -3585,8 +3983,8 @@ export const DossierView: React.FC<Props> = ({
             data-state={qlState}
             onClick={(e) => e.stopPropagation()}
             style={{
-              width: "min(1080px, 94vw)",
-              height: "88vh",
+              width: "min(1120px, 95vw)",
+              height: "90vh",
               background: "var(--c-bg-elevated)",
               border: "1px solid var(--c-border-strong)",
               borderRadius: 14,
@@ -3616,6 +4014,16 @@ export const DossierView: React.FC<Props> = ({
                 )}
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ fontSize: 12, padding: "4px 8px" }}
+                  disabled={!selected.pathOnline}
+                  onClick={() => openDefaultLocalPath(selected.fullPath)}
+                  title="用本机默认程序打开原件"
+                >
+                  <ExternalLink size={13} /> 打开原件
+                </button>
                 <button
                   type="button"
                   className="btn-secondary"
@@ -3839,6 +4247,27 @@ export const DossierView: React.FC<Props> = ({
               )}
             </div>
           </div>
+        </div>
+      )}
+      {unfiledDrag && (
+        <div
+          className="ui-card"
+          style={{
+            position: "fixed",
+            left: unfiledDrag.x + 12,
+            top: unfiledDrag.y + 12,
+            zIndex: 140,
+            padding: "5px 10px",
+            fontSize: 11.5,
+            fontWeight: 600,
+            pointerEvents: "none",
+            borderColor: "var(--c-primary)",
+          }}
+        >
+          归档：{unfiledDrag.entry.originalName}
+          {unfiledDrag.hoverTarget
+            ? ` → ${unfiledDrag.hoverTarget.value}`
+            : "（拖至左侧案件或 01~06 阶段）"}
         </div>
       )}
     </div>

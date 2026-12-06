@@ -395,7 +395,7 @@ export const OmniComposer: React.FC<Props> = ({
               flexShrink: 0,
             }}
             onClick={() => void handlePickFiles()}
-            title="选择文件或文件夹投入大口袋"
+            title="选择文件或文件夹加入大口袋"
           >
             <Paperclip size={16} />
           </button>
@@ -420,8 +420,8 @@ export const OmniComposer: React.FC<Props> = ({
             }}
             placeholder={
               hasAttachedFiles
-                ? `补充文件线索备注（可选，例如“这是涉案样品第三方检测报告”）或直接回车归档 ${attachedFilesCount} 份文件…`
-                : "输入待办/排期/动态，算期限、问案件(?)、立案:、粘贴12368短信或 ⌘V 截屏截图…"
+                ? `补充文件备注（可选）或回车归档 ${attachedFilesCount} 份文件…`
+                : "输入待办、排期、过程记录，算期限、问案件(?)或粘贴 12368 短信…"
             }
             style={{
               flex: 1,
@@ -466,7 +466,7 @@ export const OmniComposer: React.FC<Props> = ({
                 disabled={aiLoading || submitting}
                 onClick={() => void handleAiRefine()}
                 style={{ fontSize: 11.5, padding: "4px 8px", color: "var(--c-primary)" }}
-                title="调用 AI 语义精炼意图、案号消歧与日期"
+                title="AI 辅助识别意图、案号与日期"
               >
                 <Sparkles size={13} /> {aiLoading ? "解析中" : "AI"}
               </button>
@@ -511,7 +511,7 @@ export const OmniComposer: React.FC<Props> = ({
             {effectiveIntent === "court_sms" ? (
               <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", flex: 1 }}>
                 <span className="dl-chip dl-chip--r4" style={{ fontSize: 11 }}>
-                  <Send size={11} /> 12368 电子送达短信 · 回车后台取件，取回后弹出小达鸭彩蛋
+                  <Send size={11} /> 12368 电子送达短信 · 回车后台自动取件
                 </span>
                 {preview.matterCode && (
                   <span className="font-mono-code" style={{ fontWeight: 700, color: "var(--c-primary)" }}>

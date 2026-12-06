@@ -706,3 +706,289 @@ select:focus-visible {
 [style*="overflow-y:auto"][style*="flex-direction:column"] > * {
   flex-shrink: 0;
 }
+
+/* ═══════════════════════════════════════════════════════════════════════
+ * Four-Motif Unified Primitives (Zoom, Companion Pool, AI Preview, Matrix)
+ * ═══════════════════════════════════════════════════════════════════════ */
+
+/* Motif 4: AI Preview-then-Fill Card */
+.ai-preview-fill-card {
+  padding: 11px 13px;
+  border-radius: 10px;
+  border: 1.5px solid color-mix(in srgb, var(--c-primary) 38%, var(--c-border));
+  background: color-mix(in srgb, var(--c-primary-light) 38%, var(--c-bg-card));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-preview-diff-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 780px) {
+  .ai-preview-diff-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.ai-preview-diff-col {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--c-border-light);
+  background: var(--c-bg-page);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ai-preview-diff-col.is-after {
+  border-color: color-mix(in srgb, var(--c-primary) 36%, var(--c-border));
+  background: var(--c-bg-card);
+}
+
+.ai-preview-diff-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--c-text-secondary);
+}
+
+.ai-preview-diff-text {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--c-text-heading);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Motif 2: Auto-Folding Companion Pool Tray */
+.companion-pool-tray {
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--c-bg-subtle) 65%, var(--c-bg-card));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.companion-pool-header {
+  min-height: 36px;
+  padding: 6px 11px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+  background: transparent;
+  border: 0;
+  width: 100%;
+  text-align: left;
+  color: var(--c-text-heading);
+  font-size: 12px;
+  font-weight: 600;
+  transition: background var(--motion-fast) var(--ease-out);
+}
+
+.companion-pool-header:hover {
+  background: var(--c-bg-hover);
+}
+
+.companion-pool-body {
+  padding: 8px 11px 10px;
+  border-top: 1px solid var(--c-border-light);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* Gantt Internal Control Segments + Event Pins + Unscheduled Slots */
+.gantt-ctrl-seg {
+  position: absolute;
+  top: 4px;
+  height: 16px;
+  border-radius: 3px;
+  font-size: 9.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.gantt-ctrl-seg--draft {
+  background: color-mix(in srgb, var(--c-text-secondary) 16%, transparent);
+  color: var(--c-text-secondary);
+  border: 1px dashed color-mix(in srgb, var(--c-text-secondary) 35%, transparent);
+}
+
+.gantt-ctrl-seg--review {
+  background: color-mix(in srgb, var(--c-accent) 18%, transparent);
+  color: var(--c-accent);
+  border: 1px solid color-mix(in srgb, var(--c-accent) 35%, transparent);
+}
+
+.gantt-ctrl-seg--client {
+  background: color-mix(in srgb, var(--c-warning) 20%, transparent);
+  color: var(--c-warning);
+  border: 1px solid color-mix(in srgb, var(--c-warning) 40%, transparent);
+}
+
+.gantt-ctrl-seg--due {
+  background: color-mix(in srgb, var(--c-danger) 18%, transparent);
+  color: var(--c-danger);
+  border: 1px solid color-mix(in srgb, var(--c-danger) 42%, transparent);
+}
+
+.gantt-campaign-bar {
+  position: absolute;
+  top: 5px;
+  height: 22px;
+  border-radius: 6px;
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--c-primary) 16%, var(--c-bg-card));
+  border: 1px solid color-mix(in srgb, var(--c-primary) 42%, var(--c-border));
+  color: var(--c-text-heading);
+  cursor: pointer;
+}
+
+.gantt-event-pin {
+  position: absolute;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 18px;
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  line-height: 1;
+  border-radius: 4px;
+  border: 1px solid color-mix(in srgb, var(--c-warning) 45%, var(--c-border));
+  background: var(--c-bg-card);
+  color: var(--c-warning);
+  cursor: pointer;
+  z-index: 6;
+  transition: transform var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out);
+}
+
+.gantt-event-pin:hover {
+  transform: translate(-50%, -50%) scale(1.14);
+  border-color: var(--c-primary);
+  color: var(--c-primary);
+}
+
+.gantt-unscheduled-slot {
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px dashed var(--c-border-strong);
+  background: var(--c-bg-card);
+  color: var(--c-text-heading);
+  font-size: 11.5px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  cursor: grab;
+  user-select: none;
+}
+
+.gantt-unscheduled-slot:hover {
+  border-color: var(--c-primary);
+  background: var(--c-bg-hover);
+}
+
+/* Cases 4-Track Client Overview Matrix */
+.cases-matrix-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 12px;
+}
+
+.cases-matrix-cell {
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--c-border);
+  background: var(--c-bg-card);
+  box-shadow: var(--c-specular);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  cursor: pointer;
+  transition: border-color var(--motion-fast) var(--ease-out), background var(--motion-fast) var(--ease-out);
+}
+
+.cases-matrix-cell:hover {
+  border-color: var(--c-primary);
+  background: var(--c-bg-hover);
+}
+
+.cases-matrix-cell.is-selected {
+  border-color: var(--c-primary);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--c-primary) 35%, transparent);
+}
+
+.cases-matrix-track {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+}
+
+/* Dossier Gallery & Fullscreen Reader */
+.dossier-gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 11px;
+}
+
+.dossier-gallery-tile {
+  border: 1px solid var(--c-border);
+  border-radius: var(--radius-md);
+  background: var(--c-bg-card);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  cursor: pointer;
+  transition: border-color var(--motion-fast) var(--ease-out), background var(--motion-fast) var(--ease-out);
+}
+
+.dossier-gallery-tile:hover {
+  border-color: var(--c-primary);
+  background: var(--c-bg-hover);
+}
+
+.dossier-gallery-tile.is-selected {
+  border-color: var(--c-primary);
+  background: var(--c-bg-selected);
+}
+
+.dossier-fullscreen-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 105;
+  background: var(--c-overlay);
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  padding: 20px;
+}
+
+/* Drop-Target Highlights (Top-3 / Board / Dossier) */
+.top3-drop-active,
+.board-drop-active,
+.dossier-drop-active {
+  border-color: var(--c-primary) !important;
+  background: color-mix(in srgb, var(--c-primary-light) 55%, var(--c-bg-card)) !important;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--c-primary) 26%, transparent) !important;
+}

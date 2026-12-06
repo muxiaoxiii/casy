@@ -299,7 +299,7 @@ export const TaskCreateModal: React.FC<Props> = ({
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
             <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 15 }}>
               <ListPlus size={16} style={{ color: "var(--c-primary)" }} />
-              新建案件任务 / 邮件多任务拆解
+              新建正式节点
             </span>
             <div className="seg-tabs">
               <button
@@ -307,7 +307,7 @@ export const TaskCreateModal: React.FC<Props> = ({
                 className={`seg-tab ${mode === "single" ? "is-active" : ""}`}
                 onClick={() => setMode("single")}
               >
-                快速新建任务
+                单条新建
               </button>
               <button
                 type="button"
@@ -315,7 +315,7 @@ export const TaskCreateModal: React.FC<Props> = ({
                 onClick={() => setMode("extract")}
               >
                 <Sparkles size={12} style={{ marginRight: 4 }} />
-                粘贴邮件批量拆解
+                文本批量拆解
               </button>
             </div>
           </div>
@@ -522,7 +522,7 @@ export const TaskCreateModal: React.FC<Props> = ({
                 className="input-token"
                 rows={5}
                 style={{ width: "100%", fontSize: 12.5, resize: "vertical" }}
-                placeholder="直接粘贴客户英文/中文工作邮件、法院沟通要求或内部纪要（支持按 I./II./III./IV. 或 一、二、三 自动拆解并识别中英文日期与目标案件）..."
+                placeholder="粘贴邮件、会议纪要或待办原文（支持按序号自动拆分并识别日期与案件）…"
                 value={rawText}
                 onChange={(e) => setRawText(e.target.value)}
               />
@@ -534,7 +534,7 @@ export const TaskCreateModal: React.FC<Props> = ({
                   onClick={() => void handleExtract()}
                 >
                   <Sparkles size={13} />
-                  {extracting ? "智能拆解中..." : "✨ 智能拆解为多条任务"}
+                  {extracting ? "拆解中…" : "拆解为多条任务"}
                 </button>
                 <button
                   type="button"
@@ -562,7 +562,7 @@ export const TaskCreateModal: React.FC<Props> = ({
                   <Plus size={13} /> 手动加一行
                 </button>
                 <span style={{ fontSize: 11.5, color: "var(--c-text-secondary)" }}>
-                  无需等待完整对话即可直接编辑与校对拆出的多条任务，确认后原子写入所选案件
+                  可直接编辑校对拆出的条目，确认后写入所选案件
                 </span>
               </div>
 

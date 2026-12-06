@@ -138,7 +138,7 @@ export const BriefingSheet: React.FC<BriefingSheetProps> = ({
     weekly: { tag: "WEEKLY REVIEW", cn: "每周办案复盘" },
   }[payload.kind as "morning" | "evening" | "todo" | "weekly"] ?? {
     tag: "CASY BRIEF",
-    cn: "个人办案手账",
+    cn: "个人工作日志",
   };
 
   const reportCode = `CASY-${payload.kind.toUpperCase()}-${payload.date.replace(/-/g, "")}`;
@@ -279,10 +279,10 @@ export const BriefingSheet: React.FC<BriefingSheetProps> = ({
                 <p>NOTES &amp; REFLECTION</p>
                 <h2>
                   {payload.kind === "evening"
-                    ? `今日复盘手记（${payload.mood}）`
+                    ? `今日工作小结（${payload.mood}）`
                     : payload.kind === "morning"
-                    ? `今日晨间规划手记`
-                    : "案头手记与 AI 润色"}
+                    ? `今日晨间计划`
+                    : "工作笔记与 AI 润色"}
                 </h2>
               </div>
             </div>
@@ -463,7 +463,7 @@ export const BriefingSheet: React.FC<BriefingSheetProps> = ({
             <small>
               {meta.id === "receipt"
                 ? "非交易凭证 · 只记录真实的日常"
-                : "A LITTLE KEEPSAKE / 为每一段办案日常留一份纪念"}
+                : "CASY WORKLOG / 个人工作日志留存"}
             </small>
           </div>
         )}

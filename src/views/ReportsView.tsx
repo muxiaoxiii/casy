@@ -19,18 +19,24 @@ import {
   Sparkles,
   Sunrise,
 } from "lucide-react";
+import { AiPreviewFillCard } from "../components/AiPreviewFillCard";
 import { BriefingSheet, buildStandaloneBriefingHtml } from "../components/BriefingSheet";
 import { CustomSelect, SegmentedTabs } from "../components/ui/Primitives";
+import { buildFallbackJournalDraftPreview } from "../lib/aiPreviewFallback";
 import {
   BRIEFING_STYLES,
   type BriefingCategory,
   type PersonalReportKind,
 } from "../lib/briefingStyles";
 import { api, isBackendAvailable, localTodayYmd } from "../lib/ipc";
+import { isImeComposing } from "../lib/keyboard";
 import { formatShortCaseName, isNodeClosed, isWaitingOfficial } from "../lib/nodeSemantics";
+import { useWheelZoom } from "../lib/useWheelZoom";
 import { useViewMemory } from "../lib/viewMemory";
 import type {
   ExportResult,
+  JournalDraftAiInput,
+  JournalDraftAiPreview,
   Matter,
   MatterReportOverride,
   NodeItem,
@@ -43,7 +49,7 @@ import type {
 } from "../lib/types";
 import { KeepsakeBlockEditor, type KeepsakeCustomBlock } from "./reports/KeepsakeBlockEditor";
 import { DEFAULT_PRO_BLOCK_ORDER, ProReportBlockEditor } from "./reports/ProReportBlockEditor";
-import { serializeKeepsakeMarkdown } from "./reports/reportHelpers";
+import { type ReportDetailLevel, serializeKeepsakeMarkdown } from "./reports/reportHelpers";
 import type { ReportsOpenPreset } from "./TodayView";
 
 interface Props {
@@ -63,21 +69,28 @@ const PERSONAL_MODES: Array<{
   desc: string;
   icon: React.ComponentType<{ size?: number }>;
 }> = [
-  { id: "morning", label: "晨报 · 今日规划", desc: "硬截点 + 近7日 + 晨间聚焦", icon: Sunrise },
-  { id: "evening", label: "晚报 · 今日总结", desc: "今日已完成 + 明日待办预告", icon: Moon },
-  { id: "todo", label: "待办专报清单", desc: "个人随手待办 + 紧迫案件动作", icon: ClipboardList },
-  { id: "weekly", label: "周报 · 本周复盘", desc: "一周成果 + 未来14日预报", icon: BookOpenText },
+  { id: "morning", label: "晨间计划", desc: "今日期限与重点安排", icon: Sunrise },
+  { id: "evening", label: "晚间小结", desc: "今日完成与明日衔接", icon: Moon },
+  { id: "todo", label: "待办清单", desc: "轻待办与案件待推进项", icon: ClipboardList },
+  { id: "weekly", label: "本周总结", desc: "本周阶段成果与下周安排", icon: BookOpenText },
+];
+
+const REPORT_DETAIL_LEVELS: readonly ReportDetailLevel[] = ["summary", "standard", "detailed"];
+const REPORT_DETAIL_META: Array<{ id: ReportDetailLevel; label: string }> = [
+  { id: "summary", label: "精简摘要" },
+  { id: "standard", label: "标准跟进" },
+  { id: "detailed", label: "详尽过程" },
 ];
 
 const THEME_CATEGORIES: Array<{ id: "all" | "recommended" | BriefingCategory; label: string }> = [
   { id: "all", label: `全部 (${BRIEFING_STYLES.length} 款)` },
   { id: "recommended", label: "本报告推荐" },
-  { id: "collectible", label: "收藏与信笺" },
-  { id: "ceremonial", label: "火漆与礼仪" },
-  { id: "editorial", label: "报刊与杂志" },
-  { id: "document", label: "公文与清单" },
-  { id: "technical", label: "蓝图与极客" },
-  { id: "atmospheric", label: "极光与柔纸" },
+  { id: "collectible", label: "信笺样式" },
+  { id: "ceremonial", label: "签章样式" },
+  { id: "editorial", label: "报刊排版" },
+  { id: "document", label: "公文清单" },
+  { id: "technical", label: "简明网格" },
+  { id: "atmospheric", label: "浅色纸感" },
 ];
 
 export const ReportsView: React.FC<Props> = ({
@@ -89,11 +102,23 @@ export const ReportsView: React.FC<Props> = ({
   embedded = false,
 }) => {
   const safeToday = today || localTodayYmd();
+  const reportsContainerRef = useRef<HTMLDivElement | null>(null);
   const [section, setSection] = useState<"pro" | "keepsake">(preset?.tab ?? "pro");
   const defaultKindByHour: PersonalReportKind = new Date().getHours() < 14 ? "morning" : "evening";
   const [personalKind, setPersonalKind] = useState<PersonalReportKind>(
     preset?.personalKind ?? defaultKindByHour
   );
+  const [reportDetailLevel, setReportDetailLevel] = useViewMemory<ReportDetailLevel>(
+    "reports.detailLevel",
+    "standard"
+  );
+
+  useWheelZoom<ReportDetailLevel>({
+    containerRef: reportsContainerRef,
+    levels: REPORT_DETAIL_LEVELS,
+    current: reportDetailLevel,
+    onChange: setReportDetailLevel,
+  });
 
   // ── TAB 1: Filtered Professional Deliverable + Checkbox Confirmation ──
   const clientGroups = useMemo(
@@ -113,6 +138,9 @@ export const ReportsView: React.FC<Props> = ({
   const [proSearch, setProSearch] = useState<string>("");
   const [customTitle, setCustomTitle] = useState("");
   const [executiveNote, setExecutiveNote] = useState("");
+
+  const [proDraftPreview, setProDraftPreview] = useState<JournalDraftAiPreview | null>(null);
+  const [proDraftLoading, setProDraftLoading] = useState(false);
 
   // Checkbox selection state: selectedNodeSet holds checked nodeCodes
   const [selectedNodeSet, setSelectedNodeSet] = useState<Set<string>>(() => {
@@ -297,6 +325,57 @@ export const ReportsView: React.FC<Props> = ({
     });
   };
 
+  const effectiveProHiddenBlocks = useMemo(() => {
+    if (reportDetailLevel !== "summary") return proHiddenBlocks;
+    const set = new Set(proHiddenBlocks);
+    set.add("single_wbs");
+    set.add("single_events");
+    set.add("toolbar");
+    set.add("waiting");
+    return Array.from(set);
+  }, [proHiddenBlocks, reportDetailLevel]);
+
+  const effectiveProNodeOverrides = useMemo(() => {
+    const out: Record<string, NodeReportOverride> = { ...proNodeOverrides };
+    if (reportDetailLevel === "standard") return out;
+    for (const n of checkedNodesInScope) {
+      const existing = out[n.nodeCode];
+      if (reportDetailLevel === "summary") {
+        out[n.nodeCode] = {
+          ...existing,
+          basis: existing?.basis ?? "",
+          nextAction:
+            existing?.nextAction ??
+            (n.nextAction && n.nextAction.length > 26
+              ? `${n.nextAction.slice(0, 24)}…`
+              : n.nextAction || ""),
+        };
+      } else if (reportDetailLevel === "detailed") {
+        const extraParts = [
+          n.windowLabel,
+          n.sourceRef ? `依据：${n.sourceRef}` : "",
+          n.progressNote ? `备注：${n.progressNote}` : "",
+        ];
+        if (proAudience === "partner-full") {
+          const ctrl = [
+            n.internalDraftStart ? `初稿 ${n.internalDraftStart}` : "",
+            n.internalReviewDate ? `复核 ${n.internalReviewDate}` : "",
+            n.sendClientDate ? `发客户 ${n.sendClientDate}` : "",
+          ].filter(Boolean);
+          if (ctrl.length > 0) extraParts.push(`内控：${ctrl.join(" / ")}`);
+        }
+        const extraBasis = extraParts.filter(Boolean).join(" · ");
+        if (extraBasis && !existing?.basis) {
+          out[n.nodeCode] = {
+            ...existing,
+            basis: extraBasis,
+          };
+        }
+      }
+    }
+    return out;
+  }, [checkedNodesInScope, proAudience, proNodeOverrides, reportDetailLevel]);
+
   const currentReq = useMemo<ProfessionalReportRequest>(
     () => ({
       scope: proScope,
@@ -312,12 +391,12 @@ export const ReportsView: React.FC<Props> = ({
       includeClosed: proStatusFilter === "all" || checkedNodesInScope.some((n) => isNodeClosed(n.status)),
       dateFrom: proDateFrom || undefined,
       dateTo: proDateTo || undefined,
-      hiddenBlocks: proHiddenBlocks.length > 0 ? proHiddenBlocks : undefined,
+      hiddenBlocks: effectiveProHiddenBlocks.length > 0 ? effectiveProHiddenBlocks : undefined,
       blockOrder: proBlockOrder,
       blockTitles: Object.keys(proBlockTitles).length > 0 ? proBlockTitles : undefined,
       customBlocks: proCustomBlocks.length > 0 ? proCustomBlocks : undefined,
       matterOverrides: Object.keys(proMatterOverrides).length > 0 ? proMatterOverrides : undefined,
-      nodeOverrides: Object.keys(proNodeOverrides).length > 0 ? proNodeOverrides : undefined,
+      nodeOverrides: Object.keys(effectiveProNodeOverrides).length > 0 ? effectiveProNodeOverrides : undefined,
     }),
     [
       proScope,
@@ -334,12 +413,12 @@ export const ReportsView: React.FC<Props> = ({
       checkedNodesInScope,
       proDateFrom,
       proDateTo,
-      proHiddenBlocks,
+      effectiveProHiddenBlocks,
       proBlockOrder,
       proBlockTitles,
       proCustomBlocks,
       proMatterOverrides,
-      proNodeOverrides,
+      effectiveProNodeOverrides,
     ]
   );
 
@@ -381,6 +460,39 @@ export const ReportsView: React.FC<Props> = ({
     return () => window.clearTimeout(timer);
   }, [section, loadProPreview, checkedNodeCodes.length]);
 
+  const handleGenerateProExecDraft = async () => {
+    if (proDraftLoading) return;
+    setProDraftLoading(true);
+    const completedTitles = checkedNodesInScope
+      .filter((n) => isNodeClosed(n.status))
+      .slice(0, 8)
+      .map((n) => `${n.matterCode} ${n.title}`);
+    const pendingTitles = checkedNodesInScope
+      .filter((n) => !isNodeClosed(n.status))
+      .slice(0, 10)
+      .map((n) => `${n.matterCode} ${n.title}${n.dueDate ? `（${n.dueDate}）` : ""}`);
+    const eventTitles = checkedMattersInScope
+      .slice(0, 6)
+      .map((m) => `${m.matterCode} ${m.stageSummary || m.title}`)
+      .filter(Boolean);
+    const input: JournalDraftAiInput = {
+      kind: proScope === "matter" ? "evening" : "weekly",
+      date: safeToday,
+      completedTitles,
+      eventTitles,
+      pendingTitles,
+      shortNote: executiveNote.trim() || undefined,
+    };
+    try {
+      const pv = await api.enrichJournalDraftAi(input);
+      setProDraftPreview(pv);
+    } catch {
+      setProDraftPreview(buildFallbackJournalDraftPreview(input));
+    } finally {
+      setProDraftLoading(false);
+    }
+  };
+
   const handleExportPro = async (format: "pdf" | "html" | "png") => {
     if (checkedNodeCodes.length === 0) {
       onTriggerSeal("请先在清单勾选导出事项", "至少勾选 1 个节点后再执行导出", "oxblood");
@@ -392,11 +504,11 @@ export const ReportsView: React.FC<Props> = ({
       setLastProExport(res);
       onTriggerSeal(
         format === "pdf"
-          ? "专业汇报真 PDF 已生成"
+          ? "汇报 PDF 已安全保存"
           : format === "png"
-          ? "专业汇报长图 PNG 已生成"
-          : "独立交互 HTML 已生成",
-        `已确认包含 ${checkedMatterCodes.length} 宗案件 · ${checkedNodeCodes.length} 项节点`,
+          ? "汇报长图 PNG 已安全保存"
+          : "独立交互 HTML 已安全保存",
+        `已包含 ${checkedMatterCodes.length} 宗案件 · ${checkedNodeCodes.length} 项节点`,
         "gold"
       );
     } catch (e) {
@@ -449,6 +561,8 @@ export const ReportsView: React.FC<Props> = ({
   const [noteDraft, setNoteDraft] = useState("");
   const [polishedNarrative, setPolishedNarrative] = useState("");
   const [polishing, setPolishing] = useState(false);
+  const [keepsakeDraftPreview, setKeepsakeDraftPreview] = useState<JournalDraftAiPreview | null>(null);
+  const [keepsakeDraftLoading, setKeepsakeDraftLoading] = useState(false);
   const [exportingSnapshot, setExportingSnapshot] = useState(false);
   const [lastKeepsakeExport, setLastKeepsakeExport] = useState<ExportResult | null>(null);
   const sheetRef = useRef<HTMLElement | null>(null);
@@ -476,6 +590,49 @@ export const ReportsView: React.FC<Props> = ({
 
   const activeBriefPayload = editedBriefPayload ?? briefPayload;
 
+  const nodeByCode = useMemo(() => {
+    const map = new Map<string, NodeItem>();
+    for (const n of nodes) map.set(n.nodeCode, n);
+    return map;
+  }, [nodes]);
+
+  const effectiveBriefPayload = useMemo<PersonalBriefPayload | null>(() => {
+    if (!activeBriefPayload) return null;
+    if (reportDetailLevel === "standard") return activeBriefPayload;
+    if (reportDetailLevel === "summary") {
+      return {
+        ...activeBriefPayload,
+        sections: activeBriefPayload.sections.map((sec) => ({
+          ...sec,
+          items: sec.items.slice(0, 5).map((item) => ({ ...item, nextAction: "" })),
+        })),
+      };
+    }
+    // detailed
+    return {
+      ...activeBriefPayload,
+      sections: activeBriefPayload.sections.map((sec) => ({
+        ...sec,
+        items: sec.items.map((item) => {
+          const matched = nodeByCode.get(item.code);
+          const extra = matched
+            ? [item.nextAction, matched.progressNote, matched.sourceRef ? `依据：${matched.sourceRef}` : ""]
+                .filter(Boolean)
+                .join(" · ")
+            : item.nextAction;
+          return { ...item, nextAction: extra };
+        }),
+      })),
+    };
+  }, [activeBriefPayload, nodeByCode, reportDetailLevel]);
+
+  const effectiveKeepsakeHiddenBlocks = useMemo(() => {
+    if (reportDetailLevel !== "summary") return keepsakeHiddenBlocks;
+    return keepsakeHiddenBlocks.includes("colophon")
+      ? keepsakeHiddenBlocks
+      : [...keepsakeHiddenBlocks, "colophon"];
+  }, [keepsakeHiddenBlocks, reportDetailLevel]);
+
   const filteredThemes = useMemo(() => {
     if (themeCategoryFilter === "all") return BRIEFING_STYLES;
     if (themeCategoryFilter === "recommended") {
@@ -496,9 +653,39 @@ export const ReportsView: React.FC<Props> = ({
       await api.saveJournalNote(personalKind, anchorDate, "从容", noteDraft);
       setBriefPayload((prev) => (prev ? { ...prev, journalNote: noteDraft } : prev));
       setEditedBriefPayload((prev) => (prev ? { ...prev, journalNote: noteDraft } : prev));
-      onTriggerSeal("手记已保存并同步报告", `${anchorDate} · ${personalKind}`, "gold");
+      onTriggerSeal("备注已保存并同步报告", `${anchorDate} · ${personalKind}`, "gold");
     } catch (e) {
-      onTriggerSeal("保存手记失败", String(e), "oxblood");
+      onTriggerSeal("保存备注失败", String(e), "oxblood");
+    }
+  };
+
+  const handleGenerateKeepsakeDraft = async () => {
+    if (keepsakeDraftLoading) return;
+    setKeepsakeDraftLoading(true);
+    const payload = activeBriefPayload;
+    const completedTitles = [
+      ...(payload?.completedToday.map((c) => `${c.matterCode} ${c.title}`) ?? []),
+      ...(payload?.todosDoneToday.map((t) => t.title) ?? []),
+    ];
+    const pendingTitles = [
+      ...(payload?.sections.flatMap((s) => s.items.slice(0, 4).map((i) => `${i.matterCode} ${i.title}`)) ?? []),
+      ...(payload?.todosOpen.slice(0, 5).map((t) => t.title) ?? []),
+    ];
+    const input: JournalDraftAiInput = {
+      kind: personalKind === "morning" ? "morning" : personalKind === "weekly" ? "weekly" : "evening",
+      date: anchorDate,
+      completedTitles,
+      eventTitles: [],
+      pendingTitles,
+      shortNote: noteDraft.trim() || undefined,
+    };
+    try {
+      const pv = await api.enrichJournalDraftAi(input);
+      setKeepsakeDraftPreview(pv);
+    } catch {
+      setKeepsakeDraftPreview(buildFallbackJournalDraftPreview(input));
+    } finally {
+      setKeepsakeDraftLoading(false);
     }
   };
 
@@ -511,7 +698,7 @@ export const ReportsView: React.FC<Props> = ({
         personalKind === "weekly" ? "weekly" : "daily"
       );
       setPolishedNarrative(text);
-      onTriggerSeal("AI 润色手记已写入卡片", "未修改任何原始案号与期限数字", "gold");
+      onTriggerSeal("AI 润色已写入工作日志", "未修改任何原始案号与期限数字", "gold");
     } catch (e) {
       onTriggerSeal("AI 润色需要模型配置", String(e), "oxblood");
     } finally {
@@ -532,7 +719,7 @@ export const ReportsView: React.FC<Props> = ({
       const stem = `casy-${personalKind}-${anchorDate}-${styleId}`;
       const res = await api.exportHtmlSnapshotToPdf(stem, html, layout);
       setLastKeepsakeExport(res);
-      onTriggerSeal("典藏手账真 PDF 已生成", `${styleId} 主题 · 已保存至输出目录`, "gold");
+      onTriggerSeal("工作日志 PDF 已安全保存", `${styleId} 样式 · 已写入输出目录`, "gold");
     } catch (e) {
       onTriggerSeal("导出 PDF 失败", String(e), "oxblood");
     } finally {
@@ -553,7 +740,7 @@ export const ReportsView: React.FC<Props> = ({
       const stem = `casy-${personalKind}-${anchorDate}-${styleId}`;
       const res = await api.exportHtmlSnapshotToPng(stem, html, viewportWidth);
       setLastKeepsakeExport(res);
-      onTriggerSeal("典藏手账高清 PNG 已生成", `${styleId} 主题 · 已保存至输出目录`, "gold");
+      onTriggerSeal("工作日志 PNG 已安全保存", `${styleId} 样式 · 已写入输出目录`, "gold");
     } catch (e) {
       onTriggerSeal("导出 PNG 失败", String(e), "oxblood");
     } finally {
@@ -603,7 +790,7 @@ export const ReportsView: React.FC<Props> = ({
       if (isBackendAvailable()) {
         const res = await api.exportHtmlSnapshotToHtml(stem, rawHtml);
         setLastKeepsakeExport(res);
-        onTriggerSeal("典藏手账独立 HTML 已生成", `${stem}.html · 离线资源已内嵌`, "gold");
+        onTriggerSeal("独立 HTML 已安全保存", `${stem}.html`, "gold");
         return;
       }
       let finalHtml = rawHtml;
@@ -619,7 +806,7 @@ export const ReportsView: React.FC<Props> = ({
       a.download = `${stem}.html`;
       a.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      onTriggerSeal("已下载独立 HTML 手账", `${stem}.html`, "gold");
+      onTriggerSeal("已下载独立 HTML", `${stem}.html`, "gold");
     } catch (e) {
       onTriggerSeal("导出独立 HTML 失败", String(e), "oxblood");
     } finally {
@@ -631,13 +818,14 @@ export const ReportsView: React.FC<Props> = ({
     if (!activeBriefPayload) return;
     try {
       const text = serializeKeepsakeMarkdown(activeBriefPayload, {
-        hiddenBlocks: keepsakeHiddenBlocks,
+        hiddenBlocks: effectiveKeepsakeHiddenBlocks,
         customBlocks: keepsakeCustomBlocks,
         polishedNarrative,
+        detailLevel: reportDetailLevel,
       });
       await navigator.clipboard.writeText(text);
       onTriggerSeal(
-        "已复制实时编辑 Markdown 原文",
+        "已复制 Markdown 正文",
         `${activeBriefPayload.kind} · ${activeBriefPayload.date}`,
         "gold"
       );
@@ -647,25 +835,61 @@ export const ReportsView: React.FC<Props> = ({
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+    <div ref={reportsContainerRef} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
       {!embedded && (
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
-          <div>
-            <h1 className="font-serif-sc" style={{ margin: 0, fontSize: 24, fontWeight: 600 }}>
-              报告导出 · 个人手账与典藏画廊
+          <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+            <h1 className="font-serif-sc" style={{ margin: 0, fontSize: 22, fontWeight: 600 }}>
+              工作汇报与阶段总结
             </h1>
-            <div style={{ fontSize: 12, color: "var(--c-text-secondary)", marginTop: 2 }}>
-              客户报告严格按勾选范围导出（先确认后生成） · 晨报 / 晚报 / 待办专报 / 周报 × 36 款典藏皮肤
+            <div className="seg-tabs" role="group" aria-label="报告详略粒度">
+              {REPORT_DETAIL_META.map((lvl) => (
+                <button
+                  key={lvl.id}
+                  type="button"
+                  className={reportDetailLevel === lvl.id ? "seg-tab is-active" : "seg-tab"}
+                  style={{ fontSize: 11.5, padding: "4px 10px" }}
+                  onClick={() => setReportDetailLevel(lvl.id)}
+                  title="支持 ⌘/Ctrl+滚轮 或触控板捏合切换粒度"
+                >
+                  {lvl.label}
+                </button>
+              ))}
             </div>
           </div>
           <SegmentedTabs
             value={section}
             onChange={setSection}
             items={[
-              { id: "pro", label: "🏛️ 客户与案件勾选导出" },
-              { id: "keepsake", label: `✨ 个人手账 (${BRIEFING_STYLES.length} 主题)` },
+              { id: "pro", label: "客户进展报告" },
+              { id: "keepsake", label: `日常工作日志 (${BRIEFING_STYLES.length} 样式)` },
             ]}
           />
+        </div>
+      )}
+      {embedded && (
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+          <SegmentedTabs
+            value={section}
+            onChange={setSection}
+            items={[
+              { id: "pro", label: "客户进展报告" },
+              { id: "keepsake", label: `日常工作日志 (${BRIEFING_STYLES.length} 样式)` },
+            ]}
+          />
+          <div className="seg-tabs" role="group" aria-label="报告详略粒度">
+            {REPORT_DETAIL_META.map((lvl) => (
+              <button
+                key={lvl.id}
+                type="button"
+                className={reportDetailLevel === lvl.id ? "seg-tab is-active" : "seg-tab"}
+                style={{ fontSize: 11.5, padding: "4px 10px" }}
+                onClick={() => setReportDetailLevel(lvl.id)}
+              >
+                {lvl.label}
+              </button>
+            ))}
+          </div>
         </div>
       )}
 
@@ -706,21 +930,21 @@ export const ReportsView: React.FC<Props> = ({
                   }))}
                 />
               )}
-              <CustomSelect
-                compact
-                value={proAudience}
-                onChange={(v) => setProAudience(v as typeof proAudience)}
-                options={[
-                  { value: "client-safe", label: "🛡️ 对外客户版（隐藏内部件）" },
-                  { value: "partner-full", label: "🔍 内部合伙人全量版" },
-                ]}
-              />
+                <CustomSelect
+                  compact
+                  value={proAudience}
+                  onChange={(v) => setProAudience(v as typeof proAudience)}
+                  options={[
+                    { value: "client-safe", label: "对外客户版（隐藏内部件）" },
+                    { value: "partner-full", label: "内部合伙人全量版" },
+                  ]}
+                />
               <CustomSelect
                 compact
                 value={proStatusFilter}
                 onChange={(v) => setProStatusFilter(v as typeof proStatusFilter)}
                 options={[
-                  { value: "open", label: "仅在途未办结" },
+                  { value: "open", label: "仅在途未完成" },
                   { value: "urgent14", label: "仅近 14 日紧迫项" },
                   { value: "all", label: "全部状态（含已完）" },
                 ]}
@@ -739,13 +963,17 @@ export const ReportsView: React.FC<Props> = ({
               />
               <div style={{ position: "relative", minWidth: 165 }}>
                 <Search size={12} style={{ position: "absolute", left: 8, top: "50%", transform: "translateY(-50%)", color: "var(--c-text-secondary)" }} />
-                <input
-                  className="input-token"
-                  style={{ paddingLeft: 24, fontSize: 12, width: "100%" }}
-                  placeholder="筛选案件 / 事项关键字…"
-                  value={proSearch}
-                  onChange={(e) => setProSearch(e.target.value)}
-                />
+                  <input
+                    className="input-token"
+                    style={{ paddingLeft: 24, fontSize: 12, width: "100%" }}
+                    placeholder="筛选案件 / 事项关键字…"
+                    value={proSearch}
+                    onKeyDown={(e) => {
+                      if (isImeComposing(e)) return;
+                      if (e.key === "Escape") setProSearch("");
+                    }}
+                    onChange={(e) => setProSearch(e.target.value)}
+                  />
               </div>
             </div>
 
@@ -781,16 +1009,52 @@ export const ReportsView: React.FC<Props> = ({
                 style={{ flex: "1 1 180px", fontSize: 12 }}
                 placeholder="自定义报告标题（留空自动生成）"
                 value={customTitle}
+                onKeyDown={(e) => {
+                  if (isImeComposing(e)) return;
+                  if (e.key === "Escape") (e.currentTarget as HTMLInputElement).blur();
+                }}
                 onChange={(e) => setCustomTitle(e.target.value)}
               />
               <input
                 className="input-token"
                 style={{ flex: "1 1 200px", fontSize: 12 }}
-                placeholder="汇报寄语 / 本期核心结论…"
+                placeholder="汇报摘要 / 本期核心结论…"
                 value={executiveNote}
+                onKeyDown={(e) => {
+                  if (isImeComposing(e)) return;
+                  if (e.key === "Escape") (e.currentTarget as HTMLInputElement).blur();
+                }}
                 onChange={(e) => setExecutiveNote(e.target.value)}
               />
+              <button
+                type="button"
+                className="btn-secondary"
+                style={{ fontSize: 11.5, padding: "5px 10px" }}
+                disabled={proDraftLoading || checkedNodeCodes.length === 0}
+                onClick={() => void handleGenerateProExecDraft()}
+              >
+                <Sparkles size={12} /> {proDraftLoading ? "整理中…" : "AI 整理摘要"}
+              </button>
             </div>
+            {proDraftPreview && (
+              <AiPreviewFillCard
+                title={proDraftPreview.title}
+                aiUsed={proDraftPreview.aiUsed}
+                beforeText={executiveNote}
+                afterText={proDraftPreview.draftMarkdown}
+                beforeLabel="当前摘要"
+                afterLabel="建议汇总草稿"
+                chips={proDraftPreview.highlights.slice(0, 3).map((h) => ({ label: h, tone: "accent" }))}
+                adoptLabel="采纳填入"
+                loading={proDraftLoading}
+                onAdopt={() => {
+                  setExecutiveNote(proDraftPreview.draftMarkdown);
+                  setProDraftPreview(null);
+                }}
+                onRegenerate={() => void handleGenerateProExecDraft()}
+                onDismiss={() => setProDraftPreview(null)}
+              />
+            )}
           </div>
 
           {/* 2-Pane: Explicit Confirmation Checklist Left + Live Preview & Export Right */}
@@ -816,7 +1080,7 @@ export const ReportsView: React.FC<Props> = ({
                     style={{ fontSize: 11.5, padding: "4px 9px", display: "inline-flex", alignItems: "center", gap: 5 }}
                     onClick={() => setProLeftTab("composer")}
                   >
-                    <SlidersHorizontal size={13} /> 区块编排与改字
+                    <SlidersHorizontal size={13} /> 版块编排与微调
                   </button>
                 </div>
               </div>
@@ -986,7 +1250,7 @@ export const ReportsView: React.FC<Props> = ({
                     disabled={proExporting || checkedNodeCodes.length === 0}
                     onClick={() => void handleExportPro("pdf")}
                   >
-                    <FileDown size={13} /> 导出真 PDF
+                    <FileDown size={13} /> 导出 PDF
                   </button>
                   <button
                     type="button"
@@ -994,7 +1258,7 @@ export const ReportsView: React.FC<Props> = ({
                     disabled={proExporting || checkedNodeCodes.length === 0}
                     onClick={() => void handleExportPro("png")}
                   >
-                    <ImageIcon size={13} /> 导出长图 PNG
+                    <ImageIcon size={13} /> 导出 PNG
                   </button>
                   <button
                     type="button"
@@ -1060,7 +1324,7 @@ export const ReportsView: React.FC<Props> = ({
                     height: "62vh",
                     border: "1px solid var(--c-border)",
                     borderRadius: 8,
-                    background: "#fff",
+                    background: "var(--c-bg-card)",
                   }}
                 />
               ) : (
@@ -1122,7 +1386,7 @@ export const ReportsView: React.FC<Props> = ({
               }}
             >
               <span style={{ fontSize: 12, fontWeight: 600, color: "var(--c-warning)" }}>
-                当前手账有未保存的版块编排或改字，切换类型/日期将丢失这些改动。确认切换吗？
+                当前日志有未保存的版块调整，切换类型或日期将丢失这些改动。确认切换吗？
               </span>
               <div style={{ display: "flex", gap: 6 }}>
                 <button
@@ -1158,7 +1422,7 @@ export const ReportsView: React.FC<Props> = ({
                   style={{ flex: 1, fontSize: 12, padding: "5px 8px" }}
                   onClick={() => setKeepsakeLeftTab("theme")}
                 >
-                  手记与 36 款皮肤
+                  备注与样式 ({BRIEFING_STYLES.length})
                 </button>
                 <button
                   type="button"
@@ -1166,7 +1430,7 @@ export const ReportsView: React.FC<Props> = ({
                   style={{ flex: 1, fontSize: 12, padding: "5px 8px", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: 4 }}
                   onClick={() => setKeepsakeLeftTab("compose")}
                 >
-                  <SlidersHorizontal size={12} /> 版块编排与改字
+                  <SlidersHorizontal size={12} /> 版块编排与微调
                 </button>
               </div>
 
@@ -1201,7 +1465,7 @@ export const ReportsView: React.FC<Props> = ({
                 <>
                   <div className="ui-card" style={{ padding: 12, display: "flex", flexDirection: "column", gap: 8 }}>
                     <div style={{ display: "flex", gap: 8, alignItems: "center", justifyContent: "space-between" }}>
-                      <span style={{ fontSize: 12, fontWeight: 700 }}>报告基准日与手记</span>
+                      <span style={{ fontSize: 12, fontWeight: 700 }}>基准日与工作备注</span>
                       <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
                         <input
                           type="date"
@@ -1219,34 +1483,75 @@ export const ReportsView: React.FC<Props> = ({
                       className="input-token"
                       rows={3}
                       style={{ fontSize: 12, resize: "vertical" }}
-                      placeholder="写一段晨间聚焦 / 晚间复盘 / 待办备注，实时渲染进典藏手账..."
+                      placeholder="填写工作备注或要点，将同步至右侧日志预览…"
                       value={noteDraft}
+                      onKeyDown={(e) => {
+                        if (isImeComposing(e)) return;
+                        if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                          e.preventDefault();
+                          void handleSavePersonalNote();
+                        }
+                      }}
                       onChange={(e) => setNoteDraft(e.target.value)}
                     />
                     <div style={{ display: "flex", gap: 6, justifyContent: "space-between", flexWrap: "wrap" }}>
                       <button type="button" className="btn-secondary" style={{ fontSize: 11.5 }} onClick={() => void handleSavePersonalNote()}>
-                        保存手记到卡片
+                        保存备注
                       </button>
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        style={{ fontSize: 11.5 }}
-                        disabled={polishing || !activeBriefPayload}
-                        onClick={() => void handlePolishPersonal()}
-                      >
-                        <Sparkles size={12} /> {polishing ? "润色中..." : "AI 润色手记"}
-                      </button>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ fontSize: 11.5 }}
+                          disabled={keepsakeDraftLoading}
+                          onClick={() => void handleGenerateKeepsakeDraft()}
+                        >
+                          <Sparkles size={12} /> {keepsakeDraftLoading ? "生成中…" : "生成日志草稿"}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ fontSize: 11.5 }}
+                          disabled={polishing || !activeBriefPayload}
+                          onClick={() => void handlePolishPersonal()}
+                        >
+                          <Sparkles size={12} /> {polishing ? "润色中..." : "AI 润色"}
+                        </button>
+                      </div>
                     </div>
+                    {keepsakeDraftPreview && (
+                      <AiPreviewFillCard
+                        title={keepsakeDraftPreview.title}
+                        aiUsed={keepsakeDraftPreview.aiUsed}
+                        beforeText={noteDraft}
+                        afterText={keepsakeDraftPreview.draftMarkdown}
+                        beforeLabel="当前备注"
+                        afterLabel="建议日志草稿"
+                        chips={keepsakeDraftPreview.highlights.slice(0, 3).map((h) => ({ label: h, tone: "accent" }))}
+                        adoptLabel="采纳填入"
+                        loading={keepsakeDraftLoading}
+                        onAdopt={() => {
+                          setNoteDraft(keepsakeDraftPreview.draftMarkdown);
+                          setEditedBriefPayload((prev) =>
+                            prev ? { ...prev, journalNote: keepsakeDraftPreview.draftMarkdown } : prev
+                          );
+                          setKeepsakeDirty(true);
+                          setKeepsakeDraftPreview(null);
+                        }}
+                        onRegenerate={() => void handleGenerateKeepsakeDraft()}
+                        onDismiss={() => setKeepsakeDraftPreview(null)}
+                      />
+                    )}
                   </div>
 
                   {/* 36 Collectible Themes Gallery */}
                   <div className="ui-card" style={{ padding: 12, display: "flex", flexDirection: "column", gap: 9 }}>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                       <strong style={{ fontSize: 13 }}>
-                        典藏皮肤库 ({BRIEFING_STYLES.length} 款 · 当前：{BRIEFING_STYLES.find((s) => s.id === styleId)?.label})
+                        样式库 ({BRIEFING_STYLES.length} 款 · 当前：{BRIEFING_STYLES.find((s) => s.id === styleId)?.label})
                       </strong>
                       <button type="button" className="btn-ghost" style={{ fontSize: 11.5, color: "var(--c-primary)" }} onClick={handlePickRandomTheme}>
-                        <Dices size={13} /> 随机换肤
+                        <Dices size={13} /> 切换样式
                       </button>
                     </div>
 
@@ -1334,10 +1639,10 @@ export const ReportsView: React.FC<Props> = ({
                     下载 HTML
                   </button>
                   <button type="button" className="btn-secondary" style={{ fontSize: 12 }} onClick={() => void handleExportSnapshotPng()} disabled={exportingSnapshot || !activeBriefPayload}>
-                    <ImageIcon size={13} /> 导出高清 PNG
+                    <ImageIcon size={13} /> 导出 PNG
                   </button>
                   <button type="button" className="btn-primary" style={{ fontSize: 12 }} onClick={() => void handleExportSnapshotPdf()} disabled={exportingSnapshot || !activeBriefPayload}>
-                    <FileDown size={13} /> {exportingSnapshot ? "渲染中…" : "导出典藏真 PDF"}
+                    <FileDown size={13} /> {exportingSnapshot ? "渲染中…" : "导出 PDF"}
                   </button>
                 </div>
               </div>
@@ -1375,14 +1680,14 @@ export const ReportsView: React.FC<Props> = ({
               )}
 
               <div style={{ maxHeight: "74vh", overflowY: "auto", padding: 14, borderRadius: 10, background: "var(--c-bg-subtle)" }}>
-                {activeBriefPayload ? (
+                {effectiveBriefPayload ? (
                   <BriefingSheet
                     sheetRef={sheetRef}
-                    payload={activeBriefPayload}
+                    payload={effectiveBriefPayload}
                     styleId={styleId}
                     matters={matters}
                     polishedNarrative={polishedNarrative}
-                    hiddenBlocks={keepsakeHiddenBlocks}
+                    hiddenBlocks={effectiveKeepsakeHiddenBlocks}
                     customBlocks={keepsakeCustomBlocks}
                   />
                 ) : (

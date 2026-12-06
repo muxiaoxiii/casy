@@ -528,10 +528,10 @@ export const CaseIntakeModal: React.FC<Props> = ({
             </div>
             <div>
               <div className="font-serif-sc" style={{ fontSize: 17, fontWeight: 700, color: "var(--c-text-heading)" }}>
-                一屏智能立案 · 四轨程序建档
+                新建案件
               </div>
               <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)" }}>
-                丢入受理通知/起诉状/裁决书或扫描件截图，秒级识别四轨程序、法定期限起步节点与同专利并行关联
+                拖入或粘贴受理通知、起诉状等文本，自动识别程序类型、法定期限与关联案件
               </div>
             </div>
           </div>
@@ -683,8 +683,8 @@ export const CaseIntakeModal: React.FC<Props> = ({
               <span style={{ fontSize: 12, fontWeight: 600, display: "flex", alignItems: "center", gap: 6 }}>
                 <UploadCloud size={14} style={{ color: "var(--c-primary)" }} />
                 {dragOverZone
-                  ? "松开鼠标即可导入并自动提取立案要素…"
-                  : "拖入或粘贴官文/短信/来函原文，或选取 PDF / 扫描图片 / Word："}
+                  ? "松开鼠标导入并提取案件要素"
+                  : "拖入或粘贴文书原文，或选择文件："}
               </span>
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                 <button type="button" className="btn-secondary" style={{ fontSize: 12 }} onClick={() => void handlePickFiles()}>
@@ -697,7 +697,7 @@ export const CaseIntakeModal: React.FC<Props> = ({
                   disabled={parsing}
                   onClick={() => void handleRunParse(false)}
                 >
-                  <Zap size={13} /> {parsing ? "解析中…" : "规则秒级解析"}
+                  <Zap size={13} /> {parsing ? "解析中…" : "本地规则解析"}
                 </button>
                 <button
                   type="button"
@@ -706,7 +706,7 @@ export const CaseIntakeModal: React.FC<Props> = ({
                   disabled={parsing}
                   onClick={() => void handleRunParse(true)}
                 >
-                  <Sparkles size={13} /> AI 深度补全
+                  <Sparkles size={13} /> AI 辅助补全
                 </button>
               </div>
             </div>

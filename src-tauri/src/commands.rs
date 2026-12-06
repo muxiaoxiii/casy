@@ -5,9 +5,10 @@ use crate::config::{self, AiConfigStatus, AiTestResult, AppConfig, PublicConfigS
 use crate::db;
 use crate::deadlines::{self, CalendarDayMark, DeadlineResult, StatutoryRuleMeta};
 use crate::dossier::{
-    self, BatchUpdateDossierInput, DossierCollectionSummary, DossierEntry, DossierInspectResult,
-    DossierPageResult, DossierQueryRequest, DossierRoot, DossierSavedView, DossierSummary,
-    EvidenceCollectionItem, UpdateCollectionItemInput, UpdateDossierInput,
+    self, BatchUpdateDossierInput, DossierCollectionSummary, DossierEntry,
+    DossierEvidenceAiInput, DossierEvidenceAiPreview, DossierInspectResult, DossierPageResult,
+    DossierQueryRequest, DossierRoot, DossierSavedView, DossierSummary, EvidenceCollectionItem,
+    UpdateCollectionItemInput, UpdateDossierInput,
 };
 use crate::feishu::{self, FeishuConfigStatus, FeishuSyncResult, SaveFeishuConfigInput};
 use crate::models::*;
@@ -17,9 +18,10 @@ use crate::organizer::{
     SyncExecuteResult, SyncPreviewResult, UpsertOrganizerRuleInput, UpsertSyncTargetInput,
 };
 use crate::pocket::{
-    self, EventAiDraftInput, EventAiDraftPreview, PocketAnalyzeResult, PocketCommitItem,
-    PocketCommitResult, PocketOperationRecord, PocketRuleConfig, PocketUndoResult,
-    QuickQueryAnswer, UniversalInputPreview, UniversalSubmitInput, UniversalSubmitResult,
+    self, EventAiDraftInput, EventAiDraftPreview, JournalDraftAiInput, JournalDraftAiPreview,
+    PocketAnalyzeResult, PocketCommitItem, PocketCommitResult, PocketOperationRecord,
+    PocketRuleConfig, PocketUndoResult, QuickQueryAnswer, StageSummaryAiInput,
+    StageSummaryAiPreview, UniversalInputPreview, UniversalSubmitInput, UniversalSubmitResult,
 };
 use crate::procedures::{
     self, CaseIntakeDraft, CreateCaseIntakeResult, MatterProcedureBundle, MatterProfile,
@@ -332,6 +334,28 @@ pub async fn enrich_event_draft_ai(
 ) -> Result<EventAiDraftPreview, String> {
     let cfg = state.config_snapshot();
     pocket::enrich_event_draft_ai(cfg, input)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn enrich_stage_summary_ai(
+    state: State<'_, AppState>,
+    input: StageSummaryAiInput,
+) -> Result<StageSummaryAiPreview, String> {
+    let cfg = state.config_snapshot();
+    pocket::enrich_stage_summary_ai(cfg, input)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn enrich_journal_draft_ai(
+    state: State<'_, AppState>,
+    input: JournalDraftAiInput,
+) -> Result<JournalDraftAiPreview, String> {
+    let cfg = state.config_snapshot();
+    pocket::enrich_journal_draft_ai(cfg, input)
         .await
         .map_err(err_str)
 }
@@ -2036,6 +2060,17 @@ pub fn dossier_export_evidence_docx(
         format: "docx".into(),
         bytes,
     })
+}
+
+#[tauri::command]
+pub async fn dossier_enrich_evidence_ai(
+    state: State<'_, AppState>,
+    input: DossierEvidenceAiInput,
+) -> Result<DossierEvidenceAiPreview, String> {
+    let cfg = state.config_snapshot();
+    dossier::enrich_evidence_ai(cfg, input)
+        .await
+        .map_err(err_str)
 }
 
 // ─── WebDAV Cross-Device Sync & Cloud Dossier Follower ───

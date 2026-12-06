@@ -1,7 +1,6 @@
 import React, { useMemo, useState } from "react";
 import {
   ArrowUpRight,
-  Check,
   Edit3,
   FileDown,
   FolderOpen,
@@ -10,22 +9,25 @@ import {
   Sparkles,
   Star,
   Trash2,
-  Wand2,
   X,
 } from "lucide-react";
+import { AiPreviewFillCard } from "../../components/AiPreviewFillCard";
 import { CustomSelect } from "../../components/ui/Primitives";
+import { buildFallbackEventDraftPreview } from "../../lib/aiPreviewFallback";
 import { api, localTodayYmd } from "../../lib/ipc";
-import { isImeComposing } from "../../lib/keyboard";
+import { isImeComposing, useOverlayEscape } from "../../lib/keyboard";
 import type { EventAiDraftPreview, NodeItem, ProcessEvent } from "../../lib/types";
 
 interface Props {
   matterCode: string;
+  matterTitle?: string;
   events: ProcessEvent[];
   matterNodes?: NodeItem[];
   onRefreshDetail: () => Promise<void> | void;
   onMutated: () => void;
   onInspectNode: (nodeCode: string) => void;
   onEditEvent?: (ev: ProcessEvent) => void;
+  onPromoteEventToNode?: (ev: ProcessEvent, dueDate?: string, nodeKind?: string) => Promise<NodeItem | void>;
   onTriggerSeal: (title: string, subtitle?: string, tone?: "oxblood" | "gold") => void;
 }
 
@@ -34,12 +36,14 @@ const PROMOTE_KINDS = ["内部任务", "法定期限", "开庭/口审", "待客�
 
 export const CaseEventsTimeline: React.FC<Props> = ({
   matterCode,
+  matterTitle,
   events,
   matterNodes = [],
   onRefreshDetail,
   onMutated,
   onInspectNode,
   onEditEvent,
+  onPromoteEventToNode,
   onTriggerSeal,
 }) => {
   const [catFilter, setCatFilter] = useState<string>("全部");
@@ -62,6 +66,8 @@ export const CaseEventsTimeline: React.FC<Props> = ({
   const [promoteDue, setPromoteDue] = useState<string>(() => localTodayYmd());
   const [promoteKind, setPromoteKind] = useState<string>("内部任务");
   const [promoting, setPromoting] = useState(false);
+
+  useOverlayEscape(promoteId !== null, () => setPromoteId(null));
 
   const [exporting, setExporting] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null);
@@ -105,9 +111,9 @@ export const CaseEventsTimeline: React.FC<Props> = ({
       setShowDetailInput(false);
       await onRefreshDetail();
       onMutated();
-      onTriggerSeal("办案过程日志已记入", newCat, "gold");
+      onTriggerSeal("案件进展记录已保存", newCat, "gold");
     } catch (err) {
-      onTriggerSeal("日志记入失败", String(err), "oxblood");
+      onTriggerSeal("保存进展记录失败", String(err), "oxblood");
     } finally {
       setSubmitting(false);
     }
@@ -116,7 +122,7 @@ export const CaseEventsTimeline: React.FC<Props> = ({
   const handleAiPreview = async () => {
     const seed = [newTitle.trim(), newDetail.trim()].filter(Boolean).join("\n");
     if (!seed || aiPreviewLoading) {
-      onTriggerSeal("请先输入简短经过", "写出发生了什么后即可 AI 补充预览", "oxblood");
+      onTriggerSeal("请先输入简短经过", "填写进展摘要后可生成整理预览", "oxblood");
       return;
     }
     setAiPreviewLoading(true);
@@ -127,8 +133,14 @@ export const CaseEventsTimeline: React.FC<Props> = ({
         eventDate: newDate || undefined,
       });
       setAiPreview(pv);
-    } catch (err) {
-      onTriggerSeal("AI 补充预览失败", String(err), "oxblood");
+    } catch {
+      const fallback = buildFallbackEventDraftPreview({
+        matterCode,
+        matterTitle,
+        rawText: seed,
+        eventDate: newDate || undefined,
+      });
+      setAiPreview(fallback);
     } finally {
       setAiPreviewLoading(false);
     }
@@ -142,33 +154,7 @@ export const CaseEventsTimeline: React.FC<Props> = ({
     setNewDetail(aiPreview.detail);
     setNewImportance(aiPreview.importance === "key" ? "key" : "normal");
     setShowDetailInput(true);
-  };
-
-  const handleCommitAiPreview = async () => {
-    if (!aiPreview || submitting) return;
-    setSubmitting(true);
-    try {
-      await api.createEvent({
-        matterCode,
-        category: aiPreview.category,
-        title: aiPreview.title,
-        detail: aiPreview.detail || undefined,
-        eventDate: aiPreview.eventDate || localTodayYmd(),
-        importance: aiPreview.importance === "key" ? "key" : "normal",
-      });
-      setNewTitle("");
-      setNewDetail("");
-      setNewImportance("normal");
-      setAiPreview(null);
-      setShowDetailInput(false);
-      await onRefreshDetail();
-      onMutated();
-      onTriggerSeal("AI 润色事件已直接记入", `${aiPreview.category} · ${aiPreview.title}`, "gold");
-    } catch (err) {
-      onTriggerSeal("事件记入失败", String(err), "oxblood");
-    } finally {
-      setSubmitting(false);
-    }
+    setAiPreview(null);
   };
 
   const handleToggleKey = async (ev: ProcessEvent) => {
@@ -186,14 +172,18 @@ export const CaseEventsTimeline: React.FC<Props> = ({
     if (promoting) return;
     setPromoting(true);
     try {
-      const node = await api.promoteEventToNode(ev.id, promoteDue || undefined, promoteKind);
+      const node = onPromoteEventToNode
+        ? await onPromoteEventToNode(ev, promoteDue || undefined, promoteKind)
+        : await api.promoteEventToNode(ev.id, promoteDue || undefined, promoteKind);
       setPromoteId(null);
       await onRefreshDetail();
       onMutated();
-      onTriggerSeal("已升格为正式排期节点", `${node.nodeCode} · ${node.title}`, "gold");
-      onInspectNode(node.nodeCode);
+      if (node) {
+        onTriggerSeal("已转为正式排期节点", `${node.nodeCode} · ${node.title}`, "gold");
+        onInspectNode(node.nodeCode);
+      }
     } catch (err) {
-      onTriggerSeal("升格节点失败", String(err), "oxblood");
+      onTriggerSeal("转为正式节点失败", String(err), "oxblood");
     } finally {
       setPromoting(false);
     }
@@ -205,21 +195,21 @@ export const CaseEventsTimeline: React.FC<Props> = ({
       setConfirmDeleteId(null);
       await onRefreshDetail();
       onMutated();
-      onTriggerSeal("日志已删除", ev.title, "oxblood");
+      onTriggerSeal("进展记录已删除", ev.title, "oxblood");
     } catch (err) {
-      onTriggerSeal("删除日志失败", String(err), "oxblood");
+      onTriggerSeal("删除记录失败", String(err), "oxblood");
     }
   };
 
-  const handleExportChronicle = async () => {
+  const handleExportRecords = async () => {
     if (exporting) return;
     setExporting(true);
     try {
       const res = await api.exportMatterChronicle(matterCode);
-      onTriggerSeal("单案全流程编年史已导出", res.path, "gold");
+      onTriggerSeal("案件进展记录已导出", res.path, "gold");
       await api.openLocalPath(res.path, false);
     } catch (err) {
-      onTriggerSeal("编年史导出失败", String(err), "oxblood");
+      onTriggerSeal("导出进展记录失败", String(err), "oxblood");
     } finally {
       setExporting(false);
     }
@@ -230,17 +220,17 @@ export const CaseEventsTimeline: React.FC<Props> = ({
       {/* Header Row */}
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         <div style={{ fontSize: 12.5, fontWeight: 700, display: "flex", alignItems: "center", gap: 6 }}>
-          <span>办案沟通与过程编年史（共 {events.length} 条 · 与硬排期降噪隔离）</span>
+          <span>案件进展记录（{events.length} 条）</span>
         </div>
         <button
           type="button"
           className="btn-secondary"
           style={{ fontSize: 11.5, padding: "4px 9px" }}
           disabled={exporting}
-          onClick={() => void handleExportChronicle()}
-          title="导出本案完整节点 + 过程纪要 + 干系人编年史 HTML"
+          onClick={() => void handleExportRecords()}
+          title="导出本案进展记录 HTML"
         >
-          <FileDown size={12} /> {exporting ? "导出中..." : "📜 导出本案编年史"}
+          <FileDown size={12} /> {exporting ? "导出中..." : "导出进展记录"}
         </button>
       </div>
 
@@ -265,14 +255,11 @@ export const CaseEventsTimeline: React.FC<Props> = ({
           <input
             className="input-token"
             style={{ flex: "1 1 200px", fontSize: 12.5 }}
-            placeholder="记一条法官/审查员电话、递交回执或客户微信沟通纪要…"
+            placeholder="记录沟通经过、送达回执或进展摘要…"
             value={newTitle}
             onChange={(e) => setNewTitle(e.target.value)}
             onKeyDown={(e) => {
-              if (isImeComposing(e)) {
-                e.preventDefault();
-                return;
-              }
+              if (isImeComposing(e)) return;
             }}
           />
           <button
@@ -281,9 +268,9 @@ export const CaseEventsTimeline: React.FC<Props> = ({
             style={{ fontSize: 11.5, padding: "4px 8px", color: "var(--c-primary)" }}
             disabled={aiPreviewLoading || (!newTitle.trim() && !newDetail.trim())}
             onClick={() => void handleAiPreview()}
-            title="根据当前输入的简述调用 AI 补充细节并生成预览"
+            title="整理当前内容并生成预览"
           >
-            <Sparkles size={12} /> {aiPreviewLoading ? "生成中…" : "AI 补充预览"}
+            <Sparkles size={12} /> {aiPreviewLoading ? "生成中…" : "AI 整理预览"}
           </button>
           <button
             type="button"
@@ -294,56 +281,28 @@ export const CaseEventsTimeline: React.FC<Props> = ({
             {showDetailInput ? "收起详情" : "+ 详述"}
           </button>
           <button type="submit" className="btn-primary" style={{ fontSize: 12, padding: "5px 10px" }} disabled={submitting || !newTitle.trim()}>
-            <Plus size={12} /> 记日志
+            <Plus size={12} /> 记录进展
           </button>
         </div>
         {aiPreview && (
-          <div className="event-ai-preview-card">
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <span className="dl-chip" style={{ fontSize: 10.5 }}>
-                  {aiPreview.aiUsed ? "✨ AI 补充预览" : "⚡ 规则结构化预览"}
-                </span>
-                <span className="dl-chip" style={{ fontSize: 10.5 }}>{aiPreview.category}</span>
-                <span className="font-mono-code" style={{ fontSize: 11, fontWeight: 700, color: "var(--c-primary)" }}>
-                  {aiPreview.eventDate}
-                </span>
-              </div>
-              <div style={{ display: "flex", gap: 6 }}>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  style={{ fontSize: 11, padding: "3px 8px" }}
-                  onClick={handleApplyAiPreview}
-                >
-                  <Wand2 size={11} /> 填入表单
-                </button>
-                <button
-                  type="button"
-                  className="btn-primary"
-                  style={{ fontSize: 11, padding: "3px 8px" }}
-                  disabled={submitting}
-                  onClick={() => void handleCommitAiPreview()}
-                >
-                  <Check size={11} /> 直接记入
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost"
-                  style={{ fontSize: 11, padding: "2px 5px" }}
-                  onClick={() => setAiPreview(null)}
-                >
-                  <X size={11} />
-                </button>
-              </div>
-            </div>
-            <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--c-text-heading)" }}>
-              {aiPreview.title}
-            </div>
-            <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)", whiteSpace: "pre-wrap", lineHeight: 1.45 }}>
-              {aiPreview.detail}
-            </div>
-          </div>
+          <AiPreviewFillCard
+            title="进展记录整理预览"
+            aiUsed={aiPreview.aiUsed}
+            chips={[
+              { label: aiPreview.category },
+              { label: aiPreview.eventDate, tone: "accent" },
+            ]}
+            beforeText={newTitle.trim() || undefined}
+            afterText={aiPreview.title}
+            beforeLabel="原输入"
+            afterLabel="建议标题"
+            summaryText={aiPreview.detail || undefined}
+            adoptLabel="采纳填入"
+            loading={aiPreviewLoading}
+            onAdopt={handleApplyAiPreview}
+            onRegenerate={() => void handleAiPreview()}
+            onDismiss={() => setAiPreview(null)}
+          />
         )}
         {showDetailInput && (
           <textarea
@@ -500,7 +459,7 @@ export const CaseEventsTimeline: React.FC<Props> = ({
                         type="button"
                         className="btn-ghost"
                         style={{ padding: "3px 6px", fontSize: 11, color: "var(--c-primary)" }}
-                        title="升格为正式排期节点（纳入日历与倒计时）"
+                        title="转为正式排期节点"
                         onClick={() => {
                           if (isPromotingThis) {
                             setPromoteId(null);
@@ -511,7 +470,7 @@ export const CaseEventsTimeline: React.FC<Props> = ({
                           }
                         }}
                       >
-                        <ArrowUpRight size={12} /> 升格
+                        <ArrowUpRight size={12} /> 转为正式节点
                       </button>
                     )}
                     {confirmDeleteId === ev.id ? (
@@ -562,7 +521,7 @@ export const CaseEventsTimeline: React.FC<Props> = ({
                     }}
                   >
                     <span style={{ fontSize: 11.5, fontWeight: 700, color: "var(--c-primary)" }}>
-                      升格为排期节点：
+                      转为正式节点：
                     </span>
                     <input
                       type="date"

@@ -97,7 +97,7 @@ export const WaxSealToast: React.FC<{
               onDismiss();
             }}
           >
-            <RotateCcw size={11} /> {toast.undoLabel || "撤销办结"}
+            <RotateCcw size={11} /> {toast.undoLabel || "撤销完成"}
           </button>
         )}
       </div>

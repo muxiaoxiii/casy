@@ -398,7 +398,7 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
           <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
             <Inbox size={18} style={{ color: "var(--c-primary)" }} />
             <div>
-              <strong style={{ fontSize: 15.5 }}>Casy 万能大口袋</strong>
+              <strong style={{ fontSize: 15.5 }}>Casy 大口袋</strong>
               <span
                 style={{
                   fontSize: 11.5,
@@ -406,7 +406,7 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
                   marginLeft: 10,
                 }}
               >
-                全库线索检索消歧 · 单入口收纳文件 / 待办 / 排期 / 动态 / 12368送达
+                全局检索与归档 · 收纳文件 / 待办 / 排期 / 过程记录 / 12368
               </span>
             </div>
           </div>
@@ -414,7 +414,7 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
           <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
             {dadaduckRunningCount > 0 && (
               <span className="dl-chip dl-chip--r4" style={{ fontSize: 11 }}>
-                <Send size={11} /> 小达鸭后台取件中 ({dadaduckRunningCount})
+                <Send size={11} /> 12368 取件中 ({dadaduckRunningCount})
               </span>
             )}
             <button
@@ -446,9 +446,9 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
                   style={{ fontSize: 12 }}
                   disabled={aiAnalyzing || analyzing}
                   onClick={() => void runAnalyze(paths, false, noteText)}
-                  title="结合上方线索备注重新解析 7 要素与案件匹配（会刷新建议值）"
+                  title="结合备注重新检索案件与要素"
                 >
-                  <RefreshCw size={12} className={analyzing ? "icon-spin" : undefined} /> 结合备注重检索
+                  <RefreshCw size={12} className={analyzing ? "icon-spin" : undefined} /> 结合备注再匹配
                 </button>
                 <button
                   type="button"
@@ -456,9 +456,9 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
                   style={{ fontSize: 12 }}
                   disabled={aiAnalyzing || analyzing}
                   onClick={() => void runAnalyze(paths, true, noteText)}
-                  title="AI 抽取多维检索线索 + 针对全库候选进行二轮消歧"
+                  title="AI 提取线索并在全库候选中检索匹配"
                 >
-                  <Sparkles size={13} /> {aiAnalyzing ? "二轮消歧中…" : "AI 深度检索填槽"}
+                  <Sparkles size={13} /> {aiAnalyzing ? "检索匹配中…" : "AI 检索匹配"}
                 </button>
               </>
             )}
@@ -749,22 +749,22 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
                         title={`${hint.matchReason} · 绝限 ${hint.dueDate || "待定"}`}
                         onClick={async () => {
                           try {
-                            await api.completeNodes([hint.nodeCode], "大口袋归档文书联动办结");
+                            await api.completeNodes([hint.nodeCode], "归档文书联动完成");
                             setDoneHintCodes((p) => ({ ...p, [hint.nodeCode]: true }));
                             onMutated();
                             await onRefreshWorkbench();
                             onTriggerSeal(
-                              `已顺手办结 ${hint.nodeCode}`,
+                              `已标记完成 ${hint.nodeCode}`,
                               `${hint.matterCode} · ${hint.title}`,
                               "gold"
                             );
                           } catch (err) {
                             setError(String(err));
-                            onTriggerSeal("顺手办结失败", String(err), "oxblood");
+                            onTriggerSeal("标记完成失败", String(err), "oxblood");
                           }
                         }}
                       >
-                        <Check size={12} /> {checked ? `已办结 ${hint.nodeCode}` : `✓ 顺手办结 ${hint.nodeCode} ${hint.title.slice(0, 14)}`}
+                        <Check size={12} /> {checked ? `已完成 ${hint.nodeCode}` : `标记完成 ${hint.nodeCode} ${hint.title.slice(0, 14)}`}
                       </button>
                     );
                   })}
@@ -776,7 +776,7 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
           {/* Staged Files Two-Round Retrieval Cards */}
           {analyzing && items.length === 0 ? (
             <div style={{ padding: 20, textAlign: "center", color: "var(--c-text-secondary)", fontSize: 13 }}>
-              正在提取线索并在全库案件进展、沟通动态与节点中二次检索…
+              正在提取文书线索并检索关联案件…
             </div>
           ) : (
             items.length > 0 && (
@@ -890,7 +890,7 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
                           ? "需点选候选确认"
                           : "暂未直接匹配"}
                       </span>
-                      {it.aiUsed && <span className="dl-chip dl-chip--r3">AI 深度消歧</span>}
+                      {it.aiUsed && <span className="dl-chip dl-chip--r3">AI 匹配</span>}
                       {it.matchedPlaybookName && (
                         <span className="dl-chip dl-chip--r2">
                           联动：{it.matchedPlaybookName.slice(0, 18)} ({it.recommendedNodesCount} 节点)
@@ -905,7 +905,7 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
                           options={[
                             { value: "copy", label: "复制归档（保留原件）" },
                             { value: "move", label: "移动整理" },
-                            { value: "index_only", label: "原地零拷贝登记" },
+                            { value: "index_only", label: "仅登记索引" },
                           ]}
                         />
                         <button
@@ -1092,7 +1092,7 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
                 <span>归档后自动记入案件过程事件（支持随批次撤回）</span>
               </label>
               <span style={{ fontSize: 11.5, color: "var(--c-text-secondary)" }}>
-                防覆盖后缀 · 不伪造日期
+                安全命名（不覆盖原文件）· 不自动编造日期
               </span>
             </div>
             <div style={{ display: "flex", gap: 8 }}>

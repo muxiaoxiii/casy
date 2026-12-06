@@ -350,6 +350,55 @@ export interface EventAiDraftPreview {
   suggestedDueDate?: string | null;
 }
 
+export interface DossierEvidenceAiInput {
+  entryId?: number | null;
+  filePath: string;
+  matterCode?: string;
+  existingName?: string;
+  hint?: string;
+}
+
+export interface DossierEvidenceAiPreview {
+  evidenceContent: string;
+  proofPurpose: string;
+  sourceLabel: string;
+  stageFolder: string;
+  partyRole: string;
+  abstractText: string;
+  aiUsed: boolean;
+}
+
+export interface StageSummaryAiInput {
+  matterCode: string;
+  shortNote?: string;
+  currentStage?: string;
+}
+
+export interface StageSummaryAiPreview {
+  currentStage: string;
+  stageSummary: string;
+  suggestedNextStep?: string | null;
+  referencedCount: number;
+  aiUsed: boolean;
+}
+
+export interface JournalDraftAiInput {
+  kind: "morning" | "evening" | "weekly" | string;
+  date: string;
+  completedTitles: string[];
+  eventTitles: string[];
+  pendingTitles: string[];
+  shortNote?: string;
+}
+
+export interface JournalDraftAiPreview {
+  title: string;
+  draftMarkdown: string;
+  highlights: string[];
+  nextFocus: string[];
+  aiUsed: boolean;
+}
+
 export interface MatterFile {
   id: number;
   matterId: number;
