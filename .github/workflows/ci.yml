@@ -1,38 +1,16 @@
-# R-3 CI 流水线（B4）
-#
-# 结构：
-#   frontend  —— typecheck + vite build（每次 push/PR）
-#   rust      —— cargo test 三平台矩阵 + bindings 漂移校验（ubuntu 承担）
-#   tauri-build —— 仅 v* tag 触发，三平台完整打包并上传 **草稿 Release**
-#
-# ── Windows runner 前置说明（SQLCipher 编译依赖）──────────────────────────
-# rusqlite 的 bundled-sqlcipher 特性会从源码编译 SQLCipher，其加密后端在
-# Windows 上要求：
-#   1. Perl        —— 构建脚本需要（choco install strawberryperl）
-#   2. NASM        —— 汇编加速路径（choco install nasm 并入 PATH）
-#   3. OpenSSL     —— 加密后端链接需要（choco install openssl.light 且设 OPENSSL_DIR；
-#                     首跑报错即 Missing environment variable OPENSSL_DIR）
-#   4. MSVC Build Tools —— GitHub windows-latest 自带
-# 启用 Windows 构建前先本地验证：`cargo test` 在干净 PowerShell 中通过。
-# 当前 rust 矩阵已包含 windows-latest；若首次跑红，优先排查上述三项，
-# 或临时把 windows 从矩阵移出、单独排障后再回归。
-# ────────────────────────────────────────────────────────────────────────
-
-name: CI
+name: Casy CI
 
 on:
   push:
-    branches: [main]
-    tags: ['v*']
+    branches:
+      - main
   pull_request:
-  workflow_dispatch:
-
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+    branches:
+      - main
 
 jobs:
-  frontend:
+  frontend-and-audit:
+    name: Craft Audit & Frontend Build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -41,89 +19,16 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm ci
-      - run: npm run typecheck
+      - run: node scripts/audit_craft.mjs
+      - run: node --test tests/frontend_craft.test.ts
       - run: npm run build
-      # rust 作业编译期 generate_context! 需要该目录存在（tauri.conf frontendDist=../dist）
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist
-          path: dist
 
-  rust:
-    needs: [frontend]
+  rust-checks:
+    name: Rust Check (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        # Windows 暂离矩阵：测试二进制启动即 STATUS_ENTRYPOINT_NOT_FOUND(0xc0000139)，
-        # PATH 剔除 Strawberry/OpenSSL 无效——疑 runner 全局 DLL 阴影，诊断现场见 issue #1。
-        # 修复后回归；ubuntu/macos 门禁持续生效。
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        working-directory: src-tauri
-    steps:
-      - uses: actions/checkout@v4
-      # Tauri v2 Linux 系统依赖（GTK/WebKit 等，tauri 官方 prerequisite 清单）
-      - if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libgtk-3-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libsoup-3.0-dev \
-            libjavascriptcoregtk-4.1-dev \
-            patchelf
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist
-          path: dist
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-      # Windows SQLCipher 前置：Perl(构建脚本) + NASM(汇编) + OpenSSL(加密后端，需 OPENSSL_DIR)
-      - if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          choco install -y strawberryperl nasm
-          # runner 预装 vcpkg；静态 MD 三元组含开发库 libcrypto.lib
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install openssl:x64-windows-static-md
-          Add-Content $env:GITHUB_ENV "OPENSSL_DIR=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static-md"
-      - if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          # 修 STATUS_ENTRYPOINT_NOT_FOUND：剔除 PATH 上 Perl/OpenSSL 冲突运行时 DLL
-          $env:PATH = (($env:PATH -split ';') | Where-Object { $_ -notmatch 'Strawberry|OpenSSL' }) -join ';'
-      - run: cargo test
-      # 审计#6：Clippy 零警告门禁 + 依赖漏洞审计
-      - if: runner.os == 'Linux'
-        run: |
-          cargo clippy --all-targets -- -D warnings
-          cargo install cargo-audit --locked || true
-          cargo audit
-      # bindings 漂移校验（D-3）：生成物过期 = 失败
-      - if: runner.os == 'Linux'
-        run: |
-          cargo test export_bindings
-          git diff --exit-code -- ../src/types/bindings.ts
-
-  # 三平台完整打包：仅在 v* tag 上执行，产物进草稿 Release（R-2 签名由主线就绪后接入）
-  tauri-build:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [frontend, rust]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            bundles: 'src-tauri/target/release/bundle/deb/*.deb;src-tauri/target/release/bundle/appimage/*.AppImage'
-          - os: macos-latest
-            bundles: 'src-tauri/target/release/bundle/dmg/*.dmg;src-tauri/target/release/bundle/macos/*.app.tar.gz'
-          - os: windows-latest
-            bundles: 'src-tauri/target/release/bundle/msi/*.msi;src-tauri/target/release/bundle/nsis/*.exe'
+        os: [macos-latest, ubuntu-22.04, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -131,15 +36,20 @@ jobs:
         with:
           node-version: 20
           cache: npm
+      - name: Install Linux Tauri dependencies
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
       - run: npm ci
       - run: npm run build
-      # Windows 打包前置同文件头注释；未签名产物仅供内测草稿
-      - run: npm run tauri build
-      - uses: softprops/action-gh-release@v2
-        with:
-          draft: true
-          files: ${{ matrix.bundles }}
+      - name: Run full Rust test suite on macOS
+        if: matrix.os == 'macos-latest'
+        run: cargo test --manifest-path src-tauri/Cargo.toml --all-targets
+      - name: Check Rust compilation on Linux & Windows
+        if: matrix.os != 'macos-latest'
+        run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets

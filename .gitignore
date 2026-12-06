@@ -1,48 +1,39 @@
-# Logs
-logs
-*.log
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
-lerna-debug.log*
-
-# Node
-node_modules
-dist
-dist-ssr
-*.local
-
-# Rust / Tauri
+# Dependencies & Build Outputs
+node_modules/
+dist/
 src-tauri/target/
-src-tauri/WixTools
-src-tauri/*.bak
+*.tsbuildinfo
 
-# Updater 签名私钥（绝不入库；公钥入库于 tauri.conf.json plugins.updater.pubkey）
-*.updater.key
-*.updater.key.password
-.tauri/
+# Local Python / Test Artifacts
+.venv/
+__pycache__/
+*.pyc
 
-# Editor
-.vscode/*
-!.vscode/extensions.json
-.idea
-.DS_Store
-*.suo
-*.ntvs*
-*.njsproj
-*.sln
-*.sw?
-
-# OS
+# OS & Editor
 .DS_Store
 Thumbs.db
 
-# Hermes
-.hermes/
+# Secrets & Environment
+.env
+.env.*
+*.pem
+*.key
 
-# 本地工具工作目录
-.workbuddy/
+# Local Databases, Backups & User Runtime Data
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+backups/
 
-# 外部参考仓库（嵌入 git repo，不入库）
-baoyu-design/
+# Packaged Installers & Bundles
+*.zip
+*.dmg
+*.app/
+*.exe
+*.msi
+*.deb
+*.AppImage

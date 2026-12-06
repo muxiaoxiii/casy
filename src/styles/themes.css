@@ -1,0 +1,373 @@
+/* ═══════════════════════════════════════════════════════════════════════
+ * Casy Next v0.3.0 — Six Art-Directed Material & Typography Skins
+ * No cheap flat hex swaps: each skin defines canvas light, paper/slate elevation,
+ * hairline contrast, specular inner edge, deadline channel R1–R4 contrast,
+ * and surface texture mode.
+ * ═══════════════════════════════════════════════════════════════════════ */
+
+:root {
+  --font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Noto Sans SC", sans-serif;
+  --font-serif: "Songti SC", "STSong", "Noto Serif SC", Georgia, serif;
+  --font-mono: "SF Mono", ui-monospace, Menlo, monospace;
+
+  --motion-fast: 120ms;
+  --motion-base: 190ms;
+  --motion-slow: 280ms;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+
+  --c-text-main: var(--c-text);
+  --c-surface: var(--c-bg-card);
+  --c-bg-input: var(--c-bg-card);
+
+  --radius-sm: 6px;
+  --radius-md: 9px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --c-on-solid: #ffffff;
+  --focus-ring: 0 0 0 2px color-mix(in srgb, var(--c-primary) 42%, transparent);
+}
+
+/* 1. 宣纸朱批 (Default — Warm Handmade Rice Paper + Cinnabar Vermilion Ink) */
+:root,
+html[data-theme="rice-paper"] {
+  --c-primary: #933c2e;
+  --c-primary-hover: #762d21;
+  --c-primary-light: #f4e2d8;
+  --c-primary-contrast: #fff9f0;
+  --c-on-solid: #fff9f0;
+  --c-holiday-stripe: rgba(159, 45, 39, 0.065);
+  --c-makeup-stripe: rgba(47, 104, 105, 0.055);
+
+  --c-text: #2e2820;
+  --c-text-heading: #241e16;
+  --c-text-regular: #4d4335;
+  --c-text-secondary: #70604b;
+  --c-text-placeholder: #8a7860;
+
+  --c-bg-page: #f2e8d4;
+  --c-bg-sidebar: #e8dcc4;
+  --c-bg-topbar: rgba(242, 232, 212, 0.88);
+  --c-bg-card: #fcf6e8;
+  --c-bg-elevated: #fff9ee;
+  --c-bg-subtle: #ede0c5;
+  --c-bg-hover: #e7d7b6;
+  --c-bg-selected: #ecd2c0;
+
+  --c-border: #d5c29e;
+  --c-border-light: #e2d2b4;
+  --c-border-strong: #ac9268;
+  --c-specular: inset 0 1px 0 rgba(255, 252, 244, 0.85);
+  --c-shadow-card: 0 1px 3px rgba(68, 46, 18, 0.05), 0 6px 18px rgba(68, 46, 18, 0.04);
+  --c-shadow-pop: 0 14px 36px rgba(42, 28, 12, 0.16);
+
+  /* Legal Deadline Channels (AA contrast) */
+  --c-danger: #9f2d27;
+  --c-danger-light: #fae1dc;
+  --c-warning: #875812;
+  --c-warning-light: #f6e7bd;
+  --c-waiting: #2f6869;
+  --c-waiting-light: #e0ece9;
+  --c-success: #3e6142;
+  --c-success-light: #e2edd9;
+  --c-info: #625674;
+  --c-info-light: #eae3ef;
+  --c-overlay: rgba(40, 32, 22, 0.48);
+
+  --c-heat-0: #eae0ca;
+  --c-heat-1: #dec2b0;
+  --c-heat-2: #cc9481;
+  --c-heat-3: #b06250;
+  --c-heat-4: #8d382a;
+}
+
+/* 2. 卷宗白昼 (Clean Judicial Ivory + Royal Cobalt Focus) */
+html[data-theme="judicial-light"] {
+  --c-primary: #1a4ed8;
+  --c-primary-hover: #133db0;
+  --c-primary-light: #ebf1ff;
+  --c-primary-contrast: #ffffff;
+  --c-on-solid: #ffffff;
+  --c-holiday-stripe: rgba(196, 43, 43, 0.055);
+  --c-makeup-stripe: rgba(30, 112, 131, 0.055);
+
+  --c-text: #0f172a;
+  --c-text-heading: #090f1d;
+  --c-text-regular: #334155;
+  --c-text-secondary: #5a6a80;
+  --c-text-placeholder: #7a889b;
+
+  --c-bg-page: #f4f6fa;
+  --c-bg-sidebar: #ebeff6;
+  --c-bg-topbar: rgba(244, 246, 250, 0.9);
+  --c-bg-card: #ffffff;
+  --c-bg-elevated: #ffffff;
+  --c-bg-subtle: #eef2f7;
+  --c-bg-hover: #e5ebf4;
+  --c-bg-selected: #e3ecfc;
+
+  --c-border: #dce3ee;
+  --c-border-light: #e9eef5;
+  --c-border-strong: #b6c3d6;
+  --c-specular: inset 0 1px 0 rgba(255, 255, 255, 0.95);
+  --c-shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 12px rgba(15, 23, 42, 0.03);
+  --c-shadow-pop: 0 16px 38px rgba(15, 23, 42, 0.14);
+
+  --c-danger: #c42b2b;
+  --c-danger-light: #feeceb;
+  --c-warning: #8f5c00;
+  --c-warning-light: #fef4d8;
+  --c-waiting: #1e7083;
+  --c-waiting-light: #e4f2f6;
+  --c-success: #227252;
+  --c-success-light: #e6f4ec;
+  --c-info: #535f80;
+  --c-info-light: #eceff7;
+  --c-overlay: rgba(12, 21, 38, 0.45);
+
+  --c-heat-0: #e7ecf3;
+  --c-heat-1: #c5d6fb;
+  --c-heat-2: #92b2f8;
+  --c-heat-3: #4d80ec;
+  --c-heat-4: #1a4ed8;
+}
+
+/* 3. 深夜书房 (Deep Slate Chambers + Luminous Sapphire + Amber Highlights) */
+html[data-theme="chambers-dark"] {
+  --c-primary: #82aaff;
+  --c-primary-hover: #a1c0ff;
+  --c-primary-light: #1a2a4a;
+  --c-primary-contrast: #091120;
+  --c-on-solid: #091120;
+  --c-holiday-stripe: rgba(255, 142, 142, 0.085);
+  --c-makeup-stripe: rgba(109, 199, 217, 0.075);
+
+  --c-text: #e6edf7;
+  --c-text-heading: #f5f8fd;
+  --c-text-regular: #beccdf;
+  --c-text-secondary: #8f9fb6;
+  --c-text-placeholder: #73839b;
+
+  --c-bg-page: #0a101d;
+  --c-bg-sidebar: #0e1627;
+  --c-bg-topbar: rgba(14, 22, 39, 0.9);
+  --c-bg-card: #131e33;
+  --c-bg-elevated: #192742;
+  --c-bg-subtle: #16233b;
+  --c-bg-hover: #1d2d4a;
+  --c-bg-selected: #20355b;
+
+  --c-border: #283954;
+  --c-border-light: #1e2d45;
+  --c-border-strong: #465d82;
+  --c-specular: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --c-shadow-card: 0 2px 6px rgba(0, 0, 0, 0.28), 0 8px 22px rgba(0, 0, 0, 0.18);
+  --c-shadow-pop: 0 18px 46px rgba(0, 0, 0, 0.52);
+
+  --c-danger: #ff8e8e;
+  --c-danger-light: #3b2029;
+  --c-warning: #f2c36b;
+  --c-warning-light: #342917;
+  --c-waiting: #6dc7d9;
+  --c-waiting-light: #16313d;
+  --c-success: #79d4aa;
+  --c-success-light: #15352a;
+  --c-info: #a0b4d2;
+  --c-info-light: #1e2c44;
+  --c-overlay: rgba(4, 7, 15, 0.72);
+
+  --c-heat-0: #1a253b;
+  --c-heat-1: #233c66;
+  --c-heat-2: #2f5596;
+  --c-heat-3: #4e7ee0;
+  --c-heat-4: #82aaff;
+}
+
+/* 4. 青瓷宋韵 (Song Celadon Porcelain + Deep Pine Green) */
+html[data-theme="celadon"] {
+  --c-primary: #2e6051;
+  --c-primary-hover: #21493d;
+  --c-primary-light: #e4eeea;
+  --c-primary-contrast: #f8fbf9;
+  --c-on-solid: #f8fbf9;
+  --c-holiday-stripe: rgba(180, 57, 52, 0.06);
+  --c-makeup-stripe: rgba(47, 108, 122, 0.055);
+
+  --c-text: #1c2924;
+  --c-text-heading: #131f1a;
+  --c-text-regular: #384942;
+  --c-text-secondary: #5d6f67;
+  --c-text-placeholder: #7a8a83;
+
+  --c-bg-page: #edf2ee;
+  --c-bg-sidebar: #e2eae4;
+  --c-bg-topbar: rgba(237, 242, 238, 0.9);
+  --c-bg-card: #f9fbf9;
+  --c-bg-elevated: #ffffff;
+  --c-bg-subtle: #e5ede7;
+  --c-bg-hover: #dbe6de;
+  --c-bg-selected: #d5e5dc;
+
+  --c-border: #cad6cd;
+  --c-border-light: #dae4dc;
+  --c-border-strong: #9bb0a2;
+  --c-specular: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --c-shadow-card: 0 1px 3px rgba(24, 46, 36, 0.04), 0 6px 16px rgba(24, 46, 36, 0.03);
+  --c-shadow-pop: 0 16px 36px rgba(18, 36, 28, 0.14);
+
+  --c-danger: #b43934;
+  --c-danger-light: #fbe5e3;
+  --c-warning: #8b601b;
+  --c-warning-light: #f8ebc8;
+  --c-waiting: #2f6c7a;
+  --c-waiting-light: #dfeef1;
+  --c-success: #2f684c;
+  --c-success-light: #dfefe6;
+  --c-info: #53676e;
+  --c-info-light: #e5ecef;
+  --c-overlay: rgba(20, 32, 27, 0.45);
+
+  --c-heat-0: #dfe7e1;
+  --c-heat-1: #bad4c6;
+  --c-heat-2: #85b39d;
+  --c-heat-3: #4f8c73;
+  --c-heat-4: #2e6051;
+}
+
+/* 5. 暖砂羊皮 (Warm Vellum Sand + Terracotta Espresso) */
+html[data-theme="vellum-sand"] {
+  --c-primary: #7d4a2d;
+  --c-primary-hover: #60361f;
+  --c-primary-light: #f3e7de;
+  --c-primary-contrast: #fffaf5;
+  --c-on-solid: #fffaf5;
+  --c-holiday-stripe: rgba(173, 52, 45, 0.06);
+  --c-makeup-stripe: rgba(54, 106, 115, 0.055);
+
+  --c-text: #27211b;
+  --c-text-heading: #1e1812;
+  --c-text-regular: #493f35;
+  --c-text-secondary: #6e6256;
+  --c-text-placeholder: #8a7e71;
+
+  --c-bg-page: #f8f4ec;
+  --c-bg-sidebar: #efe9dc;
+  --c-bg-topbar: rgba(248, 244, 236, 0.9);
+  --c-bg-card: #fffdf8;
+  --c-bg-elevated: #ffffff;
+  --c-bg-subtle: #f1ece0;
+  --c-bg-hover: #eae2d2;
+  --c-bg-selected: #eddccd;
+
+  --c-border: #dfd6c6;
+  --c-border-light: #ebe4d7;
+  --c-border-strong: #b9ab94;
+  --c-specular: inset 0 1px 0 rgba(255, 255, 255, 0.92);
+  --c-shadow-card: 0 1px 3px rgba(48, 36, 20, 0.04), 0 6px 16px rgba(48, 36, 20, 0.03);
+  --c-shadow-pop: 0 16px 36px rgba(40, 28, 16, 0.14);
+
+  --c-danger: #ad342d;
+  --c-danger-light: #fbe3e0;
+  --c-warning: #8d5c16;
+  --c-warning-light: #f7ead0;
+  --c-waiting: #366a73;
+  --c-waiting-light: #e2eff1;
+  --c-success: #426846;
+  --c-success-light: #e5efe4;
+  --c-info: #686073;
+  --c-info-light: #ede9f0;
+  --c-overlay: rgba(34, 27, 20, 0.45);
+
+  --c-heat-0: #ebe4d7;
+  --c-heat-1: #dfd0bf;
+  --c-heat-2: #c9a78d;
+  --c-heat-3: #a67658;
+  --c-heat-4: #7d4a2d;
+}
+
+/* 6. 黑金合伙人 (Obsidian Ledger + Burnished Champagne Gold) */
+html[data-theme="obsidian-gold"] {
+  --c-primary: #d8ad54;
+  --c-primary-hover: #ecc676;
+  --c-primary-light: #2a2315;
+  --c-primary-contrast: #14110b;
+  --c-on-solid: #14110b;
+  --c-holiday-stripe: rgba(238, 126, 120, 0.085);
+  --c-makeup-stripe: rgba(110, 196, 207, 0.075);
+
+  --c-text: #f0ece3;
+  --c-text-heading: #faf7f0;
+  --c-text-regular: #c6bfb1;
+  --c-text-secondary: #989080;
+  --c-text-placeholder: #787164;
+
+  --c-bg-page: #11100e;
+  --c-bg-sidebar: #161411;
+  --c-bg-topbar: rgba(22, 20, 17, 0.9);
+  --c-bg-card: #1b1915;
+  --c-bg-elevated: #24211b;
+  --c-bg-subtle: #201d18;
+  --c-bg-hover: #29251e;
+  --c-bg-selected: #332c1d;
+
+  --c-border: #332e25;
+  --c-border-light: #27231c;
+  --c-border-strong: #574e3d;
+  --c-specular: inset 0 1px 0 rgba(255, 240, 200, 0.06);
+  --c-shadow-card: 0 2px 6px rgba(0, 0, 0, 0.36), 0 8px 22px rgba(0, 0, 0, 0.24);
+  --c-shadow-pop: 0 20px 48px rgba(0, 0, 0, 0.6);
+
+  --c-danger: #ee7e78;
+  --c-danger-light: #3b1e1d;
+  --c-warning: #eab754;
+  --c-warning-light: #362a13;
+  --c-waiting: #6ec4cf;
+  --c-waiting-light: #163034;
+  --c-success: #79c79b;
+  --c-success-light: #163223;
+  --c-info: #a9a2c4;
+  --c-info-light: #252236;
+  --c-overlay: rgba(5, 4, 2, 0.76);
+
+  --c-heat-0: #23201a;
+  --c-heat-1: #473c26;
+  --c-heat-2: #725e34;
+  --c-heat-3: #a68643;
+  --c-heat-4: #d8ad54;
+}
+
+/* Rice-paper subtle organic grain only applies when rice-paper skin is active */
+html[data-theme="rice-paper"] .paper-grain-surface {
+  background-image: url("/assets/rice-paper-grain.svg");
+  background-repeat: repeat;
+  background-size: 180px 180px;
+}
+
+@keyframes wax-stamp-in {
+  0% {
+    opacity: 0;
+    transform: scale(1.42) rotate(-12deg) translateY(-8px);
+  }
+  58% {
+    opacity: 1;
+    transform: scale(0.95) rotate(2deg) translateY(0);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1) rotate(0deg) translateY(0);
+  }
+}
+
+.wax-stamp-animate {
+  animation: wax-stamp-in 420ms var(--ease-spring) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    scroll-behavior: auto !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

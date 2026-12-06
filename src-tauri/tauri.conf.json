@@ -1,33 +1,38 @@
 {
-  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "$schema": "https://schema.tauri.app/config/2",
   "productName": "Casy",
-  "version": "0.1.0",
+  "version": "2.1.0",
   "identifier": "top.muxiaoxi.casy",
   "build": {
     "frontendDist": "../dist",
-    "devUrl": "http://localhost:1420",
+    "devUrl": "http://localhost:1421",
     "beforeDevCommand": "npm run dev",
     "beforeBuildCommand": "npm run build"
   },
   "app": {
     "windows": [
       {
-        "title": "Casy",
-        "width": 800,
-        "height": 600,
+        "label": "main",
+        "title": "Casy — AI 原生法律工作台",
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1024,
+        "minHeight": 680,
         "resizable": true,
         "fullscreen": false
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: http://asset.localhost; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420",
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: http://asset.localhost; font-src 'self' data:; frame-src 'self' data: blob: asset: http://asset.localhost; object-src 'self' data: blob: asset: http://asset.localhost; connect-src 'self' ipc: http://ipc.localhost asset: http://asset.localhost ws://localhost:1421",
       "devCsp": null,
       "assetProtocol": {
         "enable": true,
         "scope": [
-          "$APPDATA/**",
-          "$HOME/Documents/Casy/**",
-          "**/cases/**"
+          "$HOME/**",
+          "/Volumes/**",
+          "$TEMP/**",
+          "/tmp/**",
+          "/private/tmp/**"
         ]
       }
     }
@@ -35,24 +40,13 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "createUpdaterArtifacts": true,
+    "createUpdaterArtifacts": false,
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ],
-    "android": {
-      "debugApplicationIdSuffix": ".debug"
-    }
-  },
-  "plugins": {
-    "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEE4QTFEODI3QTBGMDY3MzIKUldReVovQ2dKOWlocUtJSzhENks0UDdjVEtCQWRkeWY5YzlFS0swQkRvKzNmbllacXBsNXhkeVQK",
-      "endpoints": [
-        "https://muxiaoxi.top/casy/updates/{{target}}/{{arch}}/{{current_version}}"
-      ]
-    }
+    ]
   }
 }
