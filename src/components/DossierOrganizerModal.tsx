@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { api } from "../lib/ipc";
 import { useOverlayEscape } from "../lib/keyboard";
+import { CustomSelect } from "./ui/Primitives";
 import type {
   DossierSyncTarget,
   FolderTidyItem,
@@ -571,27 +572,27 @@ export const DossierOrganizerModal: React.FC<Props> = ({
                       填入沙盒散乱收件夹
                     </button>
                   )}
-                  <select
-                    className="input-token"
-                    style={{ fontSize: 12 }}
+                  <CustomSelect
+                    compact
                     value={namingStyle}
-                    onChange={(e) => setNamingStyle(e.target.value as "legal_standard" | "date_first")}
-                  >
-                    <option value="legal_standard">命名风格：办案规范（案号_角色_标题_日期）</option>
-                    <option value="date_first">命名风格：日期前置（YYYY-MM-DD_案号_EN_标题）</option>
-                  </select>
-                  <select
-                    className="input-token"
-                    style={{ fontSize: 12 }}
+                    onChange={(v) => setNamingStyle(v as "legal_standard" | "date_first")}
+                    options={[
+                      { value: "legal_standard", label: "命名风格：办案规范（案号_角色_标题_日期）" },
+                      { value: "date_first", label: "命名风格：日期前置（YYYY-MM-DD_案号_EN_标题）" },
+                    ]}
+                  />
+                  <CustomSelect
+                    compact
                     value={organizeMode}
-                    onChange={(e) =>
-                      setOrganizeMode(e.target.value as "in_place_stage" | "rename_only" | "vault_route")
+                    onChange={(v) =>
+                      setOrganizeMode(v as "in_place_stage" | "rename_only" | "vault_route")
                     }
-                  >
-                    <option value="in_place_stage">归整模式：原地分案/六阶段子目录</option>
-                    <option value="rename_only">归整模式：仅规范文件名（不移动路径）</option>
-                    <option value="vault_route">归整模式：归入 Casy 主归档库</option>
-                  </select>
+                    options={[
+                      { value: "in_place_stage", label: "归整模式：原地分案/六阶段子目录" },
+                      { value: "rename_only", label: "归整模式：仅规范文件名（不移动路径）" },
+                      { value: "vault_route", label: "归整模式：归入 Casy 主归档库" },
+                    ]}
+                  />
                   <button type="button" className="btn-primary" disabled={scanning} onClick={() => void handleScanFolder()}>
                     <RefreshCw size={13} /> {scanning ? "扫描评分中..." : "扫描并生成整卷方案"}
                   </button>
@@ -903,8 +904,12 @@ export const DossierOrganizerModal: React.FC<Props> = ({
                             className="btn-ghost"
                             style={{ padding: 2 }}
                             onClick={async () => {
-                              await api.organizerDeleteRule(r.id);
-                              await loadAuxData();
+                              try {
+                                await api.organizerDeleteRule(r.id);
+                                await loadAuxData();
+                              } catch (e) {
+                                setErrorMsg(String(e));
+                              }
                             }}
                           >
                             <Trash2 size={12} />
@@ -946,10 +951,16 @@ export const DossierOrganizerModal: React.FC<Props> = ({
                     onChange={(e) => setRWatchedFolder(e.target.value)}
                   />
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-                    <select className="input-token" value={rMatchMode} onChange={(e) => setRMatchMode(e.target.value as "all" | "any")}>
-                      <option value="all">匹配模式：全部满足 (ALL)</option>
-                      <option value="any">匹配模式：任一满足 (ANY)</option>
-                    </select>
+                    <CustomSelect
+                      compact
+                      width="100%"
+                      value={rMatchMode}
+                      onChange={(v) => setRMatchMode(v as "all" | "any")}
+                      options={[
+                        { value: "all", label: "匹配模式：全部满足 (ALL)" },
+                        { value: "any", label: "匹配模式：任一满足 (ANY)" },
+                      ]}
+                    />
                     <input
                       type="number"
                       className="input-token"
@@ -959,12 +970,18 @@ export const DossierOrganizerModal: React.FC<Props> = ({
                     />
                   </div>
                   <div style={{ display: "flex", gap: 6 }}>
-                    <select className="input-token" value={rCondField} onChange={(e) => setRCondField(e.target.value)}>
-                      <option value="filename_contains">文件名包含</option>
-                      <option value="content_contains">正文包含</option>
-                      <option value="ext_equals">扩展名等于</option>
-                      <option value="name_regex">正则匹配</option>
-                    </select>
+                    <CustomSelect
+                      compact
+                      width={130}
+                      value={rCondField}
+                      onChange={setRCondField}
+                      options={[
+                        { value: "filename_contains", label: "文件名包含" },
+                        { value: "content_contains", label: "正文包含" },
+                        { value: "ext_equals", label: "扩展名等于" },
+                        { value: "name_regex", label: "正则匹配" },
+                      ]}
+                    />
                     <input
                       className="input-token"
                       style={{ flex: 1 }}
@@ -994,32 +1011,54 @@ export const DossierOrganizerModal: React.FC<Props> = ({
                     </div>
                   )}
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
-                    <select className="input-token" value={rActionMode} onChange={(e) => setRActionMode(e.target.value)}>
-                      <option value="move">动作：移动并改名</option>
-                      <option value="copy">动作：复制备份</option>
-                      <option value="rename_only">动作：仅规范改名</option>
-                      <option value="tag_only">动作：仅打标不移动</option>
-                    </select>
-                    <select className="input-token" value={rStageFolder} onChange={(e) => setRStageFolder(e.target.value)}>
-                      <option value="">自动识别六阶段目录</option>
-                      {CANONICAL_STAGES.map((s) => (
-                        <option key={s} value={s}>{s}</option>
-                      ))}
-                    </select>
+                    <CustomSelect
+                      compact
+                      width="100%"
+                      value={rActionMode}
+                      onChange={setRActionMode}
+                      options={[
+                        { value: "move", label: "动作：移动并改名" },
+                        { value: "copy", label: "动作：复制备份" },
+                        { value: "rename_only", label: "动作：仅规范改名" },
+                        { value: "tag_only", label: "动作：仅打标不移动" },
+                      ]}
+                    />
+                    <CustomSelect
+                      compact
+                      width="100%"
+                      value={rStageFolder}
+                      onChange={setRStageFolder}
+                      options={[
+                        { value: "", label: "自动识别六阶段目录" },
+                        ...CANONICAL_STAGES.map((s) => ({ value: s, label: s })),
+                      ]}
+                    />
                   </div>
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 6 }}>
-                    <select className="input-token" value={rLangVariant} onChange={(e) => setRLangVariant(e.target.value)}>
-                      <option value="">语言不强制</option>
-                      <option value="ZH">ZH 中文</option>
-                      <option value="EN">EN 英文</option>
-                      <option value="BI">BI 双语</option>
-                    </select>
-                    <select className="input-token" value={rAudienceScope} onChange={(e) => setRAudienceScope(e.target.value)}>
-                      <option value="">面向不强制</option>
-                      <option value="official">official 官方</option>
-                      <option value="client">client 客户</option>
-                      <option value="internal">internal 内部</option>
-                    </select>
+                    <CustomSelect
+                      compact
+                      width="100%"
+                      value={rLangVariant}
+                      onChange={setRLangVariant}
+                      options={[
+                        { value: "", label: "语言不强制" },
+                        { value: "ZH", label: "ZH 中文" },
+                        { value: "EN", label: "EN 英文" },
+                        { value: "BI", label: "BI 双语" },
+                      ]}
+                    />
+                    <CustomSelect
+                      compact
+                      width="100%"
+                      value={rAudienceScope}
+                      onChange={setRAudienceScope}
+                      options={[
+                        { value: "", label: "面向不强制" },
+                        { value: "official", label: "official 官方" },
+                        { value: "client", label: "client 客户" },
+                        { value: "internal", label: "internal 内部" },
+                      ]}
+                    />
                     <input
                       className="input-token"
                       placeholder="重点标签，如 庭审必带"
@@ -1062,21 +1101,30 @@ export const DossierOrganizerModal: React.FC<Props> = ({
                     value={sName}
                     onChange={(e) => setSName(e.target.value)}
                   />
-                  <select className="input-token" value={sMatter} onChange={(e) => setSMatter(e.target.value)}>
-                    <option value="">全部案件</option>
-                    {matters.map((m) => (
-                      <option key={m.matterCode} value={m.matterCode}>{m.matterCode} · {m.clientGroup}</option>
-                    ))}
-                  </select>
-                  <select
-                    className="input-token"
+                  <CustomSelect
+                    compact
+                    width="100%"
+                    value={sMatter}
+                    onChange={setSMatter}
+                    options={[
+                      { value: "", label: "全部案件" },
+                      ...matters.map((m) => ({
+                        value: m.matterCode,
+                        label: `${m.matterCode} · ${m.clientGroup}`,
+                      })),
+                    ]}
+                  />
+                  <CustomSelect
+                    compact
+                    width="100%"
                     value={sRole}
-                    onChange={(e) => setSRole(e.target.value as "firm_share" | "client_en_pack" | "custom")}
-                  >
-                    <option value="firm_share">律所共享盘（排除 internal 草稿）</option>
-                    <option value="client_en_pack">客户英文交付（仅 EN/BI/client）</option>
-                    <option value="custom">全量镜像（custom）</option>
-                  </select>
+                    onChange={(v) => setSRole(v as "firm_share" | "client_en_pack" | "custom")}
+                    options={[
+                      { value: "firm_share", label: "律所共享盘（排除 internal 草稿）" },
+                      { value: "client_en_pack", label: "客户英文交付（仅 EN/BI/client）" },
+                      { value: "custom", label: "全量镜像（custom）" },
+                    ]}
+                  />
                   <div style={{ display: "flex", gap: 4 }}>
                     <input
                       className="input-token font-mono-code"
@@ -1154,12 +1202,16 @@ export const DossierOrganizerModal: React.FC<Props> = ({
                               className="btn-ghost"
                               style={{ padding: 2 }}
                               onClick={async () => {
-                                await api.syncTargetDelete(t.id);
-                                if (selectedTargetId === t.id) {
-                                  setSelectedTargetId(null);
-                                  setSyncPreview(null);
+                                try {
+                                  await api.syncTargetDelete(t.id);
+                                  if (selectedTargetId === t.id) {
+                                    setSelectedTargetId(null);
+                                    setSyncPreview(null);
+                                  }
+                                  await loadAuxData();
+                                } catch (e) {
+                                  setErrorMsg(String(e));
                                 }
-                                await loadAuxData();
                               }}
                             >
                               <Trash2 size={12} />

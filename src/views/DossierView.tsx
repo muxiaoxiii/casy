@@ -3,6 +3,7 @@ import {
   BookOpen,
   CheckSquare,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Cloud,
   Copy,
@@ -48,6 +49,14 @@ import { useAnimatedPresence } from "../lib/motion";
 import { useViewMemory } from "../lib/viewMemory";
 import { DossierSplitPreview } from "./dossier/DossierSplitPreview";
 import { EvidenceDirectoryModal } from "./dossier/EvidenceDirectoryModal";
+import {
+  areSavedViewQueriesEqual,
+  deserializeDossierSavedView,
+  getQuickLookAdjacentIndex,
+  isDossierFiltered,
+  resetDossierFilters,
+  serializeDossierViewQuery,
+} from "./dossier/dossierHelpers";
 import type {
   DossierCollectionSummary,
   DossierEntry,
@@ -181,14 +190,14 @@ export const DossierView: React.FC<Props> = ({
   const [loadingMore, setLoadingMore] = useState(false);
   const [rematching, setRematching] = useState(false);
   const [hashing, setHashing] = useState(false);
-  const [showRecommender, setShowRecommender] = useState(true);
+  const [showRecommender, setShowRecommender] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Query Filters
   const [matterFilter, setMatterFilter] = useState<string>(initialMatterFilter || "");
   const [rootId, setRootId] = useState<number | undefined>(undefined);
   const [relDirPrefix, setRelDirPrefix] = useState<string>("");
-  const [leftNavMode, setLeftNavMode] = useState<"tree" | "stages">("tree");
+  const [leftNavMode, setLeftNavMode] = useViewMemory<"tree" | "stages">("dossier.leftNavMode", "tree");
   const [smartView, setSmartView] = useState<string>("all");
   const [stageFolder, setStageFolder] = useState<string>("");
   const [partyRole, setPartyRole] = useState<string>("");
@@ -201,9 +210,9 @@ export const DossierView: React.FC<Props> = ({
   const [syncChanges, setSyncChanges] = useState<DossierSyncChange[]>([]);
   const [auditingCloud, setAuditingCloud] = useState(false);
   const [syncDrawerOpen, setSyncDrawerOpen] = useState(false);
-  const [sortBy, setSortBy] = useState<string>("evidence");
-  const [groupByFamily, setGroupByFamily] = useState<boolean>(true);
-  const [viewDensity, setViewDensity] = useState<"table" | "card">("table");
+  const [sortBy, setSortBy] = useViewMemory<string>("dossier.sortBy", "evidence");
+  const [groupByFamily, setGroupByFamily] = useViewMemory<boolean>("dossier.groupByFamily", true);
+  const [viewDensity, setViewDensity] = useViewMemory<"table" | "card">("dossier.viewDensity", "table");
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [searchMode, setSearchMode] = useState<"local" | "myna">("local");
@@ -265,21 +274,44 @@ export const DossierView: React.FC<Props> = ({
   const [editAudienceScope, setEditAudienceScope] = useState("official");
   const [editTranslationStatus, setEditTranslationStatus] = useState("none");
   const [linkPartnerId, setLinkPartnerId] = useState("");
+  const [partnerCandidates, setPartnerCandidates] = useState<DossierEntry[]>([]);
   const [physicalRenaming, setPhysicalRenaming] = useState(false);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+  const [confirmRemoveRootId, setConfirmRemoveRootId] = useState<number | null>(null);
+  const [confirmDeleteCollectionId, setConfirmDeleteCollectionId] = useState<number | null>(null);
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const exportMenuRef = useRef<HTMLDivElement | null>(null);
+  const pendingScrollEntryIdRef = useRef<number | null>(initialEntryId ?? null);
 
   useOverlayEscape(quickLookOpen && Boolean(selectedId), () => setQuickLookOpen(false));
   useOverlayEscape(Boolean(relinkModalRoot), () => setRelinkModalRoot(null));
   useOverlayEscape(manifestModalOpen, () => setManifestModalOpen(false));
   useOverlayEscape(collectionModalOpen, () => setCollectionModalOpen(false));
+  useOverlayEscape(savingViewOpen, () => setSavingViewOpen(false));
+  useOverlayEscape(syncDrawerOpen, () => setSyncDrawerOpen(false));
+  useOverlayEscape(exportMenuOpen, () => setExportMenuOpen(false));
   const { shouldRender: qlShouldRender, state: qlState } = useAnimatedPresence(quickLookOpen, 160);
+
+  useEffect(() => {
+    if (!exportMenuOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (exportMenuRef.current && !exportMenuRef.current.contains(e.target as Node)) {
+        setExportMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onMouseDown);
+    return () => window.removeEventListener("mousedown", onMouseDown);
+  }, [exportMenuOpen]);
 
   useEffect(() => {
     if (initialMatterFilter !== undefined) setMatterFilter(initialMatterFilter);
   }, [initialMatterFilter]);
 
   useEffect(() => {
-    if (initialEntryId) setSelectedId(initialEntryId);
+    if (initialEntryId) {
+      setSelectedId(initialEntryId);
+      pendingScrollEntryIdRef.current = initialEntryId;
+    }
   }, [initialEntryId]);
 
   // 180ms debounced local search
@@ -292,21 +324,25 @@ export const DossierView: React.FC<Props> = ({
   }, [search, searchMode]);
 
   const currentQueryBase = useMemo<DossierQueryRequest>(
-    () => ({
-      matterCode: matterFilter || undefined,
-      rootId,
-      relDirPrefix: relDirPrefix || undefined,
-      stageFolder: stageFolder || undefined,
-      partyRole: partyRole || undefined,
-      pinLabel: pinFilter || undefined,
-      collectionId,
-      extFilter: extFilter || undefined,
-      langFilter: langFilter || undefined,
-      smartView,
-      search: searchMode === "local" && debouncedSearch.trim() ? debouncedSearch.trim() : undefined,
-      sortBy,
-      groupByFamily,
-    }),
+    () =>
+      serializeDossierViewQuery(
+        {
+          matterFilter,
+          rootId,
+          relDirPrefix,
+          stageFolder,
+          partyRole,
+          pinFilter,
+          collectionId,
+          extFilter,
+          langFilter,
+          smartView,
+          sortBy,
+          groupByFamily,
+          search: debouncedSearch,
+        },
+        searchMode
+      ),
     [
       matterFilter,
       rootId,
@@ -324,6 +360,8 @@ export const DossierView: React.FC<Props> = ({
       groupByFamily,
     ]
   );
+
+  const currentQueryJson = useMemo(() => JSON.stringify(currentQueryBase), [currentQueryBase]);
 
   const loadList = useCallback(
     async (resetScroll = false) => {
@@ -348,6 +386,18 @@ export const DossierView: React.FC<Props> = ({
           setScrollTop(0);
         }
         setSelectedId((prev) => {
+          const pendingId = pendingScrollEntryIdRef.current;
+          const target = pendingId ?? prev;
+          if (
+            target &&
+            pageRes.items.some(
+              (x) =>
+                x.id === target ||
+                x.familyMembers?.some((m) => m.id === target)
+            )
+          ) {
+            return target;
+          }
           if (prev && pageRes.items.some((x) => x.id === prev)) return prev;
           return pageRes.items[0]?.id ?? null;
         });
@@ -523,6 +573,31 @@ export const DossierView: React.FC<Props> = ({
       .catch(() => setInspect(null));
   }, [selected?.id, selected?.fullPath]);
 
+  // Fetch matter-scoped partner candidates independently of active langFilter (e.g., EN partners when langFilter="ZH")
+  useEffect(() => {
+    if (!selected || selected.counterpartEntryId) {
+      setPartnerCandidates([]);
+      return;
+    }
+    let cancelled = false;
+    api
+      .dossierList({
+        matterCode: selected.matterCode || undefined,
+        limit: 300,
+      })
+      .then((rows) => {
+        if (!cancelled) {
+          setPartnerCandidates(rows.filter((x) => x.id !== selected.id));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setPartnerCandidates([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selected?.id, selected?.matterCode, selected?.counterpartEntryId]);
+
   // Auto-scroll virtual list to keep selected row visible when navigating via keyboard
   const scrollToRowIndex = useCallback(
     (idx: number) => {
@@ -538,6 +613,77 @@ export const DossierView: React.FC<Props> = ({
     },
     [displayRows, offsets]
   );
+
+  // Scroll virtualized dossier list to initialEntryId once entries load
+  useEffect(() => {
+    const targetId = pendingScrollEntryIdRef.current;
+    if (!targetId || displayRows.length === 0) return;
+    const directIdx = displayRows.findIndex((r) => r.entry.id === targetId);
+    if (directIdx !== -1) {
+      pendingScrollEntryIdRef.current = null;
+      const raf = window.requestAnimationFrame(() => {
+        scrollToRowIndex(directIdx);
+      });
+      return () => window.cancelAnimationFrame(raf);
+    }
+    const parentWithMember = entries.find((e) =>
+      e.familyMembers?.some((m) => m.id === targetId)
+    );
+    if (parentWithMember) {
+      const fk = parentWithMember.familyKey || `id-${parentWithMember.id}`;
+      const member = parentWithMember.familyMembers?.find((m) => m.id === targetId);
+      if (member) {
+        setSelectedFamilyOverride({ parentEntry: parentWithMember, activeMember: member });
+      }
+      if (!expandedFamilies[fk]) {
+        setExpandedFamilies((prev) => ({ ...prev, [fk]: true }));
+      }
+    }
+  }, [displayRows, entries, expandedFamilies, scrollToRowIndex]);
+
+  const quickLookRowIndex = useMemo(
+    () => (selectedId !== null ? displayRows.findIndex((r) => r.entry.id === selectedId) : -1),
+    [displayRows, selectedId]
+  );
+
+  const stepQuickLook = useCallback(
+    (dir: -1 | 1) => {
+      const nextIdx = getQuickLookAdjacentIndex(displayRows.length, quickLookRowIndex, dir);
+      if (nextIdx === null) return;
+      const nextRow = displayRows[nextIdx];
+      if (!nextRow) return;
+      setSelectedId(nextRow.entry.id);
+      if (nextRow.kind === "family_member") {
+        setSelectedFamilyOverride({
+          parentEntry: nextRow.parentEntry,
+          activeMember: nextRow.entry,
+        });
+      } else {
+        setSelectedFamilyOverride(null);
+      }
+      scrollToRowIndex(nextIdx);
+    },
+    [displayRows, quickLookRowIndex, scrollToRowIndex]
+  );
+
+  useEffect(() => {
+    if (!quickLookOpen || !selected) return;
+    const onQlKey = (e: KeyboardEvent) => {
+      if (isImeComposing(e)) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        stepQuickLook(-1);
+      } else if (e.key === "ArrowRight") {
+        e.preventDefault();
+        stepQuickLook(1);
+      }
+    };
+    window.addEventListener("keydown", onQlKey);
+    return () => window.removeEventListener("keydown", onQlKey);
+  }, [quickLookOpen, selected, stepQuickLook]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -644,6 +790,9 @@ export const DossierView: React.FC<Props> = ({
       await loadList();
       onRefreshWorkbench();
       onTriggerSeal("卷宗索引同步完成", `共索引 ${s.totalCount} 份真实材料（未改动原件）`, "gold");
+    } catch (e) {
+      setError(String(e));
+      onTriggerSeal("卷宗索引同步失败", String(e), "oxblood");
     } finally {
       setLoading(false);
     }
@@ -662,15 +811,20 @@ export const DossierView: React.FC<Props> = ({
       );
     } catch (e) {
       setError(String(e));
+      onTriggerSeal("网盘巡检失败", String(e), "oxblood");
     } finally {
       setAuditingCloud(false);
     }
   };
 
   const handleAckAllSyncChanges = async (ids?: number[]) => {
-    await api.dossierAckSyncChanges(ids);
-    await loadList();
-    onTriggerSeal("已确认网盘变更记录", ids?.length ? `已标记 ${ids.length} 条为已知晓` : "未确认队列已清零", "gold");
+    try {
+      await api.dossierAckSyncChanges(ids);
+      await loadList();
+      onTriggerSeal("已确认网盘变更记录", ids?.length ? `已标记 ${ids.length} 条为已知晓` : "未确认队列已清零", "gold");
+    } catch (e) {
+      onTriggerSeal("确认变更失败", String(e), "oxblood");
+    }
   };
 
   const handleRematchAll = async () => {
@@ -680,6 +834,8 @@ export const DossierView: React.FC<Props> = ({
       await loadList();
       onRefreshWorkbench();
       onTriggerSeal("已按实时案件库重新归案", `新匹配 ${updated} 份材料`, "gold");
+    } catch (e) {
+      onTriggerSeal("动态归案匹配失败", String(e), "oxblood");
     } finally {
       setRematching(false);
     }
@@ -691,68 +847,90 @@ export const DossierView: React.FC<Props> = ({
       const n = await api.dossierComputeHashes(targetRootId, 50);
       await loadList();
       onTriggerSeal("指纹哈希计算完成", `新生成 ${n} 份材料的 SHA-256 跨案查重指纹`, "gold");
+    } catch (e) {
+      onTriggerSeal("哈希计算失败", String(e), "oxblood");
     } finally {
       setHashing(false);
     }
   };
 
   const handleMountFolder = async () => {
-    const folders = await api.pickLocalPaths(true, false);
-    if (!folders.length) return;
-    await api.dossierAddRoot("", folders[0], matterFilter || undefined);
-    await loadList();
-    onRefreshWorkbench();
-    onTriggerSeal("案卷目录已挂载", folders[0], "gold");
+    try {
+      const folders = await api.pickLocalPaths(true, false);
+      if (!folders.length) return;
+      await api.dossierAddRoot("", folders[0], matterFilter || undefined);
+      await loadList();
+      onRefreshWorkbench();
+      onTriggerSeal("案卷目录已挂载", folders[0], "gold");
+    } catch (e) {
+      onTriggerSeal("挂载案卷目录失败", String(e), "oxblood");
+    }
   };
 
   const handleSaveMeta = async () => {
     if (!selected) return;
-    await api.dossierUpdate(selected.id, {
-      matterCode: editMatter,
-      stageFolder: editStage,
-      partyRole: editParty,
-      evidenceNo: editEvidenceNo,
-      formTags: editFormTags,
-      docDate: editDocDate,
-      versionLabel: editVersionLabel,
-      notes: editNotes,
-      langVariant: editLangVariant,
-      audienceScope: editAudienceScope,
-      translationStatus: editTranslationStatus,
-    });
-    await loadList();
-    onRefreshWorkbench();
-    setStatusBanner("已保存材料编目信息");
-    window.setTimeout(() => setStatusBanner(null), 2400);
+    try {
+      await api.dossierUpdate(selected.id, {
+        matterCode: editMatter,
+        stageFolder: editStage,
+        partyRole: editParty,
+        evidenceNo: editEvidenceNo,
+        formTags: editFormTags,
+        docDate: editDocDate,
+        versionLabel: editVersionLabel,
+        notes: editNotes,
+        langVariant: editLangVariant,
+        audienceScope: editAudienceScope,
+        translationStatus: editTranslationStatus,
+      });
+      await loadList();
+      onRefreshWorkbench();
+      setStatusBanner("已保存材料编目信息");
+      window.setTimeout(() => setStatusBanner(null), 2400);
+    } catch (e) {
+      onTriggerSeal("保存编目信息失败", String(e), "oxblood");
+    }
   };
 
   const handleQuickPinToggle = async (label: string) => {
     if (!selected) return;
-    const nextPin = selected.pinLabel === label ? "" : label;
-    await api.dossierUpdate(selected.id, { pinLabel: nextPin });
-    await loadList();
-    onTriggerSeal(
-      nextPin ? `已标记「${nextPin}」` : "已取消重点标签",
-      selected.originalName,
-      "gold"
-    );
+    try {
+      const nextPin = selected.pinLabel === label ? "" : label;
+      await api.dossierUpdate(selected.id, { pinLabel: nextPin });
+      await loadList();
+      onTriggerSeal(
+        nextPin ? `已标记「${nextPin}」` : "已取消重点标签",
+        selected.originalName,
+        "gold"
+      );
+    } catch (e) {
+      onTriggerSeal("重点标签更新失败", String(e), "oxblood");
+    }
   };
 
   const handleToggleFamilyDetached = async () => {
     if (!selected) return;
-    const next = !selected.familyDetached;
-    await api.dossierUpdate(selected.id, { familyDetached: next });
-    await loadList();
-    onTriggerSeal(
-      next ? "已将该文件拆出独立成项" : "已恢复自动同族聚合",
-      selected.originalName,
-      "gold"
-    );
+    try {
+      const next = !selected.familyDetached;
+      await api.dossierUpdate(selected.id, { familyDetached: next });
+      await loadList();
+      onTriggerSeal(
+        next ? "已将该文件拆出独立成项" : "已恢复自动同族聚合",
+        selected.originalName,
+        "gold"
+      );
+    } catch (e) {
+      onTriggerSeal("同族拆分操作失败", String(e), "oxblood");
+    }
   };
 
   const handleToggleStar = async (e: DossierEntry) => {
-    await api.dossierUpdate(e.id, { starred: !e.starred });
-    await loadList();
+    try {
+      await api.dossierUpdate(e.id, { starred: !e.starred });
+      await loadList();
+    } catch (err) {
+      onTriggerSeal("星标更新失败", String(err), "oxblood");
+    }
   };
 
   const handleBatchApply = async (patch: {
@@ -772,6 +950,8 @@ export const DossierView: React.FC<Props> = ({
       onRefreshWorkbench();
       onMutated?.();
       onTriggerSeal(`已批量更新 ${updated} 份卷宗`, undefined, "gold");
+    } catch (e) {
+      onTriggerSeal("批量更新失败", String(e), "oxblood");
     } finally {
       setBatchBusy(false);
     }
@@ -780,32 +960,37 @@ export const DossierView: React.FC<Props> = ({
   const handleSaveCurrentView = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newViewName.trim()) return;
-    const payload: DossierQueryRequest = {
-      ...currentQueryBase,
-    };
-    const saved = await api.dossierSaveView(newViewName.trim(), JSON.stringify(payload));
-    setNewViewName("");
-    setSavingViewOpen(false);
-    await loadList();
-    onTriggerSeal("常用视图已保存", saved.name, "gold");
+    try {
+      const payload: DossierQueryRequest = {
+        ...currentQueryBase,
+      };
+      const saved = await api.dossierSaveView(newViewName.trim(), JSON.stringify(payload));
+      setNewViewName("");
+      setSavingViewOpen(false);
+      await loadList();
+      onTriggerSeal("常用视图已保存", saved.name, "gold");
+    } catch (err) {
+      onTriggerSeal("保存常用视图失败", String(err), "oxblood");
+    }
   };
 
   const handleApplySavedView = (view: DossierSavedView) => {
     try {
-      const q = JSON.parse(view.queryJson) as DossierQueryRequest;
-      setMatterFilter(q.matterCode ?? "");
-      setRootId(q.rootId);
-      setRelDirPrefix(q.relDirPrefix ?? "");
-      setStageFolder(q.stageFolder ?? "");
-      setPartyRole(q.partyRole ?? "");
-      setPinFilter(q.pinLabel ?? "");
-      setCollectionId(q.collectionId);
-      setExtFilter(q.extFilter ?? "");
-      setSmartView(q.smartView ?? "all");
-      setSortBy(q.sortBy ?? "evidence");
-      setGroupByFamily(q.groupByFamily ?? true);
-      setSearch(q.search ?? "");
-      setDebouncedSearch(q.search ?? "");
+      const restored = deserializeDossierSavedView(view.queryJson);
+      setMatterFilter(restored.matterFilter);
+      setRootId(restored.rootId);
+      setRelDirPrefix(restored.relDirPrefix);
+      setStageFolder(restored.stageFolder);
+      setPartyRole(restored.partyRole);
+      setPinFilter(restored.pinFilter);
+      setCollectionId(restored.collectionId);
+      setExtFilter(restored.extFilter);
+      setLangFilter(restored.langFilter);
+      setSmartView(restored.smartView);
+      setSortBy(restored.sortBy);
+      setGroupByFamily(restored.groupByFamily);
+      setSearch(restored.search);
+      setDebouncedSearch(restored.search);
       setSearchMode("local");
       onTriggerSeal(`已切换视图「${view.name}」`, undefined, "gold");
     } catch {
@@ -824,23 +1009,27 @@ export const DossierView: React.FC<Props> = ({
       onTriggerSeal("无法创建冻存批次", "请先勾选材料或确保当前筛选不为空", "oxblood");
       return;
     }
-    const created = await api.dossierCreateCollection({
-      name: newCollectionName.trim(),
-      kind: newCollectionKind,
-      matterCode: matterFilter || undefined,
-      note: newCollectionNote.trim() || undefined,
-      entryIds: ids,
-    });
-    setCollectionModalOpen(false);
-    setNewCollectionName("");
-    setNewCollectionNote("");
-    setCollectionId(created.id);
-    await loadList();
-    onTriggerSeal(
-      "提交批次快照已冻存",
-      `${created.name}（固定 ${created.itemCount} 份材料原貌）`,
-      "gold"
-    );
+    try {
+      const created = await api.dossierCreateCollection({
+        name: newCollectionName.trim(),
+        kind: newCollectionKind,
+        matterCode: matterFilter || undefined,
+        note: newCollectionNote.trim() || undefined,
+        entryIds: ids,
+      });
+      setCollectionModalOpen(false);
+      setNewCollectionName("");
+      setNewCollectionNote("");
+      setCollectionId(created.id);
+      await loadList();
+      onTriggerSeal(
+        "提交批次快照已冻存",
+        `${created.name}（固定 ${created.itemCount} 份材料原貌）`,
+        "gold"
+      );
+    } catch (err) {
+      onTriggerSeal("创建冻存批次失败", String(err), "oxblood");
+    }
   };
 
   const handleSubmitRelink = async (e: React.FormEvent) => {
@@ -882,48 +1071,60 @@ export const DossierView: React.FC<Props> = ({
   };
 
   const handleExportCatalog = async (fmt: "html" | "md" | "csv") => {
-    const res = await api.dossierExportCatalog(matterFilter || undefined, fmt);
-    onTriggerSeal("卷宗编目清单已生成", res.path, "gold");
-    setStatusBanner(`已导出：${res.path}`);
+    setExportMenuOpen(false);
+    try {
+      const res = await api.dossierExportCatalog(matterFilter || undefined, fmt);
+      onTriggerSeal(`卷宗编目清单已生成 (${fmt.toUpperCase()})`, res.path, "gold");
+      setStatusBanner(`已导出：${res.path}`);
+    } catch (err) {
+      onTriggerSeal("导出编目清单失败", String(err), "oxblood");
+    }
   };
 
   const handleMynaSearch = async (e: React.FormEvent) => {
     e.preventDefault();
     if (searchMode !== "myna" || !search.trim()) return;
-    const res = await api.mynaSearch(search.trim(), 18);
-    setMynaHits(
-      Array.isArray(res.hits)
-        ? (res.hits as Array<{ file_name?: string; page?: number; snippet?: string }>)
-        : []
-    );
+    try {
+      const res = await api.mynaSearch(search.trim(), 18);
+      setMynaHits(
+        Array.isArray(res.hits)
+          ? (res.hits as Array<{ file_name?: string; page?: number; snippet?: string }>)
+          : []
+      );
+    } catch (err) {
+      onTriggerSeal("Myna 正文检索失败", String(err), "oxblood");
+    }
   };
 
   const handleResetAllFilters = () => {
-    setSearch("");
-    setDebouncedSearch("");
-    setMatterFilter("");
-    setRootId(undefined);
-    setRelDirPrefix("");
-    setStageFolder("");
-    setPartyRole("");
-    setPinFilter("");
-    setCollectionId(undefined);
-    setExtFilter("");
-    setSmartView("all");
+    const reset = resetDossierFilters({ sortBy, groupByFamily });
+    setSearch(reset.search);
+    setDebouncedSearch(reset.search);
+    setMatterFilter(reset.matterFilter);
+    setRootId(reset.rootId);
+    setRelDirPrefix(reset.relDirPrefix);
+    setStageFolder(reset.stageFolder);
+    setPartyRole(reset.partyRole);
+    setPinFilter(reset.pinFilter);
+    setCollectionId(reset.collectionId);
+    setExtFilter(reset.extFilter);
+    setLangFilter(reset.langFilter);
+    setSmartView(reset.smartView);
   };
 
-  const isFiltered = Boolean(
-    search ||
-      matterFilter ||
-      rootId !== undefined ||
-      relDirPrefix ||
-      stageFolder ||
-      partyRole ||
-      pinFilter ||
-      collectionId !== undefined ||
-      extFilter ||
-      smartView !== "all"
-  );
+  const isFiltered = isDossierFiltered({
+    search,
+    matterFilter,
+    rootId,
+    relDirPrefix,
+    stageFolder,
+    partyRole,
+    pinFilter,
+    collectionId,
+    extFilter,
+    langFilter,
+    smartView,
+  });
 
   const breadcrumbSegments = useMemo(() => {
     if (!relDirPrefix) return [];
@@ -1028,38 +1229,48 @@ export const DossierView: React.FC<Props> = ({
                   可将高频筛选组合存为常用视图
                 </div>
               ) : (
-                (summary?.savedViews ?? []).map((v) => (
-                  <div key={v.id} style={{ display: "flex", alignItems: "center", gap: 2 }}>
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      style={{
-                        flex: 1,
-                        justifyContent: "flex-start",
-                        fontSize: 11.5,
-                        padding: "4px 6px",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                      onClick={() => handleApplySavedView(v)}
-                    >
-                      {v.name}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      style={{ padding: 2, color: "var(--c-text-placeholder)" }}
-                      title="删除视图"
-                      onClick={async () => {
-                        await api.dossierDeleteView(v.id);
-                        await loadList();
-                      }}
-                    >
-                      <X size={11} />
-                    </button>
-                  </div>
-                ))
+                (summary?.savedViews ?? []).map((v) => {
+                  const isActiveView = areSavedViewQueriesEqual(v.queryJson, currentQueryJson);
+                  return (
+                    <div key={v.id} style={{ display: "flex", alignItems: "center", gap: 2 }}>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{
+                          flex: 1,
+                          justifyContent: "flex-start",
+                          fontSize: 11.5,
+                          padding: "4px 6px",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                          background: isActiveView ? "var(--c-bg-selected)" : undefined,
+                          color: isActiveView ? "var(--c-primary)" : undefined,
+                          fontWeight: isActiveView ? 600 : undefined,
+                        }}
+                        onClick={() => handleApplySavedView(v)}
+                      >
+                        {v.name}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ padding: 2, color: "var(--c-text-placeholder)" }}
+                        title="删除视图"
+                        onClick={async () => {
+                          try {
+                            await api.dossierDeleteView(v.id);
+                            await loadList();
+                          } catch (err) {
+                            onTriggerSeal("删除常用视图失败", String(err), "oxblood");
+                          }
+                        }}
+                      >
+                        <X size={11} />
+                      </button>
+                    </div>
+                  );
+                })
               )}
             </div>
           </div>
@@ -1233,26 +1444,57 @@ export const DossierView: React.FC<Props> = ({
                           className="btn-ghost"
                           style={{ fontSize: 10.5, padding: "1px 5px", color: "var(--c-primary)" }}
                           onClick={async () => {
-                            const res = await api.dossierExportCollection(col.id);
-                            onTriggerSeal("提交批次清册已导出", res.path, "gold");
-                            setStatusBanner(`已导出：${res.path}`);
+                            try {
+                              const res = await api.dossierExportCollection(col.id);
+                              onTriggerSeal("提交批次清册已导出", res.path, "gold");
+                              setStatusBanner(`已导出：${res.path}`);
+                            } catch (err) {
+                              onTriggerSeal("导出提交批次清册失败", String(err), "oxblood");
+                            }
                           }}
                         >
                           清册
                         </button>
-                        <button
-                          type="button"
-                          className="btn-ghost"
-                          style={{ padding: 2, color: "var(--c-danger)" }}
-                          title="删除提交批次"
-                          onClick={async () => {
-                            await api.dossierDeleteCollection(col.id);
-                            if (collectionId === col.id) setCollectionId(undefined);
-                            await loadList();
-                          }}
-                        >
-                          <Trash2 size={10} />
-                        </button>
+                        {confirmDeleteCollectionId === col.id ? (
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              style={{ fontSize: 10, padding: "1px 5px", color: "var(--c-danger)", fontWeight: 700 }}
+                              onClick={async () => {
+                                setConfirmDeleteCollectionId(null);
+                                try {
+                                  await api.dossierDeleteCollection(col.id);
+                                  if (collectionId === col.id) setCollectionId(undefined);
+                                  await loadList();
+                                  onTriggerSeal("已删除冻存批次", col.name, "gold");
+                                } catch (err) {
+                                  onTriggerSeal("删除冻存批次失败", String(err), "oxblood");
+                                }
+                              }}
+                            >
+                              确认删除
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              style={{ fontSize: 10, padding: "1px 4px" }}
+                              onClick={() => setConfirmDeleteCollectionId(null)}
+                            >
+                              取消
+                            </button>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            style={{ padding: 2, color: "var(--c-danger)" }}
+                            title="删除提交批次"
+                            onClick={() => setConfirmDeleteCollectionId(col.id)}
+                          >
+                            <Trash2 size={10} />
+                          </button>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -1523,22 +1765,50 @@ export const DossierView: React.FC<Props> = ({
                             </button>
                           )}
                         </div>
-                        <button
-                          type="button"
-                          className="btn-ghost"
-                          style={{ padding: 2, color: "var(--c-danger)" }}
-                          title="移除该挂载目录"
-                          onClick={async () => {
-                            await api.dossierRemoveRoot(r.id);
-                            if (rootId === r.id) {
-                              setRootId(undefined);
-                              setRelDirPrefix("");
-                            }
-                            await loadList();
-                          }}
-                        >
-                          <Trash2 size={10} />
-                        </button>
+                        {confirmRemoveRootId === r.id ? (
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 3 }}>
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              style={{ fontSize: 10, padding: "1px 5px", color: "var(--c-danger)", fontWeight: 700 }}
+                              onClick={async () => {
+                                setConfirmRemoveRootId(null);
+                                try {
+                                  await api.dossierRemoveRoot(r.id);
+                                  if (rootId === r.id) {
+                                    setRootId(undefined);
+                                    setRelDirPrefix("");
+                                  }
+                                  await loadList();
+                                  onRefreshWorkbench();
+                                  onTriggerSeal("已移除挂载目录索引", r.label, "gold");
+                                } catch (err) {
+                                  onTriggerSeal("移除挂载目录失败", String(err), "oxblood");
+                                }
+                              }}
+                            >
+                              确认移除
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              style={{ fontSize: 10, padding: "1px 4px" }}
+                              onClick={() => setConfirmRemoveRootId(null)}
+                            >
+                              取消
+                            </button>
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            style={{ padding: 2, color: "var(--c-danger)" }}
+                            title="移除该挂载目录"
+                            onClick={() => setConfirmRemoveRootId(r.id)}
+                          >
+                            <Trash2 size={10} />
+                          </button>
+                        )}
                       </div>
                     </div>
                   );
@@ -1623,14 +1893,60 @@ export const DossierView: React.FC<Props> = ({
                   <Inbox size={12} /> 归档
                 </button>
               )}
-              <button
-                type="button"
-                className="btn-secondary"
-                style={{ fontSize: 11, padding: "4px 7px", whiteSpace: "nowrap" }}
-                onClick={() => void handleExportCatalog("html")}
-              >
-                <Download size={12} /> 导出
-              </button>
+              <div ref={exportMenuRef} style={{ position: "relative" }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ fontSize: 11, padding: "4px 7px", whiteSpace: "nowrap" }}
+                  onClick={() => setExportMenuOpen((v) => !v)}
+                  title="选择导出编目清单格式 (HTML / Markdown / CSV)"
+                >
+                  <Download size={12} /> 导出 <ChevronDown size={11} />
+                </button>
+                {exportMenuOpen && (
+                  <div
+                    className="ui-card casy-popover"
+                    data-state="open"
+                    style={{
+                      position: "absolute",
+                      right: 0,
+                      top: "calc(100% + 4px)",
+                      width: 176,
+                      padding: 4,
+                      zIndex: 65,
+                      boxShadow: "var(--c-shadow-pop)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 2,
+                    }}
+                  >
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ justifyContent: "flex-start", fontSize: 11.5, padding: "6px 8px" }}
+                      onClick={() => void handleExportCatalog("html")}
+                    >
+                      导出 HTML 清册 (.html)
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ justifyContent: "flex-start", fontSize: 11.5, padding: "6px 8px" }}
+                      onClick={() => void handleExportCatalog("md")}
+                    >
+                      导出 Markdown (.md)
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ justifyContent: "flex-start", fontSize: 11.5, padding: "6px 8px" }}
+                      onClick={() => void handleExportCatalog("csv")}
+                    >
+                      导出 CSV 表格 (.csv)
+                    </button>
+                  </div>
+                )}
+              </div>
               <button
                 type="button"
                 className="btn-ghost"
@@ -2346,9 +2662,13 @@ export const DossierView: React.FC<Props> = ({
                   onChange={async (val) => {
                     if (!val || checkedIds.size === 0) return;
                     const cid = Number(val);
-                    const added = await api.dossierAddToCollection(cid, Array.from(checkedIds));
-                    await loadList();
-                    onTriggerSeal(`已加入提交批次 (+${added})`, undefined, "gold");
+                    try {
+                      const added = await api.dossierAddToCollection(cid, Array.from(checkedIds));
+                      await loadList();
+                      onTriggerSeal(`已加入提交批次 (+${added})`, undefined, "gold");
+                    } catch (err) {
+                      onTriggerSeal("加入提交批次失败", String(err), "oxblood");
+                    }
                   }}
                   placeholder="加入已有批次…"
                   options={[
@@ -2419,7 +2739,11 @@ export const DossierView: React.FC<Props> = ({
                     className="btn-secondary"
                     style={{ fontSize: 11.5, padding: "4px 8px" }}
                     disabled={!selected.pathOnline}
-                    onClick={() => api.openLocalPath(selected.fullPath, true)}
+                    onClick={() =>
+                      void api
+                        .openLocalPath(selected.fullPath, true)
+                        .catch((e) => onTriggerSeal(`打开路径失败：${String(e)}`, undefined, "oxblood"))
+                    }
                     title="在访达中定位"
                   >
                     <FolderOpen size={12} />
@@ -2429,7 +2753,11 @@ export const DossierView: React.FC<Props> = ({
                     className="btn-primary"
                     style={{ fontSize: 11.5, padding: "4px 9px" }}
                     disabled={!selected.pathOnline}
-                    onClick={() => api.openLocalPath(selected.fullPath, false)}
+                    onClick={() =>
+                      void api
+                        .openLocalPath(selected.fullPath, false)
+                        .catch((e) => onTriggerSeal(`打开路径失败：${String(e)}`, undefined, "oxblood"))
+                    }
                   >
                     <ExternalLink size={12} /> 打开
                   </button>
@@ -2453,6 +2781,7 @@ export const DossierView: React.FC<Props> = ({
                       void loadList();
                       onMutated?.();
                     }}
+                    onError={(title, detail) => onTriggerSeal(title, detail, "oxblood")}
                     onSwitchToMeta={() => setSplitPreview(false)}
                     onCloseSplit={() => setSplitPreview(false)}
                   />
@@ -2653,6 +2982,8 @@ export const DossierView: React.FC<Props> = ({
                             await api.organizerRenameEntry(selected.id, proposal);
                             await loadList();
                             onTriggerSeal("已完成磁盘物理重命名", proposal, "gold");
+                          } catch (err) {
+                            onTriggerSeal("磁盘物理改名失败", String(err), "oxblood");
                           } finally {
                             setPhysicalRenaming(false);
                           }
@@ -2665,11 +2996,13 @@ export const DossierView: React.FC<Props> = ({
                         type="button"
                         className="btn-ghost"
                         style={{ fontSize: 11, padding: "2px 6px" }}
-                        onClick={() =>
-                          navigator.clipboard.writeText(
-                            inspect?.standardNameProposal || selected.standardNameProposal
-                          )
-                        }
+                        onClick={() => {
+                          const text = inspect?.standardNameProposal || selected.standardNameProposal;
+                          void navigator.clipboard
+                            .writeText(text)
+                            .then(() => onTriggerSeal("已复制规范名称", text, "gold"))
+                            .catch((err) => onTriggerSeal("复制失败", String(err), "oxblood"));
+                        }}
                       >
                         <Copy size={11} /> 复制
                       </button>
@@ -2776,8 +3109,13 @@ export const DossierView: React.FC<Props> = ({
                           className="btn-ghost"
                           style={{ fontSize: 11, padding: "2px 6px" }}
                           onClick={async () => {
-                            await api.dossierUnlinkBilingual(selected.id);
-                            await loadList();
+                            try {
+                              await api.dossierUnlinkBilingual(selected.id);
+                              await loadList();
+                              onTriggerSeal("已解除中英对应关系", selected.originalName, "gold");
+                            } catch (err) {
+                              onTriggerSeal("解绑中英对应件失败", String(err), "oxblood");
+                            }
                           }}
                         >
                           解绑
@@ -2786,22 +3124,24 @@ export const DossierView: React.FC<Props> = ({
                     </div>
                   ) : (
                     <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                      <select
-                        className="input-token"
-                        style={{ flex: 1, fontSize: 11 }}
-                        value={linkPartnerId}
-                        onChange={(e) => setLinkPartnerId(e.target.value)}
-                      >
-                        <option value="">选择同案中/英文对应件进行配对...</option>
-                        {entries
-                          .filter((x) => x.id !== selected.id && (!selected.matterCode || x.matterCode === selected.matterCode))
-                          .slice(0, 60)
-                          .map((x) => (
-                            <option key={x.id} value={x.id}>
-                              [{x.langVariant || "ZH"}] {x.originalName}
-                            </option>
-                          ))}
-                      </select>
+                      <div style={{ flex: 1, minWidth: 0 }}>
+                        <CustomSelect
+                          compact
+                          width="100%"
+                          searchable
+                          value={linkPartnerId}
+                          onChange={setLinkPartnerId}
+                          placeholder="选择同案中/英文对应件进行配对..."
+                          options={[
+                            { value: "", label: "选择同案中/英文对应件进行配对..." },
+                            ...partnerCandidates.map((x) => ({
+                              value: String(x.id),
+                              label: `[${x.langVariant || "ZH"}] ${x.originalName}`,
+                              sublabel: x.matterCode || undefined,
+                            })),
+                          ]}
+                        />
+                      </div>
                       <button
                         type="button"
                         className="btn-secondary"
@@ -2809,10 +3149,14 @@ export const DossierView: React.FC<Props> = ({
                         disabled={!linkPartnerId}
                         onClick={async () => {
                           if (!linkPartnerId) return;
-                          await api.dossierLinkBilingual(selected.id, Number(linkPartnerId));
-                          setLinkPartnerId("");
-                          await loadList();
-                          onTriggerSeal("中英对应件已配对关联", selected.originalName, "gold");
+                          try {
+                            await api.dossierLinkBilingual(selected.id, Number(linkPartnerId));
+                            setLinkPartnerId("");
+                            await loadList();
+                            onTriggerSeal("中英对应件已配对关联", selected.originalName, "gold");
+                          } catch (err) {
+                            onTriggerSeal("中英配对关联失败", String(err), "oxblood");
+                          }
                         }}
                       >
                         <Link2 size={11} /> 配对
@@ -2825,15 +3169,19 @@ export const DossierView: React.FC<Props> = ({
                       className="btn-secondary"
                       style={{ fontSize: 11, flex: 1 }}
                       onClick={async () => {
-                        const res = await api.dossierCreateFollowupTask(selected.id, "translation_en");
-                        await loadList();
-                        onMutated?.();
-                        onRefreshWorkbench();
-                        onTriggerSeal(
-                          res.nodeCode ? `已生成案件任务 ${res.nodeCode}` : "已加入今日待办",
-                          res.title,
-                          "gold"
-                        );
+                        try {
+                          const res = await api.dossierCreateFollowupTask(selected.id, "translation_en");
+                          await loadList();
+                          onMutated?.();
+                          onRefreshWorkbench();
+                          onTriggerSeal(
+                            res.nodeCode ? `已生成案件任务 ${res.nodeCode}` : "已加入今日待办",
+                            res.title,
+                            "gold"
+                          );
+                        } catch (err) {
+                          onTriggerSeal("生成英文翻译任务失败", String(err), "oxblood");
+                        }
                       }}
                     >
                       ⚡ 生成英文翻译/汇报任务
@@ -2843,14 +3191,18 @@ export const DossierView: React.FC<Props> = ({
                       className="btn-secondary"
                       style={{ fontSize: 11, flex: 1 }}
                       onClick={async () => {
-                        const res = await api.dossierCreateFollowupTask(selected.id, "firm_share_sync");
-                        onMutated?.();
-                        onRefreshWorkbench();
-                        onTriggerSeal(
-                          res.nodeCode ? `已生成归档任务 ${res.nodeCode}` : "已加入今日待办",
-                          res.title,
-                          "gold"
-                        );
+                        try {
+                          const res = await api.dossierCreateFollowupTask(selected.id, "firm_share_sync");
+                          onMutated?.();
+                          onRefreshWorkbench();
+                          onTriggerSeal(
+                            res.nodeCode ? `已生成归档任务 ${res.nodeCode}` : "已加入今日待办",
+                            res.title,
+                            "gold"
+                          );
+                        } catch (err) {
+                          onTriggerSeal("生成共享盘同步待办失败", String(err), "oxblood");
+                        }
                       }}
                     >
                       ⚡ 生成共享盘同步待办
@@ -3250,12 +3602,44 @@ export const DossierView: React.FC<Props> = ({
                 display: "flex",
                 justifyContent: "space-between",
                 alignItems: "center",
+                gap: 10,
               }}
             >
-              <strong>{selected.originalName}</strong>
-              <button type="button" className="btn-secondary" onClick={() => setQuickLookOpen(false)}>
-                <X size={14} /> 关闭 (Esc)
-              </button>
+              <div style={{ minWidth: 0, display: "flex", alignItems: "center", gap: 8 }}>
+                <strong style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {selected.originalName}
+                </strong>
+                {quickLookRowIndex >= 0 && (
+                  <span className="font-mono-code tabular-nums" style={{ fontSize: 11.5, color: "var(--c-text-secondary)", flexShrink: 0 }}>
+                    {quickLookRowIndex + 1} / {displayRows.length}
+                  </span>
+                )}
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ fontSize: 12, padding: "4px 8px" }}
+                  disabled={getQuickLookAdjacentIndex(displayRows.length, quickLookRowIndex, -1) === null}
+                  onClick={() => stepQuickLook(-1)}
+                  title="上一份 (←)"
+                >
+                  <ChevronLeft size={14} /> 上一份
+                </button>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ fontSize: 12, padding: "4px 8px" }}
+                  disabled={getQuickLookAdjacentIndex(displayRows.length, quickLookRowIndex, 1) === null}
+                  onClick={() => stepQuickLook(1)}
+                  title="下一份 (→)"
+                >
+                  下一份 <ChevronRight size={14} />
+                </button>
+                <button type="button" className="btn-secondary" onClick={() => setQuickLookOpen(false)}>
+                  <X size={14} /> 关闭 (Esc)
+                </button>
+              </div>
             </div>
             <div style={{ flex: 1, overflow: "auto", background: "var(--c-bg-page)" }}>
               {!selected.pathOnline || inspect?.previewKind === "missing" ? (
@@ -3267,7 +3651,21 @@ export const DossierView: React.FC<Props> = ({
               ) : inspect?.previewKind === "image" ? (
                 <img src={toAssetUrl(selected.fullPath)} alt={selected.originalName} style={{ maxWidth: "100%", maxHeight: "100%", margin: "0 auto", display: "block" }} />
               ) : inspect?.previewKind === "text" ? (
-                <pre className="font-mono-code" style={{ padding: 20, margin: 0, fontSize: 13 }}>{inspect.textPreview}</pre>
+                <pre className="font-mono-code" style={{ padding: 20, margin: 0, fontSize: 13, lineHeight: 1.6, whiteSpace: "pre-wrap", wordBreak: "break-word" }}>{inspect.textPreview}</pre>
+              ) : inspect?.previewKind === "zip" ? (
+                <div style={{ padding: 20 }}>
+                  <div style={{ fontWeight: 700, marginBottom: 8, fontSize: 13 }}>
+                    压缩包内含文件（共 {inspect.zipEntries.length} 项）
+                  </div>
+                  <div className="ui-hairline-list">
+                    {inspect.zipEntries.map((ze, idx) => (
+                      <div key={idx} className="ui-hairline-row" style={{ fontSize: 12 }}>
+                        <span className="font-mono-code">{ze.name}</span>
+                        <span className="font-mono-code" style={{ color: "var(--c-text-secondary)" }}>{formatBytes(ze.sizeBytes)}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
               ) : (
                 <div style={{ padding: 40, textAlign: "center" }}>请点击右上角用系统应用打开原件</div>
               )}

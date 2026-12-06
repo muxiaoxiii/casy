@@ -20,6 +20,7 @@ import { CustomSelect } from "./ui/Primitives";
 import { api, localTodayYmd } from "../lib/ipc";
 import { isImeComposing } from "../lib/keyboard";
 import { findSiblingMatters } from "../lib/nodeSemantics";
+import { isOmniPreviewStale } from "../views/dossier/dossierHelpers";
 import type {
   Matter,
   QuickQueryAnswer,
@@ -46,6 +47,7 @@ interface Props {
   onSubmittedCourtSms: (rawSms: string) => Promise<void>;
   onOpenNewCaseIntake?: (seedText?: string) => void;
   onOpenAiDrawerWithQuery?: (query: string, matterCode?: string) => void;
+  onOpenMatter?: (matterCode: string) => void;
   onOpenTaskCreate?: (preset?: {
     matterCodes?: string[];
     initialText?: string;
@@ -79,6 +81,7 @@ export const OmniComposer: React.FC<Props> = ({
   onSubmittedCourtSms,
   onOpenNewCaseIntake,
   onOpenAiDrawerWithQuery,
+  onOpenMatter,
   onOpenTaskCreate,
 }) => {
   const [innerText, setInnerText] = useState("");
@@ -102,6 +105,8 @@ export const OmniComposer: React.FC<Props> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const previewTextRef = useRef<string | null>(null);
+  const previewSeqRef = useRef(0);
 
   useEffect(() => {
     if (autoFocus) {
@@ -113,6 +118,8 @@ export const OmniComposer: React.FC<Props> = ({
   // Reset overrides when text is cleared
   useEffect(() => {
     if (!text.trim()) {
+      previewSeqRef.current += 1;
+      previewTextRef.current = null;
       setPreview(null);
       setIntentOverride(null);
       setMatterOverride(null);
@@ -129,11 +136,13 @@ export const OmniComposer: React.FC<Props> = ({
       return;
     }
     let active = true;
+    const seq = ++previewSeqRef.current;
     const handle = window.setTimeout(() => {
       api
         .pocketPreviewInput(trimmed, defaultMatterCode || undefined)
         .then((res) => {
-          if (!active) return;
+          if (!active || seq !== previewSeqRef.current) return;
+          previewTextRef.current = trimmed;
           setPreview(res);
         })
         .catch(() => {});
@@ -187,9 +196,13 @@ export const OmniComposer: React.FC<Props> = ({
     if (!trimmed || aiLoading) return;
     setAiLoading(true);
     setErrorMsg(null);
+    const seq = ++previewSeqRef.current;
     try {
       const res = await api.pocketEnrichInputAi(trimmed, defaultMatterCode || undefined);
-      setPreview(res);
+      if (seq === previewSeqRef.current) {
+        previewTextRef.current = trimmed;
+        setPreview(res);
+      }
       setIntentOverride(null);
       setMatterOverride(null);
       setDueDateOverride(null);
@@ -213,8 +226,13 @@ export const OmniComposer: React.FC<Props> = ({
     setErrorMsg(null);
     try {
       let currentPrev = preview;
-      if (!currentPrev) {
+      if (!currentPrev || isOmniPreviewStale(previewTextRef.current, trimmed)) {
+        const seq = ++previewSeqRef.current;
         currentPrev = await api.pocketPreviewInput(trimmed, defaultMatterCode || undefined);
+        if (seq === previewSeqRef.current) {
+          previewTextRef.current = trimmed;
+          setPreview(currentPrev);
+        }
       }
       const intentToUse = intentOverride ?? currentPrev.intent;
 
@@ -301,14 +319,20 @@ export const OmniComposer: React.FC<Props> = ({
           await api.quickTodoDelete(res.createdTodoId);
         } else if (res.kind === "schedule_node" && res.createdNodeCodes.length > 0) {
           await api.deleteNodes(res.createdNodeCodes);
+        } else if (res.kind === "process_event" && res.createdEventId) {
+          await api.deleteEvent(res.createdEventId);
         }
       };
 
+      const canUndo =
+        (res.kind === "todo" && Boolean(res.createdTodoId)) ||
+        (res.kind === "schedule_node" && res.createdNodeCodes.length > 0) ||
+        (res.kind === "process_event" && Boolean(res.createdEventId));
+
+      previewSeqRef.current += 1;
+      previewTextRef.current = null;
       setText("");
-      onSubmittedUniversal(
-        res,
-        res.kind === "todo" || res.kind === "schedule_node" ? undoFn : undefined
-      );
+      onSubmittedUniversal(res, canUndo ? undoFn : undefined);
     } catch (e) {
       setErrorMsg(String(e));
     } finally {
@@ -735,7 +759,7 @@ export const OmniComposer: React.FC<Props> = ({
         >
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
             <div style={{ fontSize: 12, fontWeight: 700, color: "var(--c-primary)", display: "flex", alignItems: "center", gap: 5 }}>
-              <Sparkles size={13} /> 即时案卷检索答复 {quickAnswer.aiUsed ? "(MiMo 综合)" : "(台账实录)"}
+              <Sparkles size={13} /> 即时案卷检索答复 {quickAnswer.aiUsed ? "(AI 综合)" : "(台账实录)"}
             </div>
             <div style={{ display: "flex", gap: 6 }}>
               {onOpenAiDrawerWithQuery && (
@@ -767,6 +791,47 @@ export const OmniComposer: React.FC<Props> = ({
           <div style={{ fontSize: 12.5, lineHeight: 1.65, whiteSpace: "pre-wrap" }}>
             {quickAnswer.answer}
           </div>
+          {quickAnswer.relatedMatters.length > 0 && (
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                flexWrap: "wrap",
+                paddingTop: 6,
+                borderTop: "1px dashed var(--c-border-light)",
+              }}
+            >
+              <span style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>关联案件：</span>
+              {quickAnswer.relatedMatters.map((rm) => (
+                <button
+                  key={rm.matterCode}
+                  type="button"
+                  className="pill-btn"
+                  style={{ fontSize: 11, padding: "2px 8px" }}
+                  title={
+                    onOpenMatter
+                      ? `跳转到案件 ${rm.matterCode}（${rm.matterTitle}）`
+                      : `设为关联案件 ${rm.matterCode}（${rm.matterTitle}）`
+                  }
+                  onClick={() => {
+                    if (onOpenMatter) {
+                      onOpenMatter(rm.matterCode);
+                    } else {
+                      setMatterOverride(rm.matterCode);
+                    }
+                  }}
+                >
+                  <span className="font-mono-code" style={{ fontWeight: 700 }}>
+                    {rm.matterCode}
+                  </span>
+                  {rm.matterTitle && (
+                    <span style={{ opacity: 0.8 }}> · {rm.matterTitle.slice(0, 14)}</span>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
 

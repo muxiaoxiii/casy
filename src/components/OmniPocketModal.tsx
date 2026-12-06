@@ -59,6 +59,7 @@ interface OmniPocketModalProps {
   onSubmittedCourtSms: (rawSms: string) => Promise<void>;
   onOpenRecommenderForCommitted: (filePath: string, matterCode?: string) => void;
   onOpenProfilesPreset?: () => void;
+  onOpenMatter?: (matterCode: string) => void;
   onOpenTaskCreate?: (preset?: {
     matterCodes?: string[];
     initialText?: string;
@@ -124,6 +125,7 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
   onSubmittedCourtSms,
   onOpenRecommenderForCommitted,
   onOpenProfilesPreset,
+  onOpenMatter,
   onOpenTaskCreate,
 }) => {
   const [paths, setPaths] = useState<string[]>([]);
@@ -139,6 +141,9 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
   const [doneHintCodes, setDoneHintCodes] = useState<Record<string, boolean>>({});
   const [showHistory, setShowHistory] = useState(false);
   const [recentBatches, setRecentBatches] = useState<PocketOperationRecord[]>([]);
+  const [batchMatterCode, setBatchMatterCode] = useState("");
+  const [batchStageFolder, setBatchStageFolder] = useState("");
+  const [batchActionMode, setBatchActionMode] = useState("");
   const { shouldRender, state } = useAnimatedPresence(open, 170);
 
   useOverlayEscape(open, onClose);
@@ -188,6 +193,9 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
     setCommittedResult(null);
     setDoneHintCodes({});
     setShowHistory(false);
+    setBatchMatterCode("");
+    setBatchStageFolder("");
+    setBatchActionMode("");
     setError("");
     api.pocketGetRules().then(setRules).catch(() => {});
     loadRecentBatches();
@@ -210,6 +218,17 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
     setItems((prev) =>
       prev.map((x, i) =>
         i === idx ? recomputeItemPreviewPath({ ...x, ...patch }, rules, matters) : x
+      )
+    );
+  };
+
+  const batchPatchItems = (patch: Partial<EditablePocketItem>) => {
+    const hasChecked = items.some((x) => x.checked);
+    setItems((prev) =>
+      prev.map((x) =>
+        !hasChecked || x.checked
+          ? recomputeItemPreviewPath({ ...x, ...patch }, rules, matters)
+          : x
       )
     );
   };
@@ -276,15 +295,21 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
         {
           label: "撤销本次归位",
           onUndo: () => {
-            void api.pocketUndoBatch(res.batchId).then(async (u) => {
-              onMutated();
-              await onRefreshWorkbench();
-              onTriggerSeal(
-                "已撤销大口袋归位",
-                `已恢复 ${u.restoredCount} 份原文件状态`,
-                "oxblood"
-              );
-            });
+            void api
+              .pocketUndoBatch(res.batchId)
+              .then(async (u) => {
+                onMutated();
+                await onRefreshWorkbench();
+                onTriggerSeal(
+                  "已撤销大口袋归位",
+                  `已恢复 ${u.restoredCount} 份原文件状态`,
+                  "oxblood"
+                );
+              })
+              .catch((err) => {
+                setError(String(err));
+                onTriggerSeal("撤销大口袋归位失败", String(err), "oxblood");
+              });
           },
         }
       );
@@ -309,10 +334,14 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
         ? {
             label: "撤销",
             onUndo: () => {
-              void undoFn().then(() => {
-                onMutated();
-                void onRefreshWorkbench();
-              });
+              void undoFn()
+                .then(() => {
+                  onMutated();
+                  void onRefreshWorkbench();
+                })
+                .catch((err) => {
+                  onTriggerSeal("撤销操作失败", String(err), "oxblood");
+                });
             },
           }
         : undefined
@@ -452,6 +481,14 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
               await onSubmittedCourtSms(sms);
               onClose();
             }}
+            onOpenMatter={
+              onOpenMatter
+                ? (mc) => {
+                    onClose();
+                    onOpenMatter(mc);
+                  }
+                : undefined
+            }
             onOpenTaskCreate={
               onOpenTaskCreate
                 ? (preset) => {
@@ -580,8 +617,12 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
                   className="btn-secondary"
                   style={{ fontSize: 12 }}
                   onClick={async () => {
-                    const dirs = await api.pickLocalPaths(true, false);
-                    if (dirs[0]) setRules({ ...rules, archiveRoot: dirs[0] });
+                    try {
+                      const dirs = await api.pickLocalPaths(true, false);
+                      if (dirs[0]) setRules({ ...rules, archiveRoot: dirs[0] });
+                    } catch (err) {
+                      setError(String(err));
+                    }
                   }}
                 >
                   选目录
@@ -644,11 +685,16 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
                     className="btn-secondary"
                     style={{ fontSize: 12 }}
                     onClick={async () => {
-                      const u = await api.pocketUndoBatch(committedResult.batchId);
-                      onMutated();
-                      await onRefreshWorkbench();
-                      setCommittedResult(null);
-                      onTriggerSeal("已撤销本次归位", `恢复 ${u.restoredCount} 份文件`, "oxblood");
+                      try {
+                        const u = await api.pocketUndoBatch(committedResult.batchId);
+                        onMutated();
+                        await onRefreshWorkbench();
+                        setCommittedResult(null);
+                        onTriggerSeal("已撤销本次归位", `恢复 ${u.restoredCount} 份文件`, "oxblood");
+                      } catch (err) {
+                        setError(String(err));
+                        onTriggerSeal("撤销本次归位失败", String(err), "oxblood");
+                      }
                     }}
                   >
                     <Undo2 size={13} /> 撤销本次归位
@@ -696,15 +742,20 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
                         style={{ fontSize: 11.5, padding: "3px 9px" }}
                         title={`${hint.matchReason} · 绝限 ${hint.dueDate || "待定"}`}
                         onClick={async () => {
-                          await api.completeNodes([hint.nodeCode], "大口袋归档文书联动办结");
-                          setDoneHintCodes((p) => ({ ...p, [hint.nodeCode]: true }));
-                          onMutated();
-                          await onRefreshWorkbench();
-                          onTriggerSeal(
-                            `已顺手办结 ${hint.nodeCode}`,
-                            `${hint.matterCode} · ${hint.title}`,
-                            "gold"
-                          );
+                          try {
+                            await api.completeNodes([hint.nodeCode], "大口袋归档文书联动办结");
+                            setDoneHintCodes((p) => ({ ...p, [hint.nodeCode]: true }));
+                            onMutated();
+                            await onRefreshWorkbench();
+                            onTriggerSeal(
+                              `已顺手办结 ${hint.nodeCode}`,
+                              `${hint.matterCode} · ${hint.title}`,
+                              "gold"
+                            );
+                          } catch (err) {
+                            setError(String(err));
+                            onTriggerSeal("顺手办结失败", String(err), "oxblood");
+                          }
                         }}
                       >
                         <Check size={12} /> {checked ? `已办结 ${hint.nodeCode}` : `✓ 顺手办结 ${hint.nodeCode} ${hint.title.slice(0, 14)}`}
@@ -724,6 +775,79 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
           ) : (
             items.length > 0 && (
               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                {items.length > 1 && (
+                  <div
+                    className="ui-panel-subtle"
+                    style={{
+                      padding: "8px 12px",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      flexWrap: "wrap",
+                      border: "1px dashed var(--c-border-strong)",
+                    }}
+                  >
+                    <span style={{ fontSize: 11.5, fontWeight: 700, color: "var(--c-primary)" }}>
+                      批量统调栏（作用于{selectedItems.length > 0 ? `已勾选 ${selectedItems.length}` : `全部 ${items.length}`} 份）
+                    </span>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <CustomSelect
+                        compact
+                        width={165}
+                        value={batchMatterCode}
+                        onChange={(v) => {
+                          setBatchMatterCode(v);
+                          if (v === "__inbox__") {
+                            batchPatchItems({ matterCode: "" });
+                          } else if (v) {
+                            batchPatchItems({ matterCode: v });
+                          }
+                        }}
+                        placeholder="全部归入同一案件…"
+                        options={[
+                          { value: "", label: "全部归入同一案件…" },
+                          { value: "__inbox__", label: "全部暂存收件箱" },
+                          ...matters.map((m) => ({
+                            value: m.matterCode,
+                            label: m.matterCode,
+                            sublabel: m.clientGroup,
+                          })),
+                        ]}
+                      />
+                      <CustomSelect
+                        compact
+                        width={150}
+                        value={batchStageFolder}
+                        onChange={(v) => {
+                          setBatchStageFolder(v);
+                          if (v) batchPatchItems({ stageFolder: v });
+                        }}
+                        placeholder="统一阶段目录…"
+                        options={[
+                          { value: "", label: "统一阶段目录…" },
+                          ...STAGE_OPTIONS.map((s) => ({ value: s, label: s })),
+                        ]}
+                      />
+                      <CustomSelect
+                        compact
+                        width={160}
+                        value={batchActionMode}
+                        onChange={(v) => {
+                          setBatchActionMode(v);
+                          if (v) batchPatchItems({ actionMode: v });
+                        }}
+                        placeholder="统一动作模式…"
+                        options={[
+                          { value: "", label: "统一动作模式…" },
+                          { value: "copy", label: "复制归档（保留原件）" },
+                          { value: "move", label: "移动整理" },
+                          { value: "index_only", label: "原地零拷贝登记" },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                )}
                 {items.map((it, idx) => (
                   <div
                     key={it.originalPath}
@@ -859,8 +983,8 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
                       </div>
                     )}
 
-                    {/* 7-Slot Editable Bar */}
-                    <div style={{ display: "grid", gridTemplateColumns: "152px 145px 88px 86px minmax(110px, 1fr) 126px", gap: 6 }}>
+                    {/* 7-Slot Editable Bar (Responsive 2-row wrap at narrower widths) */}
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(136px, 1fr))", gap: 6 }}>
                       <CustomSelect
                         compact
                         width="100%"

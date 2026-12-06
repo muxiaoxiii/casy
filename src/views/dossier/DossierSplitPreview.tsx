@@ -30,6 +30,7 @@ interface Props {
   nodes: NodeItem[];
   onInspectNode?: (nodeCode: string) => void;
   onSavedNote: () => void;
+  onError?: (title: string, detail: string) => void;
   onSwitchToMeta?: () => void;
   onCloseSplit: () => void;
 }
@@ -40,6 +41,7 @@ export const DossierSplitPreview: React.FC<Props> = ({
   nodes,
   onInspectNode,
   onSavedNote,
+  onError,
   onSwitchToMeta,
   onCloseSplit,
 }) => {
@@ -47,6 +49,7 @@ export const DossierSplitPreview: React.FC<Props> = ({
   const [imgZoom, setImgZoom] = useState<number>(100);
   const [noteDraft, setNoteDraft] = useState<string>(entry.notes || "");
   const [noteSavedFlash, setNoteSavedFlash] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [linkedNodes, setLinkedNodes] = useState<NodeDossierLinkItem[]>([]);
   const [addingNodeCode, setAddingNodeCode] = useState<string>("");
 
@@ -55,14 +58,16 @@ export const DossierSplitPreview: React.FC<Props> = ({
     setImgZoom(100);
     setNoteDraft(entry.notes || "");
     setNoteSavedFlash(false);
+    setErrorMsg(null);
   }, [entry.id, entry.notes]);
 
   const loadLinks = useCallback(async () => {
     try {
       const rows = await api.nodeLinkDossierList(undefined, entry.id);
       setLinkedNodes(rows);
-    } catch {
+    } catch (err) {
       setLinkedNodes([]);
+      setErrorMsg(`加载关联排期节点失败：${String(err)}`);
     }
   }, [entry.id]);
 
@@ -92,34 +97,52 @@ export const DossierSplitPreview: React.FC<Props> = ({
 
   const handleSaveNote = async () => {
     if (noteDraft === (entry.notes || "")) return;
+    setErrorMsg(null);
     try {
       await api.dossierUpdate(entry.id, { notes: noteDraft });
       setNoteSavedFlash(true);
       onSavedNote();
       window.setTimeout(() => setNoteSavedFlash(false), 1500);
-    } catch {
-      // ignore error
+    } catch (err) {
+      const msg = String(err);
+      setErrorMsg(`保存批注失败：${msg}`);
+      onError?.("保存阅卷批注失败", msg);
     }
   };
 
   const handleBindNode = async (nodeCode: string) => {
     if (!nodeCode) return;
     setAddingNodeCode("");
+    setErrorMsg(null);
     try {
       await api.nodeLinkDossierAdd(nodeCode, entry.id, "依据文书", "");
       await loadLinks();
-    } catch {
-      // ignore error
+    } catch (err) {
+      const msg = String(err);
+      setErrorMsg(`绑定排期节点失败：${msg}`);
+      onError?.("绑定排期节点失败", msg);
     }
   };
 
   const handleUnbindNode = async (nodeCode: string) => {
+    setErrorMsg(null);
     try {
       await api.nodeLinkDossierRemove(nodeCode, entry.id);
       await loadLinks();
-    } catch {
-      // ignore error
+    } catch (err) {
+      const msg = String(err);
+      setErrorMsg(`解绑排期节点失败：${msg}`);
+      onError?.("解绑排期节点失败", msg);
     }
+  };
+
+  const handleOpenExternal = () => {
+    setErrorMsg(null);
+    void api.openLocalPath(entry.fullPath, false).catch((err) => {
+      const msg = String(err);
+      setErrorMsg(`打开原件失败：${msg}`);
+      onError?.("打开原件失败", msg);
+    });
   };
 
   return (
@@ -200,7 +223,10 @@ export const DossierSplitPreview: React.FC<Props> = ({
 
           {!isPdf && !isImage && (
             <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--c-text-secondary)", display: "inline-flex", alignItems: "center", gap: 4 }}>
-              <FileText size={12} /> 文档摘录预看
+              <FileText size={12} />{" "}
+              {inspect?.previewKind === "text" && extLower
+                ? `${extLower.replace(/^\./, "").toUpperCase()} 正文摘录预看`
+                : "文档摘录预看"}
             </span>
           )}
         </div>
@@ -222,7 +248,7 @@ export const DossierSplitPreview: React.FC<Props> = ({
             className="btn-secondary"
             style={{ fontSize: 11, padding: "3px 8px" }}
             disabled={!entry.pathOnline}
-            onClick={() => api.openLocalPath(entry.fullPath, false)}
+            onClick={handleOpenExternal}
           >
             <ExternalLink size={11} /> 原件
           </button>
@@ -281,6 +307,7 @@ export const DossierSplitPreview: React.FC<Props> = ({
               fontSize: 12,
               lineHeight: 1.55,
               whiteSpace: "pre-wrap",
+              wordBreak: "break-word",
               color: "var(--c-text-regular)",
             }}
           >
@@ -313,13 +340,40 @@ export const DossierSplitPreview: React.FC<Props> = ({
               type="button"
               className="btn-primary"
               style={{ fontSize: 12 }}
-              onClick={() => api.openLocalPath(entry.fullPath, false)}
+              onClick={handleOpenExternal}
             >
               <ExternalLink size={12} /> 用 macOS 预览打开
             </button>
           </div>
         )}
       </div>
+
+      {errorMsg && (
+        <div
+          style={{
+            padding: "6px 12px",
+            background: "var(--c-danger-light)",
+            color: "var(--c-danger)",
+            fontSize: 11.5,
+            borderTop: "1px solid var(--c-border-light)",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 8,
+          }}
+        >
+          <span>{errorMsg}</span>
+          <button
+            type="button"
+            className="btn-ghost"
+            style={{ padding: 2, color: "inherit" }}
+            onClick={() => setErrorMsg(null)}
+            aria-label="关闭错误提示"
+          >
+            <X size={12} />
+          </button>
+        </div>
+      )}
 
       {/* Bottom Compact Notes + Node Linker Strip */}
       <div

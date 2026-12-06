@@ -6,6 +6,7 @@ import {
   FileText,
   ListOrdered,
   Sparkles,
+  Trash2,
   X,
 } from "lucide-react";
 import { CustomSelect } from "../../components/ui/Primitives";
@@ -49,6 +50,7 @@ export const EvidenceDirectoryModal: React.FC<Props> = ({
   const [exportingDocx, setExportingDocx] = useState(false);
   const [exportingHtml, setExportingHtml] = useState(false);
   const [renumbering, setRenumbering] = useState(false);
+  const [removingId, setRemovingId] = useState<number | null>(null);
 
   // Local editable buffer keyed by entryId
   const [drafts, setDrafts] = useState<
@@ -88,12 +90,13 @@ export const EvidenceDirectoryModal: React.FC<Props> = ({
       const rows = await api.dossierListCollectionItems(collection.id);
       setItems(rows);
       syncDrafts(rows);
-    } catch {
+    } catch (err) {
       setItems([]);
+      onTriggerSeal("读取批次明细失败", String(err), "oxblood");
     } finally {
       setLoading(false);
     }
-  }, [collection, syncDrafts]);
+  }, [collection, syncDrafts, onTriggerSeal]);
 
   useEffect(() => {
     if (open && collection) {
@@ -126,8 +129,9 @@ export const EvidenceDirectoryModal: React.FC<Props> = ({
     const reordered = [...items];
     const [moved] = reordered.splice(idx, 1);
     reordered.splice(targetIdx, 0, moved);
+    setItems(reordered);
     try {
-      let latest = items;
+      let latest = reordered;
       for (let i = 0; i < reordered.length; i++) {
         const nextOrder = (i + 1) * 10;
         if (reordered[i].sortOrder !== nextOrder || reordered[i].entryId === moved.entryId) {
@@ -140,7 +144,8 @@ export const EvidenceDirectoryModal: React.FC<Props> = ({
       syncDrafts(latest);
       onMutated();
     } catch (err) {
-      onTriggerSeal("调整排序失败", String(err), "oxblood");
+      onTriggerSeal("调整排序失败，已重新同步", String(err), "oxblood");
+      await loadItems();
     }
   };
 
@@ -158,11 +163,29 @@ export const EvidenceDirectoryModal: React.FC<Props> = ({
       setItems(latest);
       syncDrafts(latest);
       onMutated();
-      onTriggerSeal("已完成连续证据编号", `共 ${latest.length} 组 · 总计 ${totalPages} 页`, "gold");
+      const pages = latest.reduce((acc, it) => acc + Math.max(1, it.pageCount || 1), 0);
+      onTriggerSeal("已完成连续证据编号", `共 ${latest.length} 组 · 总计 ${pages} 页`, "gold");
     } catch (err) {
-      onTriggerSeal("重编序号失败", String(err), "oxblood");
+      onTriggerSeal("重编序号失败，已重新同步", String(err), "oxblood");
+      await loadItems();
     } finally {
       setRenumbering(false);
+    }
+  };
+
+  const handleRemoveItem = async (entryId: number, snapshotName: string) => {
+    if (!collection || removingId !== null) return;
+    setRemovingId(entryId);
+    try {
+      await api.dossierRemoveFromCollection(collection.id, [entryId]);
+      await loadItems();
+      onMutated();
+      onTriggerSeal("已从当前批次移出材料", snapshotName, "gold");
+    } catch (err) {
+      onTriggerSeal("移出证据条目失败", String(err), "oxblood");
+      await loadItems();
+    } finally {
+      setRemovingId(null);
     }
   };
 
@@ -338,6 +361,7 @@ export const EvidenceDirectoryModal: React.FC<Props> = ({
                   <th style={{ padding: "8px 6px", width: 132 }}>来源 / 形式</th>
                   <th style={{ padding: "8px 6px", width: 68 }}>页数</th>
                   <th style={{ padding: "8px 6px", width: 88 }}>起止页码</th>
+                  <th style={{ padding: "8px 6px", width: 44, textAlign: "center" }}>移出</th>
                 </tr>
               </thead>
               <tbody>
@@ -479,6 +503,18 @@ export const EvidenceDirectoryModal: React.FC<Props> = ({
                         <span className="dl-chip dl-chip--r4 font-mono-code tabular-nums" style={{ fontSize: 11.5 }}>
                           {it.pageRange || "1"}
                         </span>
+                      </td>
+                      <td style={{ padding: "8px 6px", textAlign: "center" }}>
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{ padding: 4, color: "var(--c-danger)" }}
+                          disabled={removingId === it.entryId}
+                          title="从本批次移出（不删除磁盘原件）"
+                          onClick={() => void handleRemoveItem(it.entryId, it.snapshotName)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
                       </td>
                     </tr>
                   );

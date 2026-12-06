@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Briefcase,
+  CalendarDays,
   FileDown,
   FileText,
+  FlaskConical,
   FolderKanban,
   FolderPlus,
   GanttChartSquare,
@@ -13,11 +15,16 @@ import {
   Search,
   Settings,
   Sparkles,
+  Sun,
+  Table2,
+  UploadCloud,
 } from "lucide-react";
 import { LinearPriorityBars, LinearStatusGlyph } from "./ui/Primitives";
 import { isImeComposing, useOverlayEscape } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
+import { isNodeClosed } from "../lib/nodeSemantics";
 import { CASY_THEMES, type DossierEntry, type Matter, type NodeItem, type ThemeId, type ViewId } from "../lib/types";
+import { filterAndScorePaletteItems } from "../views/dossier/dossierHelpers";
 
 interface Props {
   open: boolean;
@@ -38,6 +45,8 @@ interface Props {
   onSelectDossierEntry: (entryId: number) => void;
   onChangeTheme: (t: ThemeId) => void;
   onAskAi: (prompt: string) => void;
+  onFeishuPush?: () => void;
+  onToggleSandbox?: () => void;
 }
 
 interface PaletteRow {
@@ -70,6 +79,8 @@ export const CommandPalette: React.FC<Props> = ({
   onSelectDossierEntry,
   onChangeTheme,
   onAskAi,
+  onFeishuPush,
+  onToggleSandbox,
 }) => {
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
@@ -85,163 +96,272 @@ export const CommandPalette: React.FC<Props> = ({
     }
   }, [open]);
 
+  const actionEntries = useMemo(() => {
+    const items: Array<PaletteRow & { searchText: string }> = [
+      {
+        key: "act-today",
+        section: "高频动作",
+        icon: <Sun size={14} style={{ color: "var(--c-primary)" }} />,
+        title: <strong>今日聚焦 · 待办、Top-3 焦点与晨晚规划</strong>,
+        shortcut: "⌘1",
+        searchText: "今日聚焦 today 待办 晨晚规划 top3 焦点",
+        onExecute: () => {
+          onNavigateView("today");
+          onClose();
+        },
+      },
+      ...(onOpenTaskCreate
+        ? [
+            {
+              key: "act-task-create",
+              section: "高频动作",
+              icon: <ListPlus size={14} style={{ color: "var(--c-primary)" }} />,
+              title: <strong>新建案件任务 / 粘贴邮件一键批量拆多条排期</strong>,
+              shortcut: "⌘N",
+              searchText: "新建任务 排期 节点 task create",
+              onExecute: () => {
+                onClose();
+                onOpenTaskCreate("single");
+              },
+            },
+            {
+              key: "act-task-extract",
+              section: "高频动作",
+              icon: <Sparkles size={14} style={{ color: "var(--c-primary)" }} />,
+              title: <strong>邮件 / 纪要智能拆任务（自动识别截止日与平行案件）</strong>,
+              searchText: "邮件 纪要 智能拆任务 extract",
+              onExecute: () => {
+                onClose();
+                onOpenTaskCreate("extract");
+              },
+            },
+          ]
+        : []),
+      {
+        key: "act-pocket",
+        section: "高频动作",
+        icon: <Inbox size={14} style={{ color: "var(--c-primary)" }} />,
+        title: <strong>大口袋（投文件 · 随手待办 · 排期 · 沟通动态 · 12368取件）</strong>,
+        shortcut: "⌘I",
+        searchText: "万能大口袋 投文件 随手待办 12368 取件 pocket",
+        onExecute: () => {
+          onClose();
+          onOpenPocket();
+        },
+      },
+      {
+        key: "act-intake",
+        section: "高频动作",
+        icon: <FolderPlus size={14} style={{ color: "var(--c-primary)" }} />,
+        title: <strong>一屏智能立案 · 四轨程序建档（民事 / 行政裁决 / 无效 / 行诉）</strong>,
+        shortcut: "⌘⇧N",
+        searchText: "一屏智能立案 四轨程序建档 民事 行政裁决 无效 行诉 intake",
+        onExecute: () => {
+          onClose();
+          onOpenCaseIntake();
+        },
+      },
+      ...(onFeishuPush
+        ? [
+            {
+              key: "act-feishu-push",
+              section: "高频动作",
+              icon: <UploadCloud size={14} style={{ color: "var(--c-primary)" }} />,
+              title: <strong>飞书推送 · 推送本机案件与节点改动至飞书多维表</strong>,
+              shortcut: "⌘⇧S",
+              searchText: "飞书推送 同步 多维表 feishu push sync",
+              onExecute: () => {
+                onClose();
+                onFeishuPush();
+              },
+            },
+          ]
+        : []),
+      ...(onToggleSandbox
+        ? [
+            {
+              key: "act-sandbox-toggle",
+              section: "高频动作",
+              icon: <FlaskConical size={14} style={{ color: "var(--c-primary)" }} />,
+              title: <strong>沙盒模式切换 · 切换隔离演示沙盒 / 正式工作区</strong>,
+              searchText: "沙盒模式切换 演练 隔离 sandbox toggle",
+              onExecute: () => {
+                onClose();
+                onToggleSandbox();
+              },
+            },
+          ]
+        : []),
+      {
+        key: "act-reports",
+        section: "高频动作",
+        icon: <FileDown size={14} style={{ color: "var(--c-primary)" }} />,
+        title: <strong>报告 · 手账中心（勾选确认导出 PDF/Excel · 晨晚待办周报 × 36皮肤）</strong>,
+        shortcut: "⌘5",
+        searchText: "报告 手账中心 导出 pdf excel 周报 晨报 reports",
+        onExecute: () => {
+          onOpenReportsTab();
+          onClose();
+        },
+      },
+      ...(onOpenScheduleTab
+        ? [
+            {
+              key: "act-board",
+              section: "Linear / Jira 视图切换",
+              icon: <Kanban size={14} style={{ color: "var(--c-primary)" }} />,
+              title: <strong>打开「看板流 Board」拖拽流转任务与泳道视图</strong>,
+              searchText: "看板流 board 拖拽 泳道 schedule",
+              onExecute: () => {
+                onOpenScheduleTab("board");
+                onClose();
+              },
+            },
+            {
+              key: "act-gantt",
+              section: "Linear / Jira 视图切换",
+              icon: <GanttChartSquare size={14} style={{ color: "var(--c-primary)" }} />,
+              title: <strong>打开「甘特时间轴 Timeline」WBS 路线图与周期</strong>,
+              searchText: "甘特时间轴 timeline gantt wbs 路线图",
+              onExecute: () => {
+                onOpenScheduleTab("gantt");
+                onClose();
+              },
+            },
+            {
+              key: "act-calendar",
+              section: "Linear / Jira 视图切换",
+              icon: <CalendarDays size={14} style={{ color: "var(--c-primary)" }} />,
+              title: <strong>打开「法定日历视图 Calendar」开庭/绝限月历</strong>,
+              searchText: "法定日历视图 calendar 开庭 绝限 月历",
+              onExecute: () => {
+                onOpenScheduleTab("calendar");
+                onClose();
+              },
+            },
+            {
+              key: "act-ledger",
+              section: "Linear / Jira 视图切换",
+              icon: <Table2 size={14} style={{ color: "var(--c-primary)" }} />,
+              title: <strong>打开「排期台账明细表 Ledger」批量筛选与编辑</strong>,
+              searchText: "排期台账明细表 ledger 表格 批量编辑",
+              onExecute: () => {
+                onOpenScheduleTab("ledger");
+                onClose();
+              },
+            },
+          ]
+        : []),
+      {
+        key: "act-cases",
+        section: "Linear / Jira 视图切换",
+        icon: <Briefcase size={14} style={{ color: "var(--c-primary)" }} />,
+        title: <strong>打开「案件 · 项目」项目健康看板与分阶段进度</strong>,
+        shortcut: "⌘3",
+        searchText: "案件 项目 健康看板 cases",
+        onExecute: () => {
+          onNavigateView("cases");
+          onClose();
+        },
+      },
+      {
+        key: "act-dossier",
+        section: "Linear / Jira 视图切换",
+        icon: <FileText size={14} style={{ color: "var(--c-primary)" }} />,
+        title: <strong>打开「案卷 · 证据档案」分屏阅卷与目录编排</strong>,
+        shortcut: "⌘4",
+        searchText: "案卷 证据档案 分屏阅卷 dossier",
+        onExecute: () => {
+          onNavigateView("dossier");
+          onClose();
+        },
+      },
+      {
+        key: "act-settings",
+        section: "高频动作",
+        icon: <Settings size={14} style={{ color: "var(--c-primary)" }} />,
+        title: <strong>偏好设置 · 皮肤 / AI 模型 / 归档公式 / 剧本库 / 沙盒演练</strong>,
+        shortcut: "⌘,",
+        searchText: "偏好设置 皮肤 归档公式 剧本库 settings",
+        onExecute: () => {
+          onClose();
+          onOpenSettings();
+        },
+      },
+      ...(onOpenAiSettings
+        ? [
+            {
+              key: "act-ai-settings",
+              section: "高频动作",
+              icon: <Sparkles size={14} style={{ color: "var(--c-primary)" }} />,
+              title: <strong>AI 模型与接口配置 · 切换 Provider / 模型 / API Key</strong>,
+              searchText: "ai 模型 接口配置 provider api key",
+              onExecute: () => {
+                onClose();
+                onOpenAiSettings();
+              },
+            },
+          ]
+        : []),
+    ];
+    return items;
+  }, [
+    onClose,
+    onFeishuPush,
+    onNavigateView,
+    onOpenAiSettings,
+    onOpenCaseIntake,
+    onOpenPocket,
+    onOpenReportsTab,
+    onOpenScheduleTab,
+    onOpenSettings,
+    onOpenTaskCreate,
+    onToggleSandbox,
+  ]);
+
   const results = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const matchedMatters = matters
-      .filter(
-        (m) =>
-          !q ||
-          `${m.matterCode} ${m.title} ${m.clientGroup} ${m.patentNo} ${m.docketNo} ${m.forum} ${m.parties}`
-            .toLowerCase()
-            .includes(q)
-      )
-      .slice(0, 5);
-    const matchedNodes = nodes
-      .filter(
-        (n) =>
-          n.status !== "已完成" &&
-          (!q || `${n.nodeCode} ${n.title} ${n.matterCode} ${n.windowLabel}`.toLowerCase().includes(q))
-      )
-      .slice(0, 6);
-    const matchedFiles = dossierEntries
-      .filter(
-        (d) =>
-          !q ||
-          `${d.originalName} ${d.matterCode} ${d.evidenceNo} ${d.docReferenceNo}`.toLowerCase().includes(q)
-      )
-      .slice(0, 6);
-    const matchedThemes = q
-      ? CASY_THEMES.filter((t) => `${t.label} ${t.subtitle}`.toLowerCase().includes(q))
+    const trimmed = query.trim();
+    const matchedActions = trimmed
+      ? filterAndScorePaletteItems(actionEntries, (a) => a.searchText, trimmed, 6)
+      : actionEntries;
+    const matchedMatters = filterAndScorePaletteItems(
+      matters,
+      (m) =>
+        `${m.matterCode} ${m.title} ${m.clientGroup} ${m.patentNo} ${m.docketNo} ${m.forum} ${m.parties}`,
+      trimmed,
+      6
+    );
+    const matchedNodes = filterAndScorePaletteItems(
+      nodes,
+      (n) =>
+        `${n.nodeCode} ${n.title} ${n.matterCode} ${n.matterTitle} ${n.windowLabel} ${n.status} ${n.nodeKind} ${n.assignee}`,
+      trimmed,
+      8,
+      (n) => (isNodeClosed(n.status) ? 0 : 20)
+    );
+    const matchedFiles = filterAndScorePaletteItems(
+      dossierEntries,
+      (d) =>
+        `${d.originalName} ${d.matterCode} ${d.evidenceNo} ${d.docReferenceNo} ${d.stageFolder} ${d.pinLabel} ${d.partyRole}`,
+      trimmed,
+      6
+    );
+    const matchedThemes = trimmed
+      ? filterAndScorePaletteItems(
+          CASY_THEMES,
+          (t) => `${t.label} ${t.subtitle} ${t.id}`,
+          trimmed,
+          6
+        )
       : [];
-    return { matchedMatters, matchedNodes, matchedFiles, matchedThemes };
-  }, [query, matters, nodes, dossierEntries]);
+    return { matchedActions, matchedMatters, matchedNodes, matchedFiles, matchedThemes };
+  }, [query, actionEntries, matters, nodes, dossierEntries]);
 
   const rows: PaletteRow[] = useMemo(() => {
     const list: PaletteRow[] = [];
     const trimmed = query.trim();
 
-    if (!trimmed) {
-      list.push(
-        ...(onOpenTaskCreate
-          ? [
-              {
-                key: "act-task-create",
-                section: "高频动作",
-                icon: <ListPlus size={14} style={{ color: "var(--c-primary)" }} />,
-                title: <strong>新建案件任务 / 粘贴邮件一键批量拆多条排期</strong>,
-                shortcut: "⌘N",
-                onExecute: () => {
-                  onClose();
-                  onOpenTaskCreate("single");
-                },
-              },
-              {
-                key: "act-task-extract",
-                section: "高频动作",
-                icon: <Sparkles size={14} style={{ color: "var(--c-primary)" }} />,
-                title: <strong>邮件 / 纪要智能拆任务（自动识别截止日与平行案件）</strong>,
-                onExecute: () => {
-                  onClose();
-                  onOpenTaskCreate("extract");
-                },
-              },
-            ]
-          : []),
-        {
-          key: "act-pocket",
-          section: "高频动作",
-          icon: <Inbox size={14} style={{ color: "var(--c-primary)" }} />,
-          title: <strong>大口袋（投文件 · 随手待办 · 排期 · 沟通动态 · 12368取件）</strong>,
-          shortcut: "⌘I",
-          onExecute: () => {
-            onClose();
-            onOpenPocket();
-          },
-        },
-        {
-          key: "act-intake",
-          section: "高频动作",
-          icon: <FolderPlus size={14} style={{ color: "var(--c-primary)" }} />,
-          title: <strong>一屏智能立案 · 四轨程序建档（民事 / 行政裁决 / 无效 / 行诉）</strong>,
-          shortcut: "⌘⇧N",
-          onExecute: () => {
-            onClose();
-            onOpenCaseIntake();
-          },
-        },
-        {
-          key: "act-reports",
-          section: "高频动作",
-          icon: <FileDown size={14} style={{ color: "var(--c-primary)" }} />,
-          title: <strong>报告 · 手账中心（勾选确认导出 PDF/Excel · 晨晚待办周报 × 36皮肤）</strong>,
-          shortcut: "⌘5",
-          onExecute: () => {
-            onOpenReportsTab();
-            onClose();
-          },
-        },
-        ...(onOpenScheduleTab
-          ? [
-              {
-                key: "act-board",
-                section: "Linear / Jira 视图切换",
-                icon: <Kanban size={14} style={{ color: "var(--c-primary)" }} />,
-                title: <strong>打开「看板流 Board」拖拽流转任务与泳道视图</strong>,
-                onExecute: () => {
-                  onOpenScheduleTab("board");
-                  onClose();
-                },
-              },
-              {
-                key: "act-gantt",
-                section: "Linear / Jira 视图切换",
-                icon: <GanttChartSquare size={14} style={{ color: "var(--c-primary)" }} />,
-                title: <strong>打开「甘特时间轴 Timeline」WBS 路线图与周期</strong>,
-                onExecute: () => {
-                  onOpenScheduleTab("gantt");
-                  onClose();
-                },
-              },
-            ]
-          : []),
-        {
-          key: "act-cases",
-          section: "Linear / Jira 视图切换",
-          icon: <Briefcase size={14} style={{ color: "var(--c-primary)" }} />,
-          title: <strong>打开「案件 · 项目」项目健康看板与分阶段进度</strong>,
-          shortcut: "⌘3",
-          onExecute: () => {
-            onNavigateView("cases");
-            onClose();
-          },
-        },
-        {
-          key: "act-settings",
-          section: "高频动作",
-          icon: <Settings size={14} style={{ color: "var(--c-primary)" }} />,
-          title: <strong>偏好设置 · 皮肤 / AI 模型 / 归档公式 / 剧本库 / 沙盒演练</strong>,
-          shortcut: "⌘,",
-          onExecute: () => {
-            onClose();
-            onOpenSettings();
-          },
-        },
-        ...(onOpenAiSettings
-          ? [
-              {
-                key: "act-ai-settings",
-                section: "高频动作",
-                icon: <Sparkles size={14} style={{ color: "var(--c-primary)" }} />,
-                title: <strong>AI 模型与接口配置 · 切换 Provider / 模型 / API Key</strong>,
-                onExecute: () => {
-                  onClose();
-                  onOpenAiSettings();
-                },
-              },
-            ]
-          : [])
-      );
-    } else {
+    if (trimmed) {
       list.push({
         key: "act-ai",
         section: "AI 副驾",
@@ -258,6 +378,10 @@ export const CommandPalette: React.FC<Props> = ({
           onClose();
         },
       });
+    }
+
+    for (const act of results.matchedActions) {
+      list.push(act);
     }
 
     for (const t of results.matchedThemes) {
@@ -321,11 +445,12 @@ export const CommandPalette: React.FC<Props> = ({
     }
 
     for (const n of results.matchedNodes) {
+      const closed = isNodeClosed(n.status);
       list.push({
         key: `node-${n.id}`,
-        section: "排期节点（回车直接编辑）",
+        section: "排期节点（未办结优先 · 回车直接编辑）",
         icon: (
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 5, opacity: closed ? 0.65 : 1 }}>
             <LinearPriorityBars node={n} size={12} />
             <LinearStatusGlyph status={n.status} size={13} />
             <span className="font-mono-code" style={{ fontSize: 12, color: "var(--c-primary)" }}>
@@ -334,11 +459,22 @@ export const CommandPalette: React.FC<Props> = ({
           </span>
         ),
         title: (
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+          <span
+            style={{
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+              opacity: closed ? 0.72 : 1,
+            }}
+          >
             {n.title}
           </span>
         ),
-        subtitle: n.status === "待通知" ? "待排期窗口" : n.dueDate || "待定",
+        subtitle: closed
+          ? `[${n.status}] ${n.dueDate || "已结束"}`
+          : n.status === "待通知"
+          ? "待排期窗口"
+          : n.dueDate || "待定",
         onExecute: () => {
           onInspectNode(n.nodeCode);
           onClose();
@@ -355,12 +491,7 @@ export const CommandPalette: React.FC<Props> = ({
     onClose,
     onInspectNode,
     onNavigateView,
-    onOpenCaseIntake,
     onOpenMatter,
-    onOpenPocket,
-    onOpenReportsTab,
-    onOpenScheduleTab,
-    onOpenSettings,
     onSelectDossierEntry,
   ]);
 
