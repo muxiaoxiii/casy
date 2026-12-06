@@ -499,6 +499,21 @@ pub async fn export_html_snapshot_to_png(
     .map_err(err_str)
 }
 
+#[tauri::command]
+pub fn hydrate_keepsake_html_cmd(html: String) -> String {
+    reports::hydrate_keepsake_html(&html)
+}
+
+#[tauri::command]
+pub fn export_html_snapshot_to_html(
+    state: State<'_, AppState>,
+    file_stem: String,
+    html: String,
+) -> Result<ExportResult, String> {
+    let cfg = state.config_snapshot();
+    reports::export_html_snapshot_to_html(&cfg, &file_stem, &html).map_err(err_str)
+}
+
 // ─── Emotional Rhythm, Top-3 Pins & Focus Space ───
 
 #[tauri::command]
@@ -1000,6 +1015,16 @@ pub fn agent_delete_session(state: State<'_, AppState>, session_id: String) -> R
 }
 
 #[tauri::command]
+pub fn agent_rename_session(
+    state: State<'_, AppState>,
+    session_id: String,
+    title: String,
+) -> Result<AgentSessionMeta, String> {
+    let cfg = state.config_snapshot();
+    sessions::rename_session(&cfg.sessions_dir, &session_id, &title).map_err(err_str)
+}
+
+#[tauri::command]
 pub async fn agent_compact_session(
     state: State<'_, AppState>,
     session_id: String,
@@ -1289,6 +1314,26 @@ pub fn quick_todo_delete(state: State<'_, AppState>, id: i64) -> Result<bool, St
     let cfg = state.config_snapshot();
     let wb = workbench_db::open_workbench_conn(&cfg.workbench_db_path).map_err(err_str)?;
     workbench_db::delete_quick_todo(&wb, id).map_err(err_str)
+}
+
+#[tauri::command]
+pub fn quick_todo_update(
+    state: State<'_, AppState>,
+    id: i64,
+    title: Option<String>,
+    matter_code: Option<String>,
+    due_date: Option<String>,
+) -> Result<QuickTodo, String> {
+    let cfg = state.config_snapshot();
+    let wb = workbench_db::open_workbench_conn(&cfg.workbench_db_path).map_err(err_str)?;
+    workbench_db::update_quick_todo(
+        &wb,
+        id,
+        title.as_deref(),
+        matter_code.as_deref(),
+        due_date.as_deref(),
+    )
+    .map_err(err_str)
 }
 
 #[tauri::command]

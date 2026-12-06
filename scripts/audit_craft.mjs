@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
+const STRICT = process.argv.includes("--strict");
 
 function walk(dir, exts, out = []) {
   if (!fs.existsSync(dir)) return out;
@@ -79,7 +80,22 @@ for (const file of coreUiFiles) {
   });
 }
 
-// 3. Every modal / drawer component uses useOverlayEscape
+// 3. Zero native <select> elements in src/ (enforce CustomSelect everywhere)
+const nativeSelectRegex = /<select\b/;
+const allSrcTsxFiles = walk(path.join(ROOT, "src"), [".ts", ".tsx"]);
+for (const file of allSrcTsxFiles) {
+  const rel = path.relative(ROOT, file);
+  const lines = fs.readFileSync(file, "utf8").split("\n");
+  lines.forEach((line, idx) => {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("*")) return;
+    if (nativeSelectRegex.test(line)) {
+      failures.push(`[native-select] ${rel}:${idx + 1}: replace <select> with <CustomSelect>`);
+    }
+  });
+}
+
+// 4. Every modal / drawer / popover component uses useOverlayEscape
 const requiredEscapeFiles = [
   "src/components/ShortcutHelpModal.tsx",
   "src/components/WorkflowStudioModal.tsx",
@@ -92,6 +108,9 @@ const requiredEscapeFiles = [
   "src/components/CaseIntakeModal.tsx",
   "src/components/OmniPocketModal.tsx",
   "src/components/DossierOrganizerModal.tsx",
+  "src/components/FilterPillBar.tsx",
+  "src/components/ui/Primitives.tsx",
+  "src/dadaduck/Dialog.tsx",
 ];
 
 for (const rel of requiredEscapeFiles) {
@@ -106,15 +125,37 @@ for (const rel of requiredEscapeFiles) {
   }
 }
 
-// 4. Every interactive keyboard file guards IME composition
+// DossierView also renders savingViewOpen and syncDrawerOpen modals
+{
+  const rel = "src/views/DossierView.tsx";
+  const full = path.join(ROOT, rel);
+  if (!fs.existsSync(full)) {
+    failures.push(`[escape-missing-file] ${rel}`);
+  } else {
+    const src = fs.readFileSync(full, "utf8");
+    if (!src.includes("useOverlayEscape(savingViewOpen") || !src.includes("useOverlayEscape(syncDrawerOpen")) {
+      failures.push(`[escape-guard] ${rel} missing useOverlayEscape for savingViewOpen / syncDrawerOpen modals`);
+    }
+  }
+}
+
+// 5. Every interactive keyboard file & inline onKeyDown handler guards IME composition
 const requiredImeFiles = [
   "src/App.tsx",
-  "src/views/schedule/ScheduleLedger.tsx",
+  "src/views/TodayView.tsx",
   "src/views/CasesView.tsx",
+  "src/views/cases/CaseEventsTimeline.tsx",
+  "src/views/schedule/ScheduleLedger.tsx",
+  "src/views/schedule/ScheduleBoard.tsx",
   "src/views/DossierView.tsx",
   "src/views/dossier/DossierSplitPreview.tsx",
   "src/components/NodeInspectorDrawer.tsx",
   "src/components/AgentDrawer.tsx",
+  "src/components/CommandPalette.tsx",
+  "src/components/CaseIntakeModal.tsx",
+  "src/components/OmniComposer.tsx",
+  "src/components/ui/Primitives.tsx",
+  "src/dadaduck/components/QueueItemCard.tsx",
 ];
 
 for (const rel of requiredImeFiles) {
@@ -126,7 +167,17 @@ for (const rel of requiredImeFiles) {
   const src = fs.readFileSync(full, "utf8");
   if (!src.includes("isImeComposing")) {
     failures.push(`[ime-guard] ${rel} does not call isImeComposing`);
+    continue;
   }
+  const lines = src.split("\n");
+  lines.forEach((line, idx) => {
+    if (/onKeyDown=\{(?:async\s*)?\([^)]*\)\s*=>/.test(line)) {
+      const windowText = lines.slice(idx, idx + 8).join("\n");
+      if (!windowText.includes("isImeComposing")) {
+        failures.push(`[ime-inline-handler] ${rel}:${idx + 1} inline onKeyDown missing isImeComposing guard`);
+      }
+    }
+  });
 }
 
 if (failures.length > 0) {
@@ -135,5 +186,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  `[audit_craft] PASS: 0 sensitive hits, 0 hardcoded white text in core UI, ${requiredEscapeFiles.length} overlay Escape guards verified, ${requiredImeFiles.length} IME guards verified.`
+  `[audit_craft${STRICT ? ":strict" : ""}] PASS: 0 sensitive hits, 0 hardcoded white text in core UI, ${requiredEscapeFiles.length + 1} Escape checks, ${requiredImeFiles.length} IME checks, native <select> check passed.`
 );

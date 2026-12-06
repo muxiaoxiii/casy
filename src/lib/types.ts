@@ -5,6 +5,30 @@ export type ViewId =
   | "dossier"
   | "reports";
 
+export type MatterDetailTab = "plan" | "dossier" | "contacts" | "profile";
+export type CaseViewTab = MatterDetailTab;
+
+export interface NodeOptimisticPatch {
+  title?: string;
+  nodeKind?: string;
+  dateCertainty?: string;
+  startDate?: string;
+  dueDate?: string;
+  dueTime?: string;
+  windowLabel?: string;
+  status?: string;
+  reviewStatus?: string;
+  assignee?: string;
+  progressPct?: number;
+  progressNote?: string;
+  nextAction?: string;
+  sourceRef?: string;
+  clientVisible?: boolean;
+  internalDraftStart?: string;
+  internalReviewDate?: string;
+  sendClientDate?: string;
+}
+
 export type ThemeId =
   | "rice-paper"
   | "judicial-light"
@@ -1732,4 +1756,21 @@ export interface DossierSyncChange {
   detail: string;
   acknowledged: boolean;
   detectedAt: string;
+}
+
+export interface DadaLegacyExportInput {
+  path: string;
+  caseNumber?: string | null;
+}
+
+export interface DadaDuckIngestResult {
+  matterCode: string;
+  createdNewMatter: boolean;
+  registeredCount: number;
+  eventLogged: boolean;
+  inferredServiceMode: string;
+  primaryFilePath?: string | null;
+  allFilePaths: string[];
+  caseNumber?: string | null;
+  courtName?: string | null;
 }

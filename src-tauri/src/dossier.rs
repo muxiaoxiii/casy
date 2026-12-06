@@ -3436,6 +3436,206 @@ fn decode_zip_filename(raw: &[u8]) -> String {
     decoded.into_owned()
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = s[..end].to_string();
+    out.push_str("\n\n…（预览已截断，完整正文请用原件打开）");
+    out
+}
+
+fn unescape_xml_entities_preview(input: &str) -> String {
+    input
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&#10;", "\n")
+        .replace("&#13;", "")
+        .replace("&nbsp;", " ")
+}
+
+fn strip_xml_tags_preview(xml: &str, break_tags: &[&str], space_tags: &[&str]) -> String {
+    let mut normalized = xml.to_string();
+    for tag in break_tags {
+        normalized = normalized.replace(tag, "\n");
+    }
+    for tag in space_tags {
+        normalized = normalized.replace(tag, " ");
+    }
+    let mut out = String::with_capacity(normalized.len().min(32_768));
+    let mut in_tag = false;
+    for ch in normalized.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    let unescaped = unescape_xml_entities_preview(&out);
+    unescaped
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+const MAX_PREVIEW_XML_BYTES: u64 = 512 * 1024;
+const MAX_OFD_TOTAL_XML_BYTES: usize = 2 * 1024 * 1024;
+
+fn read_zip_entry_bounded<R: Read>(entry: R, max_bytes: u64) -> Option<Vec<u8>> {
+    let mut buf = Vec::with_capacity((max_bytes as usize).min(65_536));
+    entry.take(max_bytes).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn extract_docx_text_preview(path: &Path, max_bytes: usize) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let mut parts = Vec::new();
+    for entry_name in ["word/header1.xml", "word/document.xml", "word/footer1.xml"] {
+        if let Ok(entry) = archive.by_name(entry_name) {
+            if let Some(buf) = read_zip_entry_bounded(entry, MAX_PREVIEW_XML_BYTES) {
+                let raw = String::from_utf8_lossy(&buf);
+                let txt = strip_xml_tags_preview(
+                    &raw,
+                    &["</w:p>", "</w:tr>", "<w:br/>", "<w:br />"],
+                    &["</w:tc>", "<w:tab/>", "<w:tab />"],
+                );
+                if !txt.trim().is_empty() {
+                    parts.push(txt);
+                }
+            }
+        }
+    }
+    let joined = parts.join("\n");
+    if joined.trim().is_empty() {
+        None
+    } else {
+        Some(truncate_utf8_bytes(&joined, max_bytes))
+    }
+}
+
+fn extract_xlsx_text_preview(path: &Path, max_bytes: usize) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let mut chunks = Vec::new();
+
+    if let Ok(wb) = archive.by_name("xl/workbook.xml") {
+        if let Some(buf) = read_zip_entry_bounded(wb, MAX_PREVIEW_XML_BYTES) {
+            let xml = String::from_utf8_lossy(&buf);
+            if let Ok(re) = Regex::new(r#"name="([^"]+)""#) {
+                let sheets: Vec<String> = re
+                    .captures_iter(&xml)
+                    .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
+                    .take(16)
+                    .collect();
+                if !sheets.is_empty() {
+                    chunks.push(format!("[工作表: {}]", sheets.join(", ")));
+                }
+            }
+        }
+    }
+
+    let has_shared = if let Ok(ss) = archive.by_name("xl/sharedStrings.xml") {
+        if let Some(buf) = read_zip_entry_bounded(ss, MAX_PREVIEW_XML_BYTES) {
+            let xml = String::from_utf8_lossy(&buf);
+            let text = strip_xml_tags_preview(&xml, &["</si>", "</t>"], &[]);
+            if !text.is_empty() {
+                chunks.push(text);
+            }
+        }
+        true
+    } else {
+        false
+    };
+
+    if !has_shared {
+        for idx in 1..=3 {
+            let name = format!("xl/worksheets/sheet{}.xml", idx);
+            if let Ok(sh) = archive.by_name(&name) {
+                if let Some(buf) = read_zip_entry_bounded(sh, MAX_PREVIEW_XML_BYTES) {
+                    let xml = String::from_utf8_lossy(&buf);
+                    let text = strip_xml_tags_preview(&xml, &["</row>"], &["</c>"]);
+                    if !text.is_empty() {
+                        chunks.push(text);
+                    }
+                }
+            }
+        }
+    }
+
+    let joined = chunks.join("\n");
+    if joined.trim().is_empty() {
+        None
+    } else {
+        Some(truncate_utf8_bytes(&joined, max_bytes))
+    }
+}
+
+fn extract_ofd_text_preview(path: &Path, max_bytes: usize) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let mut content_names: Vec<String> = (0..archive.len())
+        .filter_map(|i| {
+            let entry = archive.by_index(i).ok()?;
+            let name = entry.name().to_string();
+            if name.ends_with("Content.xml") || name.ends_with("Document.xml") {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+    content_names.sort();
+
+    let re_text_code =
+        Regex::new(r"(?s)<(?:ofd:)?TextCode\b[^>]*>(.*?)</(?:ofd:)?TextCode>").ok()?;
+
+    let mut lines = Vec::new();
+    let mut total_bytes_read = 0usize;
+    for name in content_names.into_iter().take(12) {
+        if total_bytes_read >= MAX_OFD_TOTAL_XML_BYTES {
+            break;
+        }
+        let remaining = (MAX_OFD_TOTAL_XML_BYTES - total_bytes_read) as u64;
+        let cap = MAX_PREVIEW_XML_BYTES.min(remaining);
+        if let Ok(entry) = archive.by_name(&name) {
+            if let Some(buf) = read_zip_entry_bounded(entry, cap) {
+                total_bytes_read += buf.len();
+                let xml = String::from_utf8_lossy(&buf);
+                let mut page_tokens = Vec::new();
+                for cap in re_text_code.captures_iter(&xml) {
+                    if let Some(m) = cap.get(1) {
+                        let t = unescape_xml_entities_preview(m.as_str()).trim().to_string();
+                        if !t.is_empty() {
+                            page_tokens.push(t);
+                        }
+                    }
+                }
+                if !page_tokens.is_empty() {
+                    lines.push(page_tokens.join(" "));
+                }
+            }
+        }
+    }
+
+    let joined = lines.join("\n");
+    if joined.trim().is_empty() {
+        None
+    } else {
+        Some(truncate_utf8_bytes(&joined, max_bytes))
+    }
+}
+
 pub fn inspect_file_content(wb: Option<&Connection>, full_path: &str) -> Result<DossierInspectResult> {
     let p = Path::new(full_path);
     let ext = p
@@ -3489,6 +3689,21 @@ pub fn inspect_file_content(wb: Option<&Connection>, full_path: &str) -> Result<
                 buf.truncate(n);
                 text_preview = Some(String::from_utf8_lossy(&buf).to_string());
             }
+        }
+    } else if ext == "docx" {
+        if let Some(txt) = extract_docx_text_preview(p, 24 * 1024) {
+            preview_kind = "text".into();
+            text_preview = Some(txt);
+        }
+    } else if ext == "xlsx" {
+        if let Some(txt) = extract_xlsx_text_preview(p, 24 * 1024) {
+            preview_kind = "text".into();
+            text_preview = Some(txt);
+        }
+    } else if ext == "ofd" {
+        if let Some(txt) = extract_ofd_text_preview(p, 24 * 1024) {
+            preview_kind = "text".into();
+            text_preview = Some(txt);
         }
     } else if ext == "zip" {
         preview_kind = "zip".into();
@@ -4476,5 +4691,91 @@ mod tests {
         assert!(doc_xml.contains("证明专利权合法有效"));
         assert!(doc_xml.contains("1-2"));
         assert!(doc_xml.contains("3-5"));
+    }
+
+    #[test]
+    fn test_inspect_file_content_extracts_docx_xlsx_ofd_text_preview() {
+        use std::io::Write;
+        let dir = TempDir::new().unwrap();
+
+        // 1. .docx
+        let docx_path = dir.path().join("民事答辩状.docx");
+        {
+            let f = File::create(&docx_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::FileOptions::default();
+            zw.start_file("word/document.xml", opts).unwrap();
+            zw.write_all(
+                r#"<w:document><w:body><w:p><w:r><w:t>民事答辩状（一审）&amp; 证据说明</w:t></w:r></w:p></w:body></w:document>"#.as_bytes(),
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let docx_res = inspect_file_content(None, &docx_path.to_string_lossy()).unwrap();
+        assert_eq!(docx_res.preview_kind, "text");
+        let docx_txt = docx_res.text_preview.unwrap();
+        assert!(docx_txt.contains("民事答辩状（一审）& 证据说明"), "got: {docx_txt}");
+
+        // 2. .ofd
+        let ofd_path = dir.path().join("电子送达回执.ofd");
+        {
+            let f = File::create(&ofd_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::FileOptions::default();
+            zw.start_file("Doc_0/Pages/Page_0/Content.xml", opts).unwrap();
+            zw.write_all(
+                r#"<ofd:Page><ofd:TextCode>示例知识产权法院</ofd:TextCode><ofd:TextCode>（2026）示例知民初108号</ofd:TextCode></ofd:Page>"#.as_bytes(),
+            )
+            .unwrap();
+            zw.finish().unwrap();
+        }
+        let ofd_res = inspect_file_content(None, &ofd_path.to_string_lossy()).unwrap();
+        assert_eq!(ofd_res.preview_kind, "text");
+        let ofd_txt = ofd_res.text_preview.unwrap();
+        assert!(ofd_txt.contains("示例知识产权法院") && ofd_txt.contains("（2026）示例知民初108号"));
+
+        // 3. .xlsx
+        let xlsx_path = dir.path().join("费用明细.xlsx");
+        {
+            let f = File::create(&xlsx_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::FileOptions::default();
+            zw.start_file("xl/workbook.xml", opts).unwrap();
+            zw.write_all(r#"<workbook><sheets><sheet name="汇总"/></sheets></workbook>"#.as_bytes()).unwrap();
+            zw.start_file("xl/sharedStrings.xml", opts).unwrap();
+            zw.write_all(r#"<sst><si><t>官费收据</t></si><si><t>已核对</t></si></sst>"#.as_bytes()).unwrap();
+            zw.finish().unwrap();
+        }
+        let xlsx_res = inspect_file_content(None, &xlsx_path.to_string_lossy()).unwrap();
+        assert_eq!(xlsx_res.preview_kind, "text");
+        let xlsx_txt = xlsx_res.text_preview.unwrap();
+        assert!(xlsx_txt.contains("[工作表: 汇总]") && xlsx_txt.contains("官费收据"));
+    }
+
+    #[test]
+    fn test_inspect_file_content_bounds_large_compressed_docx_xml() {
+        use std::io::Write;
+        let dir = TempDir::new().unwrap();
+        let big_docx = dir.path().join("超大专利说明书.docx");
+        {
+            let f = File::create(&big_docx).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::FileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("word/document.xml", opts).unwrap();
+            zw.write_all(b"<w:document><w:body>").unwrap();
+            // Write ~2.4 MB of repetitive XML payload to exercise bounded zip entry read
+            let para = "<w:p><w:r><w:t>技术特征对比分析段落甲乙丙丁</w:t></w:r></w:p>".as_bytes();
+            for _ in 0..35_000 {
+                zw.write_all(para).unwrap();
+            }
+            zw.write_all(b"</w:body></w:document>").unwrap();
+            zw.finish().unwrap();
+        }
+        let res = inspect_file_content(None, &big_docx.to_string_lossy()).unwrap();
+        assert_eq!(res.preview_kind, "text");
+        let txt = res.text_preview.unwrap();
+        assert!(txt.contains("技术特征对比分析段落甲乙丙丁"));
+        assert!(txt.len() <= 24 * 1024 + 128, "preview exceeded bound: {}", txt.len());
     }
 }

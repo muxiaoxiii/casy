@@ -4,11 +4,11 @@ use casy_next_lib::commands::AppState;
 use casy_next_lib::config::{self, AppConfig};
 use casy_next_lib::dadaduck::browser_fallback::{self, FallbackManager};
 use casy_next_lib::dadaduck::models::{
-    AndroidStorageMode, AppSettings, LawyerProfile, RenameTemplate, SubdirMode,
+    AndroidStorageMode, AppSettings, LawyerProfile, LegacyExportInput, RenameTemplate, SubdirMode,
 };
 use casy_next_lib::dadaduck::queue::{ProgressSink, QueueManager};
 use casy_next_lib::dadaduck::{
-    self, ingest_item_with_connections, match_text_to_matter, renamer, store,
+    self, ingest_item_with_connections, match_text_to_matter, renamer, store, ImportTaskDocsResult,
 };
 use casy_next_lib::db;
 use casy_next_lib::deadlines;
@@ -425,6 +425,15 @@ async fn dispatch_rpc(cmd: &str, args: Value, ctx: &Arc<BridgeContext>) -> Resul
             .map_err(err_str)?;
             to_json(res)
         }
+        "hydrate_keepsake_html_cmd" => {
+            let html = req_str(&args, "html", "html")?;
+            Ok(Value::String(reports::hydrate_keepsake_html(&html)))
+        }
+        "export_html_snapshot_to_html" => {
+            let file_stem = req_str(&args, "fileStem", "file_stem")?;
+            let html = req_str(&args, "html", "html")?;
+            to_json(reports::export_html_snapshot_to_html(&cfg, &file_stem, &html).map_err(err_str)?)
+        }
 
         // ─── Rhythm & Focus ───
         "get_today_rhythm" => {
@@ -828,6 +837,23 @@ async fn dispatch_rpc(cmd: &str, args: Value, ctx: &Arc<BridgeContext>) -> Resul
             let wb = workbench_db::open_workbench_conn(&cfg.workbench_db_path).map_err(err_str)?;
             to_json(workbench_db::delete_quick_todo(&wb, id).map_err(err_str)?)
         }
+        "quick_todo_update" => {
+            let id = opt_i64(&args, "id", "id").ok_or_else(|| "缺少 id".to_string())?;
+            let title = opt_str(&args, "title", "title");
+            let mc = opt_str(&args, "matterCode", "matter_code");
+            let dd = opt_str(&args, "dueDate", "due_date");
+            let wb = workbench_db::open_workbench_conn(&cfg.workbench_db_path).map_err(err_str)?;
+            to_json(
+                workbench_db::update_quick_todo(
+                    &wb,
+                    id,
+                    title.as_deref(),
+                    mc.as_deref(),
+                    dd.as_deref(),
+                )
+                .map_err(err_str)?,
+            )
+        }
 
         // ─── 4-Track Procedures & Intake ───
         "list_procedure_tracks" => to_json(procedures::list_procedure_tracks()),
@@ -970,6 +996,11 @@ async fn dispatch_rpc(cmd: &str, args: Value, ctx: &Arc<BridgeContext>) -> Resul
             let sid = req_str(&args, "sessionId", "session_id")?;
             sessions::delete_session(&cfg.sessions_dir, &sid).map_err(err_str)?;
             Ok(Value::Null)
+        }
+        "agent_rename_session" => {
+            let sid = req_str(&args, "sessionId", "session_id")?;
+            let title = req_str(&args, "title", "title")?;
+            to_json(sessions::rename_session(&cfg.sessions_dir, &sid, &title).map_err(err_str)?)
         }
         "agent_compact_session" => {
             let sid = req_str(&args, "sessionId", "session_id")?;
@@ -1184,6 +1215,39 @@ async fn dispatch_rpc(cmd: &str, args: Value, ctx: &Arc<BridgeContext>) -> Resul
             )))
         }
         "dadaduck_scan_legacy_documents" => Ok(Value::Array(vec![])),
+        "dadaduck_open_legacy_document" => {
+            let path = req_str(&args, "path", "path")?;
+            if !Path::new(&path).is_file() {
+                return Err("旧归档文件不存在或不可访问".into());
+            }
+            Ok(Value::Null)
+        }
+        "dadaduck_export_legacy_documents" => {
+            let items: Vec<LegacyExportInput> = req_typed(&args, "items", "items")?;
+            to_json(dd_queue.export_legacy_documents(items).await)
+        }
+        "dadaduck_import_task_documents" => {
+            let task_id = req_str(&args, "taskId", "task_id")?;
+            let paths: Vec<String> = req_typed(&args, "paths", "paths")?;
+            let mut imported = 0usize;
+            let mut errors = Vec::new();
+            for raw_path in paths {
+                let p = std::path::PathBuf::from(&raw_path);
+                let suggested = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("document")
+                    .to_string();
+                match dd_queue
+                    .ingest_captured_file(&task_id, &p, &suggested, None, false, &HeadlessProgressSink)
+                    .await
+                {
+                    Ok(_) => imported += 1,
+                    Err(err) => errors.push(format!("{suggested}：{err}")),
+                }
+            }
+            to_json(ImportTaskDocsResult { imported, errors })
+        }
         "dadaduck_supports_embedded_fallback" => {
             Ok(Value::Bool(browser_fallback::supports_embedded_fallback()))
         }

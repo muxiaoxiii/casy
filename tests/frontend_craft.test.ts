@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import { isStatutoryLocked } from "../src/lib/nodeSemantics.ts";
 import { parseMarkdownBlocks, tokenizeInlineSegments } from "../src/lib/richMarkdownCore.ts";
 import { loadViewMemory, saveViewMemory } from "../src/lib/viewMemory.ts";
+
+const ROOT = path.resolve(import.meta.dirname, "..");
 
 test("isStatutoryLocked locks statutory deadlines, hearings, and official dates", () => {
   assert.equal(isStatutoryLocked({ nodeKind: "法定期限", dateCertainty: "内部目标" }), true);
@@ -92,5 +96,84 @@ test("viewMemory serializes, merges partial object defaults, and degrades safely
     assert.equal(loadViewMemory("broken", "fallback"), "fallback");
   } finally {
     (globalThis as { window?: unknown }).window = prevWindow;
+  }
+});
+
+test("themes.css defines --c-on-solid for all 6 themes and Primitives.tsx uses var(--c-on-solid)", () => {
+  const themesCss = fs.readFileSync(path.join(ROOT, "src/styles/themes.css"), "utf8");
+  for (const themeId of [
+    "rice-paper",
+    "judicial-light",
+    "chambers-dark",
+    "celadon",
+    "vellum-sand",
+    "obsidian-gold",
+  ]) {
+    const blockMatch = themesCss.match(new RegExp(`html\\[data-theme="${themeId}"\\]\\s*\\{([\\s\\S]*?)\\}`));
+    assert.ok(blockMatch, `Missing theme block for ${themeId}`);
+    assert.ok(blockMatch[1].includes("--c-on-solid:"), `Missing --c-on-solid in theme ${themeId}`);
+  }
+
+  const primitivesSrc = fs.readFileSync(path.join(ROOT, "src/components/ui/Primitives.tsx"), "utf8");
+  assert.equal(primitivesSrc.includes('stroke="#fff"'), false);
+  assert.equal(primitivesSrc.includes('stroke="var(--c-on-solid)"'), true);
+});
+
+test("CustomSelect uses createPortal, fixed rect flip-up positioning, zIndex >= 130, searchable >= 12, Home/End, and IME guard", () => {
+  const src = fs.readFileSync(path.join(ROOT, "src/components/ui/Primitives.tsx"), "utf8");
+  assert.equal(src.includes("createPortal("), true);
+  assert.equal(src.includes("document.body"), true);
+  assert.equal(src.includes('position: "fixed"'), true);
+  assert.equal(src.includes("getBoundingClientRect()"), true);
+  assert.equal(src.includes("spaceBelow < 280"), true);
+  const zMatch = src.match(/zIndex:\s*(\d+)/);
+  assert.ok(zMatch && Number(zMatch[1]) >= 130, "CustomSelect portal zIndex must be >= 130");
+  assert.equal(src.includes("options.length >= 12"), true);
+  assert.equal(src.includes('"Home"') && src.includes('"End"'), true);
+  assert.equal(src.includes("isImeComposing(e)"), true);
+});
+
+test("dev_bridge.rs and src/lib/ipc.ts achieve 100% command parity with src-tauri/src/lib.rs", () => {
+  const libRs = fs.readFileSync(path.join(ROOT, "src-tauri/src/lib.rs"), "utf8");
+  const devBridgeRs = fs.readFileSync(path.join(ROOT, "src-tauri/src/bin/dev_bridge.rs"), "utf8");
+  const ipcTs = fs.readFileSync(path.join(ROOT, "src/lib/ipc.ts"), "utf8");
+
+  const handlerBlockMatch = libRs.match(/generate_handler!\[([\s\S]*?)\]/);
+  assert.ok(handlerBlockMatch, "Could not locate generate_handler![] in lib.rs");
+  const registeredCmds = [...handlerBlockMatch[1].matchAll(/(?:commands|dadaduck)::([a-z0-9_]+)/g)].map(
+    (m) => m[1]
+  );
+  assert.ok(registeredCmds.length > 150);
+
+  for (const cmd of registeredCmds) {
+    assert.equal(
+      devBridgeRs.includes(`"${cmd}"`),
+      true,
+      `dev_bridge.rs missing handler for ${cmd}`
+    );
+    assert.equal(
+      ipcTs.includes(`"${cmd}"`),
+      true,
+      `src/lib/ipc.ts missing typed api wrapper for ${cmd}`
+    );
+  }
+});
+
+test("App.tsx guards CaseIntakeModal drag-drop, lazy-loads heavy modals, and re-throws on updateNodeOptimistic failure", () => {
+  const appSrc = fs.readFileSync(path.join(ROOT, "src/App.tsx"), "utf8");
+  assert.equal(appSrc.includes("caseIntakeOpenRef.current"), true);
+  assert.equal(appSrc.includes("throw e;"), true);
+  for (const lazyComp of [
+    "OmniPocketModal",
+    "NodeInspectorDrawer",
+    "TaskCreateModal",
+    "DadaDuckBackgroundHost",
+    "CommandPalette",
+  ]) {
+    assert.equal(
+      appSrc.includes(`const ${lazyComp} = React.lazy(`),
+      true,
+      `App.tsx should lazy-load ${lazyComp}`
+    );
   }
 });

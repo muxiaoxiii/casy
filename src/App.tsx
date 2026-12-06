@@ -15,15 +15,10 @@ import {
   UploadCloud,
   X,
 } from "lucide-react";
-import { CommandPalette } from "./components/CommandPalette";
-import { DadaDuckBackgroundHost } from "./components/DadaDuckBackgroundHost";
-import { DadaDuckEasterEgg, type DuckDeliveryEvent } from "./components/DadaDuckEasterEgg";
-import { NodeInspectorDrawer } from "./components/NodeInspectorDrawer";
-import { NodeRecommendationPanel } from "./components/NodeRecommendationPanel";
-import { OmniPocketModal } from "./components/OmniPocketModal";
+import { type DuckDeliveryEvent, DadaDuckEasterEgg } from "./components/DadaDuckEasterEgg";
 import { ShortcutHelpModal } from "./components/ShortcutHelpModal";
 import { Sidebar } from "./components/Sidebar";
-import { TaskCreateModal, type TaskCreatePreset } from "./components/TaskCreateModal";
+import type { TaskCreatePreset } from "./components/TaskCreateModal";
 import { WaxSealToast, type WaxSealNotification } from "./components/WaxSealToast";
 import { isInternalDragActive } from "./lib/dragState";
 import { api, isTauriRuntime, localTodayYmd } from "./lib/ipc";
@@ -38,8 +33,10 @@ import {
   type EcosystemHealth,
   type FeishuConfigStatus,
   type Matter,
+  type MatterDetailTab,
   type MatterProcedureBundle,
   type NodeItem,
+  type NodeOptimisticPatch,
   type SandboxStatus,
   type ThemeId,
   type TodayRhythm,
@@ -68,6 +65,24 @@ const CaseIntakeModal = React.lazy(() =>
 );
 const SettingsModal = React.lazy(() =>
   import("./components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
+);
+const CommandPalette = React.lazy(() =>
+  import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette }))
+);
+const DadaDuckBackgroundHost = React.lazy(() =>
+  import("./components/DadaDuckBackgroundHost").then((m) => ({ default: m.DadaDuckBackgroundHost }))
+);
+const NodeInspectorDrawer = React.lazy(() =>
+  import("./components/NodeInspectorDrawer").then((m) => ({ default: m.NodeInspectorDrawer }))
+);
+const NodeRecommendationPanel = React.lazy(() =>
+  import("./components/NodeRecommendationPanel").then((m) => ({ default: m.NodeRecommendationPanel }))
+);
+const OmniPocketModal = React.lazy(() =>
+  import("./components/OmniPocketModal").then((m) => ({ default: m.OmniPocketModal }))
+);
+const TaskCreateModal = React.lazy(() =>
+  import("./components/TaskCreateModal").then((m) => ({ default: m.TaskCreateModal }))
 );
 
 const VIEW_TITLES: Record<ViewId, string> = {
@@ -112,6 +127,8 @@ export const App: React.FC = () => {
   const [dadaduckRunningCount, setDadaduckRunningCount] = useState<number>(0);
   const [duckProfilesOpen, setDuckProfilesOpen] = useState<boolean>(false);
   const [caseIntakeOpen, setCaseIntakeOpen] = useState<boolean>(false);
+  const caseIntakeOpenRef = useRef(false);
+  caseIntakeOpenRef.current = caseIntakeOpen;
   const [caseIntakeSeedText, setCaseIntakeSeedText] = useState<string>("");
   const [taskCreateOpen, setTaskCreateOpen] = useState<boolean>(false);
   const [taskCreatePreset, setTaskCreatePreset] = useState<TaskCreatePreset | null>(null);
@@ -164,6 +181,7 @@ export const App: React.FC = () => {
 
   // Cross-view selection navigation
   const [focusedMatter, setFocusedMatter] = useState<string | null>(null);
+  const [focusedMatterTab, setFocusedMatterTab] = useState<MatterDetailTab | undefined>(undefined);
   const [dossierMatterFilter, setDossierMatterFilter] = useState<string | undefined>(undefined);
   const [dossierEntryTarget, setDossierEntryTarget] = useState<number | null>(null);
   const [pendingAiPrompt, setPendingAiPrompt] = useState<{ text: string; matterCode?: string } | null>(null);
@@ -239,27 +257,8 @@ export const App: React.FC = () => {
   const updateNodeOptimistic = useCallback(
     async (
       nodeCode: string,
-      patch: {
-        title?: string;
-        nodeKind?: string;
-        dateCertainty?: string;
-        startDate?: string;
-        dueDate?: string;
-        dueTime?: string;
-        windowLabel?: string;
-        status?: string;
-        reviewStatus?: string;
-        assignee?: string;
-        progressPct?: number;
-        progressNote?: string;
-        nextAction?: string;
-        sourceRef?: string;
-        clientVisible?: boolean;
-        internalDraftStart?: string;
-        internalReviewDate?: string;
-        sendClientDate?: string;
-      }
-    ) => {
+      patch: NodeOptimisticPatch
+    ): Promise<NodeItem | void> => {
       const todayYmd = dashboard?.today || localTodayYmd();
       let prevSnapshot: NodeItem[] = [];
       setNodes((cur) => {
@@ -478,6 +477,22 @@ export const App: React.FC = () => {
     }
   }, [syncingFeishu, sandboxStatus?.sandboxMode, openFeishuSettings, refreshFeishuAndHealth, triggerSeal]);
 
+  const handleToggleSandbox = useCallback(async () => {
+    try {
+      const cur = await api.getSandboxStatus().catch(() => sandboxStatus);
+      const next = await api.setSandboxMode(!cur?.sandboxMode);
+      setSandboxStatus(next);
+      await Promise.all([refreshWorkbench(), refreshFeishuAndHealth()]);
+      triggerSeal(
+        next.sandboxMode ? "已切换至沙盒演练模式" : "已切回正式工作区模式",
+        next.sandboxMode ? "真实数据库与飞书同步已物理隔离" : "已恢复连接本地工作区数据源",
+        "gold"
+      );
+    } catch (e) {
+      triggerSeal("沙盒模式切换失败", String(e), "oxblood");
+    }
+  }, [sandboxStatus, refreshWorkbench, refreshFeishuAndHealth, triggerSeal]);
+
   // Global keyboard shortcuts: ⌘K palette, ⌘J AI drawer, ⌘N Task Create, ⌘I Omni-Pocket, ⌘⇧N Case Intake, ⌘\ Sidebar, ⌘, Settings, ⌘⇧S sync Feishu, ⌘1..5 views, ? Shortcut Help
   useEffect(() => {
     const viewOrder: ViewId[] = ["today", "schedule", "cases", "dossier", "reports"];
@@ -549,12 +564,12 @@ export const App: React.FC = () => {
           const t = event.payload.type;
           if (t === "enter") {
             const hasPaths = "paths" in event.payload && (event.payload.paths?.length ?? 0) > 0;
-            if (hasPaths && !isInternalDragActive()) {
+            if (hasPaths && !isInternalDragActive() && !caseIntakeOpenRef.current) {
               externalFileDragRef.current = true;
               setDragOverWindow(true);
             }
           } else if (t === "over") {
-            if (externalFileDragRef.current && !isInternalDragActive()) {
+            if (externalFileDragRef.current && !isInternalDragActive() && !caseIntakeOpenRef.current) {
               setDragOverWindow(true);
             }
           } else if (t === "leave") {
@@ -563,7 +578,7 @@ export const App: React.FC = () => {
           } else if (t === "drop") {
             externalFileDragRef.current = false;
             setDragOverWindow(false);
-            if (isInternalDragActive()) return;
+            if (isInternalDragActive() || caseIntakeOpenRef.current) return;
             const paths = event.payload.paths ?? [];
             if (paths.length === 0) return;
             const targetMatter =
@@ -637,12 +652,16 @@ export const App: React.FC = () => {
         triggerSeal("已盖章办结", `${node.nodeCode} · ${node.title}`, "oxblood", {
           label: "撤销办结",
           onUndo: async () => {
-            await updateNodeOptimistic(snapshot.nodeCode, {
-              status: snapshot.status,
-              reviewStatus: snapshot.reviewStatus,
-              progressPct: snapshot.progressPct,
-              progressNote: snapshot.progressNote,
-            });
+            try {
+              await updateNodeOptimistic(snapshot.nodeCode, {
+                status: snapshot.status,
+                reviewStatus: snapshot.reviewStatus,
+                progressPct: snapshot.progressPct,
+                progressNote: snapshot.progressNote,
+              });
+            } catch (err) {
+              triggerSeal("撤销办结失败", String(err), "oxblood");
+            }
           },
         });
       } catch (e) {
@@ -663,14 +682,15 @@ export const App: React.FC = () => {
     setPendingAiPrompt({ text: prompt, matterCode });
   };
 
-  const handleOpenMatter = (mc: string) => {
+  const handleOpenMatter = (mc: string, initialTab?: MatterDetailTab) => {
     setFocusedMatter(mc);
+    setFocusedMatterTab(initialTab);
     setActiveView("cases");
   };
 
   const handleJumpToDossier = (mc: string, entryId?: number) => {
     setDossierMatterFilter(mc);
-    if (entryId) setDossierEntryTarget(entryId);
+    setDossierEntryTarget(entryId ?? null);
     setActiveView("dossier");
   };
 
@@ -1065,6 +1085,7 @@ export const App: React.FC = () => {
                 onSeedDemoData={() => void handleSeedDemoData()}
                 onRefresh={refreshWorkbench}
                 onMutated={markMutated}
+                onUpdateNodeOptimistic={updateNodeOptimistic}
                 onOpenMatter={handleOpenMatter}
                 onJumpToDossier={(mc) => handleJumpToDossier(mc)}
                 onInspectNode={(code) => setInspectingNodeCode(code)}
@@ -1088,8 +1109,10 @@ export const App: React.FC = () => {
                   dossierEntries={dossierEntries}
                   procedureBundles={procedureBundles}
                   initialMatterCode={focusedMatter}
+                  initialTab={focusedMatterTab}
                   onRefresh={refreshWorkbench}
                   onMutated={markMutated}
+                  onUpdateNodeOptimistic={updateNodeOptimistic}
                   onJumpToDossier={handleJumpToDossier}
                   onInspectNode={(code) => setInspectingNodeCode(code)}
                   onCompleteNode={handleCompleteNodeWithUndo}
@@ -1219,54 +1242,58 @@ export const App: React.FC = () => {
       </Suspense>
 
       {/* Global Slide-over Node Inspector Drawer */}
-      <NodeInspectorDrawer
-        node={inspectingNode}
-        allNodes={nodes}
-        dossierEntries={dossierEntries}
-        onClose={() => setInspectingNodeCode(null)}
-        onSaved={markMutated}
-        onOpenMatter={handleOpenMatter}
-        onJumpToDossier={handleJumpToDossier}
-        onSelectNode={(code) => setInspectingNodeCode(code)}
-        onCompleteWithUndo={(n) => handleCompleteNodeWithUndo(n, "节点详情抽屉办结")}
-        onDeleted={(code) => {
-          markMutated();
-          triggerSeal("节点已删除", code, "oxblood");
-        }}
-      />
+      <Suspense fallback={null}>
+        <NodeInspectorDrawer
+          node={inspectingNode}
+          allNodes={nodes}
+          dossierEntries={dossierEntries}
+          onClose={() => setInspectingNodeCode(null)}
+          onSaved={markMutated}
+          onOpenMatter={handleOpenMatter}
+          onJumpToDossier={handleJumpToDossier}
+          onSelectNode={(code) => setInspectingNodeCode(code)}
+          onCompleteWithUndo={(n) => handleCompleteNodeWithUndo(n, "节点详情抽屉办结")}
+          onDeleted={(code) => {
+            markMutated();
+            triggerSeal("节点已删除", code, "oxblood");
+          }}
+        />
 
-      <CommandPalette
-        open={cmdOpen}
-        onClose={() => setCmdOpen(false)}
-        matters={matters}
-        nodes={nodes}
-        dossierEntries={dossierEntries}
-        onNavigateView={setActiveView}
-        onOpenMatter={handleOpenMatter}
-        onInspectNode={(code) => setInspectingNodeCode(code)}
-        onOpenPocket={() => handleOpenPocket([])}
-        onOpenCaseIntake={() => handleOpenCaseIntake("")}
-        onOpenTaskCreate={(mode) => handleOpenTaskCreate({ mode: mode ?? "single" })}
-        onOpenSettings={() => {
-          setSettingsInitialTab("appearance");
-          setSettingsOpen(true);
-        }}
-        onOpenAiSettings={() => {
-          setSettingsInitialTab("ai");
-          setSettingsOpen(true);
-        }}
-        onOpenReportsTab={() => handleOpenReports({ tab: "pro" })}
-        onOpenScheduleTab={(tab) => {
-          setScheduleSubTab(tab);
-          setActiveView("schedule");
-        }}
-        onSelectDossierEntry={(id) => {
-          setDossierMatterFilter(undefined);
-          setDossierEntryTarget(id);
-        }}
-        onChangeTheme={setTheme}
-        onAskAi={(q) => handleAskAi(q)}
-      />
+        <CommandPalette
+          open={cmdOpen}
+          onClose={() => setCmdOpen(false)}
+          matters={matters}
+          nodes={nodes}
+          dossierEntries={dossierEntries}
+          onNavigateView={setActiveView}
+          onOpenMatter={handleOpenMatter}
+          onInspectNode={(code) => setInspectingNodeCode(code)}
+          onOpenPocket={() => handleOpenPocket([])}
+          onOpenCaseIntake={() => handleOpenCaseIntake("")}
+          onOpenTaskCreate={(mode) => handleOpenTaskCreate({ mode: mode ?? "single" })}
+          onOpenSettings={() => {
+            setSettingsInitialTab("appearance");
+            setSettingsOpen(true);
+          }}
+          onOpenAiSettings={() => {
+            setSettingsInitialTab("ai");
+            setSettingsOpen(true);
+          }}
+          onOpenReportsTab={() => handleOpenReports({ tab: "pro" })}
+          onOpenScheduleTab={(tab) => {
+            setScheduleSubTab(tab);
+            setActiveView("schedule");
+          }}
+          onSelectDossierEntry={(id) => {
+            setDossierMatterFilter(undefined);
+            setDossierEntryTarget(id);
+          }}
+          onChangeTheme={setTheme}
+          onAskAi={(q) => handleAskAi(q)}
+          onFeishuPush={() => void handleFeishuPush()}
+          onToggleSandbox={() => void handleToggleSandbox()}
+        />
+      </Suspense>
 
       {/* Global macOS Native Drag & Drop Overlay */}
       {dragOverWindow && (
@@ -1374,71 +1401,76 @@ export const App: React.FC = () => {
               </div>
             )}
             <div style={{ padding: 16, overflowY: "auto" }}>
-              <NodeRecommendationPanel
-                request={{
-                  mode: "dossier_entry",
-                  filePath: dropIntake.paths[dropIntake.activeIdx],
-                  matterCode: dropIntake.matterCode,
-                }}
-                matters={matters}
-                onClose={() => setDropIntake(null)}
-                onAdopted={(res) => {
-                  markMutated();
-                  triggerSeal(
-                    `已采纳 ${res.createdNodes.length} 个排期节点`,
-                    dropIntake.paths[dropIntake.activeIdx].split("/").pop(),
-                    "gold"
-                  );
-                  if (dropIntake.activeIdx + 1 < dropIntake.paths.length) {
-                    setDropIntake({ ...dropIntake, activeIdx: dropIntake.activeIdx + 1 });
-                  } else {
-                    setDropIntake(null);
-                  }
-                }}
-              />
+              <Suspense fallback={<div style={{ padding: 20, fontSize: 12.5, color: "var(--c-text-secondary)" }}>加载推荐引擎…</div>}>
+                <NodeRecommendationPanel
+                  request={{
+                    mode: "dossier_entry",
+                    filePath: dropIntake.paths[dropIntake.activeIdx],
+                    matterCode: dropIntake.matterCode,
+                  }}
+                  matters={matters}
+                  onClose={() => setDropIntake(null)}
+                  onAdopted={(res) => {
+                    markMutated();
+                    triggerSeal(
+                      `已采纳 ${res.createdNodes.length} 个排期节点`,
+                      dropIntake.paths[dropIntake.activeIdx].split("/").pop(),
+                      "gold"
+                    );
+                    if (dropIntake.activeIdx + 1 < dropIntake.paths.length) {
+                      setDropIntake({ ...dropIntake, activeIdx: dropIntake.activeIdx + 1 });
+                    } else {
+                      setDropIntake(null);
+                    }
+                  }}
+                />
+              </Suspense>
             </div>
           </div>
         </div>
       )}
 
-      <OmniPocketModal
-        open={pocketOpen}
-        initialPaths={pocketPaths}
-        initialNote={pocketNote}
-        defaultMatterCode={pocketMatter}
-        matters={matters}
-        dadaduckRunningCount={dadaduckRunningCount}
-        onClose={() => setPocketOpen(false)}
-        onMutated={markMutated}
-        onRefreshWorkbench={refreshWorkbench}
-        onTriggerSeal={triggerSeal}
-        onSubmittedCourtSms={handleSubmitCourtSms}
-        onOpenRecommenderForCommitted={(filePath, matterCode) => {
-          setDropIntake({ paths: [filePath], activeIdx: 0, matterCode });
-        }}
-        onOpenProfilesPreset={() => setDuckProfilesOpen(true)}
-        onOpenTaskCreate={handleOpenTaskCreate}
-      />
+      <Suspense fallback={null}>
+        <OmniPocketModal
+          open={pocketOpen}
+          initialPaths={pocketPaths}
+          initialNote={pocketNote}
+          defaultMatterCode={pocketMatter}
+          matters={matters}
+          dadaduckRunningCount={dadaduckRunningCount}
+          onClose={() => setPocketOpen(false)}
+          onMutated={markMutated}
+          onRefreshWorkbench={refreshWorkbench}
+          onTriggerSeal={triggerSeal}
+          onSubmittedCourtSms={handleSubmitCourtSms}
+          onOpenRecommenderForCommitted={(filePath, matterCode) => {
+            setDropIntake({ paths: [filePath], activeIdx: 0, matterCode });
+          }}
+          onOpenProfilesPreset={() => setDuckProfilesOpen(true)}
+          onOpenTaskCreate={handleOpenTaskCreate}
+          onOpenMatter={handleOpenMatter}
+        />
 
-      <TaskCreateModal
-        open={taskCreateOpen}
-        matters={matters}
-        preset={taskCreatePreset}
-        onClose={() => setTaskCreateOpen(false)}
-        onCreated={() => {
-          markMutated();
-        }}
-        onTriggerSeal={triggerSeal}
-      />
+        <TaskCreateModal
+          open={taskCreateOpen}
+          matters={matters}
+          preset={taskCreatePreset}
+          onClose={() => setTaskCreateOpen(false)}
+          onCreated={() => {
+            markMutated();
+          }}
+          onTriggerSeal={triggerSeal}
+        />
 
-      <DadaDuckBackgroundHost
-        profilesModalOpen={duckProfilesOpen}
-        onCloseProfilesModal={() => setDuckProfilesOpen(false)}
-        onRunningCountChange={setDadaduckRunningCount}
-        onSendDeliveredToPocket={(paths, caseHint) => {
-          handleOpenPocket(paths, undefined, caseHint || "");
-        }}
-      />
+        <DadaDuckBackgroundHost
+          profilesModalOpen={duckProfilesOpen}
+          onCloseProfilesModal={() => setDuckProfilesOpen(false)}
+          onRunningCountChange={setDadaduckRunningCount}
+          onSendDeliveredToPocket={(paths, caseHint) => {
+            handleOpenPocket(paths, undefined, caseHint || "");
+          }}
+        />
+      </Suspense>
 
         <WaxSealToast
         toast={sealToast}

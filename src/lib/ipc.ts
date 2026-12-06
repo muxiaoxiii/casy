@@ -2,11 +2,17 @@
 import { convertFileSrc, invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  AndroidStorageMode as DadaAndroidStorageMode,
   AppSettings as DadaAppSettings,
   DownloadedDoc as DadaDownloadedDoc,
   FallbackSessionSnapshot as DadaFallbackSnapshot,
+  ImportTaskDocsResult as DadaImportTaskDocsResult,
+  LegacyDocumentEntry as DadaLegacyDocumentEntry,
+  LegacyExportResult as DadaLegacyExportResult,
   ParseBatchSummary as DadaParseBatchSummary,
   QueueSnapshot as DadaQueueSnapshot,
+  RenameTemplate as DadaRenameTemplate,
+  SubdirMode as DadaSubdirMode,
 } from "../dadaduck/types";
 import type {
   AgentQueueItem,
@@ -39,6 +45,8 @@ import type {
   DossierSavedView,
   DossierSummary,
   DossierSyncTarget,
+  DadaDuckIngestResult,
+  DadaLegacyExportInput,
   EcosystemHealth,
   EvidenceCollectionItem,
   ExportResult,
@@ -149,11 +157,17 @@ export async function invokeCmd<T>(cmd: string, args?: Record<string, unknown>):
     cmd === "dadaduck_archive_demo_document" ||
     cmd === "dadaduck_parse_and_enqueue" ||
     cmd === "dadaduck_start_queue" ||
+    cmd === "dadaduck_pause_queue" ||
+    cmd === "dadaduck_resume_queue" ||
+    cmd === "dadaduck_cancel_queue" ||
+    cmd === "dadaduck_retry_failed" ||
     cmd === "dadaduck_clear_finished" ||
     cmd === "dadaduck_remove_queue_item" ||
     cmd === "dadaduck_clear_local_data" ||
     cmd === "dadaduck_update_item_case_number" ||
     cmd === "dadaduck_refresh_document_statuses" ||
+    cmd === "dadaduck_retry_save_document" ||
+    cmd === "dadaduck_remove_downloaded_file" ||
     cmd === "dadaduck_submit_identity" ||
     cmd === "dadaduck_respond_to_receipt"
   ) {
@@ -339,6 +353,10 @@ export const api = {
     invoke<ExportResult>("export_html_snapshot_to_pdf", { fileStem, html, layout }),
   exportHtmlSnapshotToPng: (fileStem: string, html: string, viewportWidth?: number) =>
     invoke<ExportResult>("export_html_snapshot_to_png", { fileStem, html, viewportWidth }),
+  hydrateKeepsakeHtml: (html: string) =>
+    invoke<string>("hydrate_keepsake_html_cmd", { html }),
+  exportHtmlSnapshotToHtml: (fileStem: string, html: string) =>
+    invoke<ExportResult>("export_html_snapshot_to_html", { fileStem, html }),
 
   // Emotional Rhythm & Focus
   getTodayRhythm: (date?: string) => invoke<TodayRhythm>("get_today_rhythm", { date }),
@@ -516,6 +534,16 @@ export const api = {
     invoke<QuickTodo>("quick_todo_create", { title, matterCode, dueDate }),
   quickTodoToggle: (id: number, done: boolean) =>
     invoke<QuickTodo>("quick_todo_toggle", { id, done }),
+  quickTodoUpdate: (
+    id: number,
+    patch: { title?: string; matterCode?: string; dueDate?: string }
+  ) =>
+    invoke<QuickTodo>("quick_todo_update", {
+      id,
+      title: patch.title,
+      matterCode: patch.matterCode,
+      dueDate: patch.dueDate,
+    }),
   quickTodoDelete: (id: number) => invoke<boolean>("quick_todo_delete", { id }),
 
   // Maiia / Myna / Feishu
@@ -555,6 +583,8 @@ export const api = {
     invoke<AgentSessionMeta>("agent_create_session", { title, model }),
   agentLoadSession: (sessionId: string) =>
     invoke<LoadedSession>("agent_load_session", { sessionId }),
+  agentRenameSession: (sessionId: string, title: string) =>
+    invoke<AgentSessionMeta>("agent_rename_session", { sessionId, title }),
   agentDeleteSession: (sessionId: string) =>
     invoke<void>("agent_delete_session", { sessionId }),
   agentCompactSession: (sessionId: string) =>
@@ -608,6 +638,18 @@ export const api = {
 
   // DadaDuck Delivery Helpers
   dadaduckGetSettings: () => invoke<DadaAppSettings>("dadaduck_get_settings"),
+  dadaduckUpdateSettings: (settings: DadaAppSettings) =>
+    invoke<DadaAppSettings>("dadaduck_update_settings", { settings }),
+  dadaduckSaveLawyerProfile: (name: string, mobileLast4: string, idLast4?: string | null) =>
+    invoke<DadaAppSettings>("dadaduck_save_lawyer_profile", {
+      name,
+      mobileLast4,
+      idLast4: idLast4 ?? null,
+    }),
+  dadaduckBatchSaveLawyerProfiles: (rawText: string) =>
+    invoke<[DadaAppSettings, number]>("dadaduck_batch_save_lawyer_profiles", { rawText }),
+  dadaduckDeleteLawyerProfile: (profileId: string) =>
+    invoke<DadaAppSettings>("dadaduck_delete_lawyer_profile", { profileId }),
   dadaduckGetQueueSnapshot: () => invoke<DadaQueueSnapshot>("dadaduck_get_queue_snapshot"),
   dadaduckSupportsEmbeddedFallback: () => invoke<boolean>("dadaduck_supports_embedded_fallback"),
   dadaduckGetFallbackSession: () =>
@@ -615,11 +657,80 @@ export const api = {
   dadaduckParseAndEnqueue: (rawInput: string) =>
     invoke<DadaParseBatchSummary>("dadaduck_parse_and_enqueue", { rawInput }),
   dadaduckStartQueue: () => invoke<boolean>("dadaduck_start_queue"),
+  dadaduckRespondToReceipt: (promptId: string, submit: boolean, remember: boolean) =>
+    invoke<DadaAppSettings>("dadaduck_respond_to_receipt", { promptId, submit, remember }),
+  dadaduckPauseQueue: () => invoke<void>("dadaduck_pause_queue"),
+  dadaduckResumeQueue: () => invoke<void>("dadaduck_resume_queue"),
+  dadaduckCancelQueue: () => invoke<void>("dadaduck_cancel_queue"),
+  dadaduckRetryFailed: () => invoke<boolean>("dadaduck_retry_failed"),
+  dadaduckRemoveQueueItem: (taskId: string) =>
+    invoke<void>("dadaduck_remove_queue_item", { taskId }),
+  dadaduckClearFinished: () => invoke<void>("dadaduck_clear_finished"),
+  dadaduckClearLocalData: () => invoke<DadaAppSettings>("dadaduck_clear_local_data"),
+  dadaduckSubmitIdentity: (taskId: string, method: string, tail: string) =>
+    invoke<void>("dadaduck_submit_identity", { taskId, method, tail }),
   dadaduckArchiveDemoDocument: () =>
     invoke<DadaDownloadedDoc>("dadaduck_archive_demo_document"),
   dadaduckOpenOutputDir: () => invoke<void>("dadaduck_open_output_dir"),
+  dadaduckOpenDownload: (taskId: string, index: number, reveal = false) =>
+    invoke<void>("dadaduck_open_download", { taskId, index, reveal }),
   dadaduckOpenExternalUrl: (url: string) =>
     invoke<void>("dadaduck_open_external_url", { url }),
+  dadaduckRetrySaveDocument: (taskId: string, index: number) =>
+    invoke<void>("dadaduck_retry_save_document", { taskId, index }),
+  dadaduckRefreshDocumentStatuses: () =>
+    invoke<string>("dadaduck_refresh_document_statuses"),
+  dadaduckRemoveDownloadedFile: (taskId: string, index: number) =>
+    invoke<void>("dadaduck_remove_downloaded_file", { taskId, index }),
+  dadaduckUpdateItemCaseNumber: (taskId: string, caseNumber?: string | null) =>
+    invoke<void>("dadaduck_update_item_case_number", {
+      taskId,
+      caseNumber: caseNumber ?? null,
+    }),
+  dadaduckPreviewArchivePath: (params: {
+    subdirMode: DadaSubdirMode;
+    renameTemplate: DadaRenameTemplate;
+    customTemplate: string;
+    prefixIndex: boolean;
+    outputDir?: string | null;
+    androidStorageMode?: DadaAndroidStorageMode | null;
+    androidTreeLabel?: string | null;
+  }) => invoke<string>("dadaduck_preview_archive_path", params),
+  dadaduckScanLegacyDocuments: () =>
+    invoke<DadaLegacyDocumentEntry[]>("dadaduck_scan_legacy_documents"),
+  dadaduckOpenLegacyDocument: (path: string) =>
+    invoke<void>("dadaduck_open_legacy_document", { path }),
+  dadaduckExportLegacyDocuments: (items: DadaLegacyExportInput[]) =>
+    invoke<DadaLegacyExportResult>("dadaduck_export_legacy_documents", { items }),
+  dadaduckOpenFallbackBrowser: (taskId: string) =>
+    invoke<DadaFallbackSnapshot>("dadaduck_open_fallback_browser", { taskId }),
+  dadaduckFillFallbackCode: (code: string) =>
+    invoke<void>("dadaduck_fill_fallback_code", { code }),
+  dadaduckScanFallbackDocuments: () => invoke<void>("dadaduck_scan_fallback_documents"),
+  dadaduckFocusFallbackWindow: () => invoke<void>("dadaduck_focus_fallback_window"),
+  dadaduckCloseFallbackWindow: () => invoke<void>("dadaduck_close_fallback_window"),
+  dadaduckImportTaskDocuments: (taskId: string, paths: string[]) =>
+    invoke<DadaImportTaskDocsResult>("dadaduck_import_task_documents", { taskId, paths }),
+  dadaduckMatchPreview: (
+    caseNumber?: string | null,
+    courtName?: string | null,
+    docNames: string[] = []
+  ) =>
+    invoke<string | null>("dadaduck_match_preview", {
+      caseNumber: caseNumber ?? null,
+      courtName: courtName ?? null,
+      docNames,
+    }),
+  dadaduckIngestTaskToCasy: (
+    taskId: string,
+    matterCodeOverride?: string | null,
+    createMatterIfMissing = false
+  ) =>
+    invoke<DadaDuckIngestResult>("dadaduck_ingest_task_to_casy", {
+      taskId,
+      matterCodeOverride: matterCodeOverride ?? null,
+      createMatterIfMissing,
+    }),
 
   // Arrayo / Forel Organizer + Bilingual Dual-Track Sync
   organizerScanFolder: (folderPath: string, namingStyle?: string, organizeMode?: string) =>

@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Check, ChevronDown, Hourglass, RefreshCw, SearchX } from "lucide-react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { AlertTriangle, Check, ChevronDown, Hourglass, RefreshCw, Search, SearchX } from "lucide-react";
 import { isImeComposing, useOverlayEscape } from "../../lib/keyboard";
 import { useAnimatedPresence } from "../../lib/motion";
 import { classifyNodeNature, compactWindowBadge } from "../../lib/nodeSemantics";
@@ -134,25 +135,120 @@ export const CustomSelect: React.FC<{
   placeholder?: string;
   compact?: boolean;
   width?: number | string;
-}> = ({ value, options, onChange, placeholder = "请选择", compact = false, width }) => {
+  searchable?: boolean;
+  disabled?: boolean;
+  ariaLabel?: string;
+}> = ({
+  value,
+  options,
+  onChange,
+  placeholder = "请选择",
+  compact = false,
+  width,
+  searchable,
+  disabled = false,
+  ariaLabel,
+}) => {
   const [open, setOpen] = useState(false);
   const [highlightIdx, setHighlightIdx] = useState(0);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [coords, setCoords] = useState<{
+    top?: number;
+    bottom?: number;
+    left: number;
+    minWidth: number;
+    maxWidth: number;
+    maxHeight: number;
+    flipUp: boolean;
+  } | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const portalRef = useRef<HTMLDivElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const { shouldRender, state } = useAnimatedPresence(open, 130);
 
-  useOverlayEscape(open, () => setOpen(false));
+  const isSearchable = searchable ?? options.length >= 12;
+
+  const filteredOptions = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!isSearchable || !q) return options;
+    return options.filter(
+      (o) =>
+        o.label.toLowerCase().includes(q) ||
+        (o.sublabel && o.sublabel.toLowerCase().includes(q)) ||
+        o.value.toLowerCase().includes(q)
+    );
+  }, [options, isSearchable, searchQuery]);
+
+  useOverlayEscape(open, () => {
+    setOpen(false);
+    triggerRef.current?.focus();
+  });
+
+  useEffect(() => {
+    if (!open) {
+      setSearchQuery("");
+      return;
+    }
+    const updatePosition = () => {
+      const el = triggerRef.current;
+      if (!el) return;
+      const rect = el.getBoundingClientRect();
+      const spaceBelow = window.innerHeight - rect.bottom;
+      const spaceAbove = rect.top;
+      const flipUp = spaceBelow < 280 && spaceAbove > spaceBelow;
+      const maxWidth = Math.min(Math.max(320, rect.width), Math.max(160, window.innerWidth - 16));
+      const minWidth = Math.min(rect.width, maxWidth);
+      const clampedLeft = Math.max(8, Math.min(rect.left, window.innerWidth - minWidth - 8));
+      const availH = flipUp ? spaceAbove - 10 : spaceBelow - 10;
+      const maxHeight = Math.max(140, Math.min(280, availH));
+      setCoords({
+        top: flipUp ? undefined : rect.bottom + 4,
+        bottom: flipUp ? window.innerHeight - rect.top + 4 : undefined,
+        left: clampedLeft,
+        minWidth,
+        maxWidth,
+        maxHeight,
+        flipUp,
+      });
+    };
+    updatePosition();
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, true);
+    return () => {
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
-    const idx = Math.max(0, options.findIndex((o) => o.value === value));
-    setHighlightIdx(idx);
-  }, [open, options, value]);
+    if (searchQuery.trim()) {
+      setHighlightIdx(0);
+    } else {
+      const idx = Math.max(0, filteredOptions.findIndex((o) => o.value === value));
+      setHighlightIdx(idx);
+    }
+  }, [open, filteredOptions, value, searchQuery]);
+
+  useEffect(() => {
+    if (!open || !isSearchable) return;
+    const raf = window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [open, isSearchable]);
 
   useEffect(() => {
     if (!open) return;
     const onDocClick = (e: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        rootRef.current &&
+        !rootRef.current.contains(target) &&
+        (!portalRef.current || !portalRef.current.contains(target))
+      ) {
         setOpen(false);
       }
     };
@@ -162,7 +258,12 @@ export const CustomSelect: React.FC<{
 
   const current = options.find((o) => o.value === value);
 
-  const handleTriggerKeyDown = (e: React.KeyboardEvent) => {
+  const scrollOptionIntoView = (idx: number) => {
+    const btn = listRef.current?.children[idx] as HTMLElement | undefined;
+    btn?.scrollIntoView({ block: "nearest" });
+  };
+
+  const handleNavKeyDown = (e: React.KeyboardEvent, fromSearch = false) => {
     if (isImeComposing(e)) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
@@ -170,40 +271,61 @@ export const CustomSelect: React.FC<{
         setOpen(true);
         return;
       }
-      if (options.length === 0) return;
+      if (filteredOptions.length === 0) return;
       setHighlightIdx((prev) => {
-        const next = e.key === "ArrowDown" ? (prev + 1) % options.length : (prev - 1 + options.length) % options.length;
-        const btn = listRef.current?.children[next] as HTMLElement | undefined;
-        btn?.scrollIntoView({ block: "nearest" });
+        const next =
+          e.key === "ArrowDown"
+            ? (prev + 1) % filteredOptions.length
+            : (prev - 1 + filteredOptions.length) % filteredOptions.length;
+        scrollOptionIntoView(next);
         return next;
       });
+    } else if (e.key === "Home" && open && filteredOptions.length > 0) {
+      e.preventDefault();
+      setHighlightIdx(0);
+      scrollOptionIntoView(0);
+    } else if (e.key === "End" && open && filteredOptions.length > 0) {
+      e.preventDefault();
+      const last = filteredOptions.length - 1;
+      setHighlightIdx(last);
+      scrollOptionIntoView(last);
     } else if (e.key === "Enter" && open) {
       e.preventDefault();
-      const opt = options[highlightIdx];
+      const opt = filteredOptions[highlightIdx];
       if (opt) {
         onChange(opt.value);
         setOpen(false);
+        triggerRef.current?.focus();
       }
-    } else if ((e.key === " " || e.key === "Enter") && !open) {
+    } else if (!fromSearch && (e.key === " " || e.key === "Enter") && !open) {
       e.preventDefault();
       setOpen(true);
     }
   };
 
+  const listMaxHeight = isSearchable && coords ? Math.max(110, coords.maxHeight - 42) : coords?.maxHeight ?? 280;
+
   return (
     <div ref={rootRef} style={{ position: "relative", width: width ?? "auto", display: "inline-block" }}>
       <button
+        ref={triggerRef}
         type="button"
         className="btn-secondary"
+        aria-label={ariaLabel}
         aria-expanded={open}
         aria-haspopup="listbox"
-        onClick={() => setOpen((v) => !v)}
-        onKeyDown={handleTriggerKeyDown}
+        disabled={disabled}
+        onClick={() => !disabled && setOpen((v) => !v)}
+        onKeyDown={(e) => {
+          if (isImeComposing(e)) return;
+          handleNavKeyDown(e, false);
+        }}
         style={{
           width: "100%",
           justifyContent: "space-between",
           padding: compact ? "4px 9px" : "6px 11px",
           fontSize: compact ? 12 : 12.5,
+          opacity: disabled ? 0.55 : 1,
         }}
       >
         <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -217,77 +339,134 @@ export const CustomSelect: React.FC<{
         />
       </button>
 
-      {shouldRender && (
-        <div
-          ref={listRef}
-          role="listbox"
-          className="casy-popover"
-          data-state={state}
-          style={{
-            position: "absolute",
-            top: "calc(100% + 4px)",
-            left: 0,
-            minWidth: "100%",
-            maxWidth: 320,
-            maxHeight: 280,
-            overflowY: "auto",
-            zIndex: 115,
-            background: "var(--c-bg-elevated)",
-            border: "1px solid var(--c-border-strong)",
-            borderRadius: 10,
-            boxShadow: "var(--c-shadow-pop)",
-            padding: 4,
-            pointerEvents: open ? "auto" : "none",
-          }}
-        >
-          {options.map((opt, idx) => {
-            const selected = opt.value === value;
-            const highlighted = idx === highlightIdx;
-            return (
-              <button
-                key={opt.value}
-                type="button"
-                role="option"
-                aria-selected={selected}
-                onMouseEnter={() => setHighlightIdx(idx)}
-                onClick={() => {
-                  onChange(opt.value);
-                  setOpen(false);
-                }}
+      {shouldRender &&
+        coords &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={portalRef}
+            className="casy-popover"
+            data-state={state}
+            style={{
+              position: "fixed",
+              top: coords.top,
+              bottom: coords.bottom,
+              left: coords.left,
+              minWidth: coords.minWidth,
+              maxWidth: coords.maxWidth,
+              zIndex: 145,
+              background: "var(--c-bg-elevated)",
+              border: "1px solid var(--c-border-strong)",
+              borderRadius: 10,
+              boxShadow: "var(--c-shadow-pop)",
+              padding: 4,
+              pointerEvents: open ? "auto" : "none",
+              transformOrigin: coords.flipUp ? "bottom left" : "top left",
+            }}
+          >
+            {isSearchable && (
+              <div
                 style={{
-                  width: "100%",
-                  textAlign: "left",
-                  border: 0,
-                  borderRadius: 7,
-                  padding: "6px 9px",
-                  cursor: "pointer",
-                  background: selected
-                    ? "var(--c-bg-selected)"
-                    : highlighted
-                    ? "var(--c-bg-hover)"
-                    : "transparent",
-                  color: selected ? "var(--c-primary)" : "var(--c-text)",
-                  fontSize: 12.5,
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
+                  position: "relative",
+                  padding: "2px 2px 6px",
+                  borderBottom: "1px solid var(--c-border-light)",
+                  marginBottom: 4,
                 }}
               >
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {opt.label}
-                  {opt.sublabel && (
-                    <span style={{ fontSize: 11, color: "var(--c-text-secondary)", marginLeft: 6 }}>
-                      {opt.sublabel}
-                    </span>
-                  )}
-                </span>
-                {selected && <Check size={13} style={{ flexShrink: 0 }} />}
-              </button>
-            );
-          })}
-        </div>
-      )}
+                <Search
+                  size={12}
+                  style={{
+                    position: "absolute",
+                    left: 9,
+                    top: 10,
+                    color: "var(--c-text-placeholder)",
+                    pointerEvents: "none",
+                  }}
+                />
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  className="input-token"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (isImeComposing(e)) return;
+                    handleNavKeyDown(e, true);
+                  }}
+                  placeholder="输入关键词筛选…"
+                  style={{
+                    width: "100%",
+                    padding: "4px 8px 4px 25px",
+                    fontSize: 12,
+                  }}
+                />
+              </div>
+            )}
+            <div
+              ref={listRef}
+              role="listbox"
+              style={{
+                maxHeight: listMaxHeight,
+                overflowY: "auto",
+              }}
+            >
+              {filteredOptions.length === 0 ? (
+                <div style={{ padding: "10px 8px", fontSize: 12, color: "var(--c-text-secondary)", textAlign: "center" }}>
+                  无匹配选项
+                </div>
+              ) : (
+                filteredOptions.map((opt, idx) => {
+                  const selected = opt.value === value;
+                  const highlighted = idx === highlightIdx;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="option"
+                      aria-selected={selected}
+                      onMouseEnter={() => setHighlightIdx(idx)}
+                      onClick={() => {
+                        onChange(opt.value);
+                        setOpen(false);
+                        triggerRef.current?.focus();
+                      }}
+                      style={{
+                        width: "100%",
+                        textAlign: "left",
+                        border: 0,
+                        borderRadius: 7,
+                        padding: "6px 9px",
+                        cursor: "pointer",
+                        background: selected
+                          ? "var(--c-bg-selected)"
+                          : highlighted
+                          ? "var(--c-bg-hover)"
+                          : "transparent",
+                        color: selected ? "var(--c-primary)" : "var(--c-text)",
+                        fontSize: 12.5,
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                      }}
+                    >
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {opt.label}
+                        {opt.sublabel && (
+                          <span style={{ fontSize: 11, color: "var(--c-text-secondary)", marginLeft: 6 }}>
+                            {opt.sublabel}
+                          </span>
+                        )}
+                      </span>
+                      {selected && <Check size={13} style={{ flexShrink: 0 }} />}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 };
@@ -426,7 +605,7 @@ export const LinearStatusGlyph: React.FC<{ status: string; size?: number }> = ({
     return (
       <svg width={size} height={size} viewBox="0 0 16 16" aria-label="已完成" style={{ flexShrink: 0 }}>
         <circle cx="8" cy="8" r="6.5" fill="var(--c-success)" />
-        <path d="M5 8.2L7 10.2L11 6" fill="none" stroke="#fff" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+        <path d="M5 8.2L7 10.2L11 6" fill="none" stroke="var(--c-on-solid)" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
       </svg>
     );
   }
@@ -489,7 +668,7 @@ export const LinearPriorityBars: React.FC<{ node: NodeItem; size?: number }> = (
     return (
       <svg width={size} height={size} viewBox="0 0 14 14" aria-label="紧急优先" style={{ flexShrink: 0 }}>
         <rect x="1" y="1" width="12" height="12" rx="3" fill="var(--c-danger)" />
-        <path d="M7 3.6V7.7M7 10.1V10.4" stroke="#fff" strokeWidth="1.7" strokeLinecap="round" />
+        <path d="M7 3.6V7.7M7 10.1V10.4" stroke="var(--c-on-solid)" strokeWidth="1.7" strokeLinecap="round" />
       </svg>
     );
   }

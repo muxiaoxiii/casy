@@ -906,6 +906,56 @@ pub fn delete_quick_todo(wb: &Connection, id: i64) -> Result<bool> {
     Ok(changed > 0)
 }
 
+pub fn update_quick_todo(
+    wb: &Connection,
+    id: i64,
+    title: Option<&str>,
+    matter_code: Option<&str>,
+    due_date: Option<&str>,
+) -> Result<QuickTodo> {
+    let existing = wb
+        .query_row(
+            "SELECT id, title, matter_code, due_date, done, created_at, completed_at
+             FROM quick_todos WHERE id = ?1",
+            params![id],
+            map_quick_todo,
+        )
+        .optional()?
+        .ok_or_else(|| anyhow!("未找到随手待办 #{id}"))?;
+
+    let next_title = match title {
+        Some(t) => {
+            let clean = t.trim();
+            if clean.is_empty() {
+                return Err(anyhow!("随手待办标题不能为空"));
+            }
+            clean.to_string()
+        }
+        None => existing.title,
+    };
+    let next_matter = match matter_code {
+        Some(mc) => mc.trim().to_string(),
+        None => existing.matter_code,
+    };
+    let next_due = match due_date {
+        Some(dd) => dd.trim().to_string(),
+        None => existing.due_date,
+    };
+
+    wb.execute(
+        "UPDATE quick_todos SET title = ?1, matter_code = ?2, due_date = ?3 WHERE id = ?4",
+        params![next_title, next_matter, next_due, id],
+    )?;
+
+    wb.query_row(
+        "SELECT id, title, matter_code, due_date, done, created_at, completed_at
+         FROM quick_todos WHERE id = ?1",
+        params![id],
+        map_quick_todo,
+    )
+    .map_err(Into::into)
+}
+
 pub fn get_today_rhythm(
     wb: &Connection,
     pepin: &Connection,
@@ -1298,6 +1348,34 @@ mod tests {
         let _rhythm = get_today_rhythm(&wb, &pepin, today).unwrap();
         assert!(delete_quick_todo(&wb, t1.id).unwrap());
         assert_eq!(list_quick_todos(&wb, true).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn test_update_quick_todo_partial_and_validation() {
+        let wtmp = NamedTempFile::new().unwrap();
+        let wb = open_workbench_conn(wtmp.path()).unwrap();
+
+        let created = create_quick_todo(&wb, "初版随手待办", "P-101", "2026-12-06").unwrap();
+
+        // Partial update: only title
+        let u1 = update_quick_todo(&wb, created.id, Some("  修订后待办标题  "), None, None).unwrap();
+        assert_eq!(u1.title, "修订后待办标题");
+        assert_eq!(u1.matter_code, "P-101");
+        assert_eq!(u1.due_date, "2026-12-06");
+
+        // Partial update: matter_code and due_date
+        let u2 = update_quick_todo(&wb, created.id, None, Some("L-2"), Some("2026-12-10")).unwrap();
+        assert_eq!(u2.title, "修订后待办标题");
+        assert_eq!(u2.matter_code, "L-2");
+        assert_eq!(u2.due_date, "2026-12-10");
+
+        // Empty title must be rejected
+        let blank_err = update_quick_todo(&wb, created.id, Some("   "), None, None).unwrap_err();
+        assert!(blank_err.to_string().contains("不能为空"));
+
+        // Non-existent id must return an error
+        let missing_err = update_quick_todo(&wb, 999_999, Some("x"), None, None).unwrap_err();
+        assert!(missing_err.to_string().contains("未找到"));
     }
 
     #[test]

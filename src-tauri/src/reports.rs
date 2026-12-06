@@ -838,7 +838,7 @@ pub fn render_briefing_html(
 
     let polish_block = match polished_narrative {
         Some(text) if !text.trim().is_empty() => format!(
-            "<div class='narrative-box'><div class='narrative-kicker'>AI 温情手记（MiMo）</div><p>{}</p></div>",
+            "<div class='narrative-box'><div class='narrative-kicker'>AI 温情手记（AI）</div><p>{}</p></div>",
             escape_html(text.trim()).replace('\n', "<br/>")
         ),
         _ => String::new(),
@@ -2916,7 +2916,7 @@ pub fn generate_personal_brief(
     }
 }
 
-fn hydrate_keepsake_html(html: &str) -> String {
+pub fn hydrate_keepsake_html(html: &str) -> String {
     let paper_b64 = B64.encode(EMBEDDED_PAPER_FIBER_WARM);
     let oxblood_b64 = B64.encode(EMBEDDED_WAX_SEAL_OXBLOOD);
     let gold_b64 = B64.encode(EMBEDDED_WAX_SEAL_GOLD);
@@ -2936,14 +2936,28 @@ fn hydrate_keepsake_html(html: &str) -> String {
 }
 
 fn sanitize_file_stem(file_stem: &str, fallback: &str) -> String {
-    let safe_stem: String = file_stem
+    let raw: String = file_stem
         .chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
         .collect();
-    if safe_stem.trim_matches('-').is_empty() {
+    let trimmed = raw.trim_matches('-');
+    if trimmed.is_empty() {
+        return fallback.to_string();
+    }
+    // Cap both character count (<= 100) and UTF-8 byte length (<= 180) so
+    // `.tmp-{stem}-{uuid}.html` stays safely below macOS 255-byte NAME_MAX.
+    let mut out = String::new();
+    for (idx, ch) in trimmed.chars().enumerate() {
+        if idx >= 100 || out.len() + ch.len_utf8() > 180 {
+            break;
+        }
+        out.push(ch);
+    }
+    let clean = out.trim_matches('-');
+    if clean.is_empty() {
         fallback.to_string()
     } else {
-        safe_stem
+        clean.to_string()
     }
 }
 
@@ -2993,6 +3007,28 @@ pub fn export_html_snapshot_to_png(
     Ok(ExportResult {
         path: out_png.to_string_lossy().to_string(),
         format: "png".into(),
+        bytes,
+    })
+}
+
+pub fn export_html_snapshot_to_html(
+    config: &AppConfig,
+    file_stem: &str,
+    html: &str,
+) -> Result<ExportResult> {
+    fs::create_dir_all(&config.reports_dir)?;
+    let hydrated = hydrate_keepsake_html(html);
+    let stem = sanitize_file_stem(file_stem, "casy-keepsake");
+    let out_html = config.reports_dir.join(format!("{stem}.html"));
+    let tmp_html = config
+        .reports_dir
+        .join(format!(".tmp-{stem}-{}.html", uuid::Uuid::new_v4()));
+    fs::write(&tmp_html, hydrated.as_bytes())?;
+    fs::rename(&tmp_html, &out_html)?;
+    let bytes = fs::metadata(&out_html)?.len() as usize;
+    Ok(ExportResult {
+        path: out_html.to_string_lossy().to_string(),
+        format: "html".into(),
         bytes,
     })
 }
@@ -3462,5 +3498,43 @@ mod tests {
         assert!(e_brief.journal_note.contains("完成晚间总结复盘测试"));
         assert!(!e_brief.completed_today.is_empty());
         assert_eq!(t_brief.todos_open.len(), 1);
+    }
+
+    #[test]
+    fn test_export_html_snapshot_to_html_hydrates_assets_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.reports_dir = dir.path().join("reports");
+
+        let raw_html = r#"<!doctype html><html><body style="background-image:url('/assets/paper-fiber-warm.png')"><img src="/assets/wax-seal-oxblood.png"/><img src="/assets/wax-seal-antique-gold.png"/></body></html>"#;
+        let res = export_html_snapshot_to_html(&cfg, "keepsake/test:2026", raw_html).unwrap();
+        assert_eq!(res.format, "html");
+        assert!(res.bytes > raw_html.len());
+        let written = fs::read_to_string(&res.path).unwrap();
+        assert!(!written.contains("/assets/paper-fiber-warm.png"));
+        assert!(!written.contains("/assets/wax-seal-oxblood.png"));
+        assert!(!written.contains("/assets/wax-seal-antique-gold.png"));
+        assert!(written.contains("data:image/png;base64,"));
+
+        // Ensure no temporary file remains in reports_dir
+        let leftover_tmp = fs::read_dir(&cfg.reports_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().starts_with(".tmp-"));
+        assert!(!leftover_tmp);
+
+        // Extremely long ASCII & CJK stems must not fail with ENAMETOOLONG
+        let long_ascii = "a".repeat(220);
+        let res_ascii = export_html_snapshot_to_html(&cfg, &long_ascii, raw_html).unwrap();
+        assert!(std::path::Path::new(&res_ascii.path).exists());
+        let fname_ascii = std::path::Path::new(&res_ascii.path)
+            .file_name()
+            .unwrap()
+            .to_string_lossy();
+        assert!(fname_ascii.len() <= 200);
+
+        let long_cjk = "案".repeat(120);
+        let res_cjk = export_html_snapshot_to_html(&cfg, &long_cjk, raw_html).unwrap();
+        assert!(std::path::Path::new(&res_cjk.path).exists());
     }
 }

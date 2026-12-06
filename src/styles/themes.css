@@ -36,7 +36,7 @@ html[data-theme="rice-paper"] {
   --c-primary-hover: #762d21;
   --c-primary-light: #f4e2d8;
   --c-primary-contrast: #fff9f0;
-  --c-on-solid: #fff9f0;
+  --c-on-solid: #ffffff;
   --c-holiday-stripe: rgba(159, 45, 39, 0.065);
   --c-makeup-stripe: rgba(47, 104, 105, 0.055);
 
@@ -190,7 +190,7 @@ html[data-theme="celadon"] {
   --c-primary-hover: #21493d;
   --c-primary-light: #e4eeea;
   --c-primary-contrast: #f8fbf9;
-  --c-on-solid: #f8fbf9;
+  --c-on-solid: #ffffff;
   --c-holiday-stripe: rgba(180, 57, 52, 0.06);
   --c-makeup-stripe: rgba(47, 108, 122, 0.055);
 
@@ -241,7 +241,7 @@ html[data-theme="vellum-sand"] {
   --c-primary-hover: #60361f;
   --c-primary-light: #f3e7de;
   --c-primary-contrast: #fffaf5;
-  --c-on-solid: #fffaf5;
+  --c-on-solid: #ffffff;
   --c-holiday-stripe: rgba(173, 52, 45, 0.06);
   --c-makeup-stripe: rgba(54, 106, 115, 0.055);
 
