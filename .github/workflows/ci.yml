@@ -8,10 +8,15 @@ on:
     branches:
       - main
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   frontend-and-audit:
     name: Craft Audit & Frontend Build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -19,16 +24,17 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - run: node scripts/audit_craft.mjs
+      - run: node scripts/audit_craft.mjs --strict
       - run: node --test tests/*.test.ts
       - run: npm run build
 
   rust-checks:
     name: Rust Check (${{ matrix.os }})
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-22.04, windows-latest]
+        os: [ubuntu-22.04, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -47,9 +53,9 @@ jobs:
           workspaces: src-tauri
       - run: npm ci
       - run: npm run build
-      - name: Run full Rust test suite on macOS
-        if: matrix.os == 'macos-latest'
+      - name: Run full Rust test suite on Linux & macOS
+        if: matrix.os != 'windows-latest'
         run: cargo test --manifest-path src-tauri/Cargo.toml --all-targets
-      - name: Check Rust compilation on Linux & Windows
-        if: matrix.os != 'macos-latest'
+      - name: Check Rust compilation on Windows
+        if: matrix.os == 'windows-latest'
         run: cargo check --manifest-path src-tauri/Cargo.toml --all-targets
