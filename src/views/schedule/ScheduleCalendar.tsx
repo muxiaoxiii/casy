@@ -440,6 +440,7 @@ export const ScheduleCalendar: React.FC<Props> = ({
 
   const startNodeDrag = (ev: React.PointerEvent, n: NodeItem) => {
     if (ev.button !== 0) return;
+    if ((ev.target as HTMLElement | null)?.closest?.("button, input, textarea, select, a, [role='combobox']")) return;
     ev.stopPropagation();
     const allowOverride = ev.altKey;
     const locked = isStatutoryLocked(n);
@@ -507,6 +508,7 @@ export const ScheduleCalendar: React.FC<Props> = ({
 
   const startTodoDrag = (ev: React.PointerEvent, t: QuickTodo) => {
     if (ev.button !== 0) return;
+    if ((ev.target as HTMLElement | null)?.closest?.("button, input, textarea, select, a, [role='combobox']")) return;
     ev.stopPropagation();
     beginPointerDrag({
       startX: ev.clientX,
@@ -704,6 +706,8 @@ export const ScheduleCalendar: React.FC<Props> = ({
                     background: "var(--c-bg-card)",
                     border: "1px solid var(--c-border-light)",
                     cursor: "pointer",
+                    userSelect: "none",
+                    WebkitUserSelect: "none",
                   }}
                 >
                   <div style={{ minWidth: 0, flex: 1 }}>
@@ -777,6 +781,8 @@ export const ScheduleCalendar: React.FC<Props> = ({
                   background: "var(--c-bg-card)",
                   border: "1px dashed color-mix(in srgb, var(--c-accent) 42%, var(--c-border))",
                   cursor: "pointer",
+                  userSelect: "none",
+                  WebkitUserSelect: "none",
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0, flex: 1 }}>
@@ -1359,6 +1365,7 @@ export const ScheduleCalendar: React.FC<Props> = ({
                             lineHeight: 1.3,
                             cursor: "grab",
                             userSelect: "none",
+                            WebkitUserSelect: "none",
                             opacity:
                               calDrag?.kind === "node" && calDrag.id === n.nodeCode ? 0.45 : 1,
                           }}
@@ -1558,7 +1565,7 @@ export const ScheduleCalendar: React.FC<Props> = ({
                     <div
                       key={`cn-${n.id}`}
                       className="ui-hairline-row"
-                      style={{ cursor: "pointer" }}
+                      style={{ cursor: "pointer", userSelect: "none", WebkitUserSelect: "none" }}
                       onPointerDown={(ev) => startNodeDrag(ev, n)}
                       onClick={() => onInspectNode(n.nodeCode)}
                     >
@@ -1589,7 +1596,7 @@ export const ScheduleCalendar: React.FC<Props> = ({
                   <div
                     key={`ct-${t.id}`}
                     className="ui-hairline-row"
-                    style={{ cursor: "pointer" }}
+                    style={{ cursor: "pointer", userSelect: "none", WebkitUserSelect: "none" }}
                     onPointerDown={(ev) => startTodoDrag(ev, t)}
                     onClick={() => setEditingTodo(t)}
                   >
@@ -1679,7 +1686,7 @@ export const ScheduleCalendar: React.FC<Props> = ({
                         <div
                           key={`un-${n.id}`}
                           className="ui-hairline-row"
-                          style={{ cursor: "grab", userSelect: "none" }}
+                          style={{ cursor: "grab", userSelect: "none", WebkitUserSelect: "none" }}
                           onPointerDown={(ev) => startNodeDrag(ev, n)}
                           onClick={() => onInspectNode(n.nodeCode)}
                           title="拖拽到日历任意一天排期，或点击修改详情"
@@ -1700,7 +1707,7 @@ export const ScheduleCalendar: React.FC<Props> = ({
                       <div
                         key={`ut-${t.id}`}
                         className="ui-hairline-row"
-                        style={{ cursor: "grab", userSelect: "none" }}
+                        style={{ cursor: "grab", userSelect: "none", WebkitUserSelect: "none" }}
                         onPointerDown={(ev) => startTodoDrag(ev, t)}
                         onClick={() => setEditingTodo(t)}
                         title="拖拽到日历任意一天排期，或点击编辑待办"

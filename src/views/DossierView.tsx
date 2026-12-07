@@ -41,6 +41,7 @@ import {
   X,
 } from "lucide-react";
 import { DossierOrganizerModal } from "../components/DossierOrganizerModal";
+import { InlineQuickCaseCreator } from "../components/InlineQuickCaseCreator";
 import { NodeRecommendationPanel } from "../components/NodeRecommendationPanel";
 import { CustomSelect, DataState } from "../components/ui/Primitives";
 import { formatCompanionSummaryLabel, shouldAutoCollapseCompanionPool } from "../lib/companionPool";
@@ -252,6 +253,17 @@ export const DossierView: React.FC<Props> = ({
   const [batchMatter, setBatchMatter] = useState<string>("");
   const [batchStage, setBatchStage] = useState<string>("");
   const [batchBusy, setBatchBusy] = useState(false);
+  const [localCreatedMatters, setLocalCreatedMatters] = useState<Matter[]>([]);
+  const [quickCaseTarget, setQuickCaseTarget] = useState<"batch" | "inspector" | null>(null);
+
+  const allMatters = useMemo(() => {
+    const map = new Map<string, Matter>();
+    for (const m of localCreatedMatters) map.set(m.matterCode, m);
+    for (const m of matters) {
+      if (!map.has(m.matterCode)) map.set(m.matterCode, m);
+    }
+    return Array.from(map.values());
+  }, [localCreatedMatters, matters]);
 
   // Virtual scroll state
   const listScrollRef = useRef<HTMLDivElement | null>(null);
@@ -3006,13 +3018,18 @@ export const DossierView: React.FC<Props> = ({
                 compact
                 value={batchMatter}
                 onChange={(mc) => {
+                  if (mc === "__CREATE_NEW_MATTER__") {
+                    setQuickCaseTarget("batch");
+                    return;
+                  }
                   setBatchMatter(mc);
                   if (mc) void handleBatchApply({ matterCode: mc });
                 }}
                 placeholder="批量归案…"
                 options={[
                   { value: "", label: "批量归案…" },
-                  ...matters.map((m) => ({ value: m.matterCode, label: m.matterCode })),
+                  { value: "__CREATE_NEW_MATTER__", label: "＋ 自动新建案件并批量归案…" },
+                  ...allMatters.map((m) => ({ value: m.matterCode, label: m.matterCode })),
                 ]}
               />
               <CustomSelect
@@ -3093,6 +3110,24 @@ export const DossierView: React.FC<Props> = ({
                 />
               )}
             </div>
+            {quickCaseTarget === "batch" && (
+              <div style={{ flexBasis: "100%", marginTop: 4 }}>
+                <InlineQuickCaseCreator
+                  compact
+                  defaultCreateStarterNodes={false}
+                  titleLabel="自动新建案件并批量归入已选文件"
+                  onCancel={() => setQuickCaseTarget(null)}
+                  onCreated={(res) => {
+                    setLocalCreatedMatters((prev) => [res.matter, ...prev]);
+                    setQuickCaseTarget(null);
+                    setBatchMatter(res.matter.matterCode);
+                    onMutated?.();
+                    onRefreshWorkbench();
+                    void handleBatchApply({ matterCode: res.matter.matterCode });
+                  }}
+                />
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -3644,7 +3679,13 @@ export const DossierView: React.FC<Props> = ({
                           filePath: selected.fullPath,
                           matterCode: editMatter || selected.matterCode || undefined,
                         }}
-                        matters={matters}
+                        matters={allMatters}
+                        onMatterCreated={(m) => {
+                          setLocalCreatedMatters((prev) => [m, ...prev]);
+                          setEditMatter(m.matterCode);
+                          onMutated?.();
+                          onRefreshWorkbench();
+                        }}
                         onAdopted={async (res) => {
                           onMutated?.();
                           onRefreshWorkbench();
@@ -3667,15 +3708,34 @@ export const DossierView: React.FC<Props> = ({
                 <div style={{ display: "flex", flexDirection: "column", gap: 8, fontSize: 12 }}>
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                     <div>
-                      <div style={{ color: "var(--c-text-secondary)", marginBottom: 3 }}>归属案件</div>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4, marginBottom: 3 }}>
+                        <span style={{ color: "var(--c-text-secondary)" }}>归属案件</span>
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{ fontSize: 10.5, padding: "0 5px", color: "var(--c-primary)", fontWeight: 600 }}
+                          onClick={() =>
+                            setQuickCaseTarget((prev) => (prev === "inspector" ? null : "inspector"))
+                          }
+                        >
+                          <FolderPlus size={10.5} /> {quickCaseTarget === "inspector" ? "收起" : "＋ 新建"}
+                        </button>
+                      </div>
                       <CustomSelect
                         compact
                         width="100%"
                         value={editMatter}
-                        onChange={setEditMatter}
+                        onChange={(val) => {
+                          if (val === "__CREATE_NEW_MATTER__") {
+                            setQuickCaseTarget("inspector");
+                            return;
+                          }
+                          setEditMatter(val);
+                        }}
                         options={[
                           { value: "", label: "未归案" },
-                          ...matters.map((m) => ({ value: m.matterCode, label: m.matterCode })),
+                          { value: "__CREATE_NEW_MATTER__", label: "＋ 自动新建案件…" },
+                          ...allMatters.map((m) => ({ value: m.matterCode, label: m.matterCode })),
                         ]}
                       />
                     </div>
@@ -3690,6 +3750,26 @@ export const DossierView: React.FC<Props> = ({
                       />
                     </div>
                   </div>
+                  {quickCaseTarget === "inspector" && (
+                    <InlineQuickCaseCreator
+                      compact
+                      seedText={selected.originalName}
+                      seedFilePaths={selected.fullPath ? [selected.fullPath] : undefined}
+                      defaultCreateStarterNodes={false}
+                      onCancel={() => setQuickCaseTarget(null)}
+                      onCreated={(res) => {
+                        setLocalCreatedMatters((prev) => [res.matter, ...prev]);
+                        setEditMatter(res.matter.matterCode);
+                        setQuickCaseTarget(null);
+                        onMutated?.();
+                        onRefreshWorkbench();
+                        void api
+                          .dossierUpdate(selected.id, { matterCode: res.matter.matterCode })
+                          .then(() => loadList())
+                          .catch(() => {});
+                      }}
+                    />
+                  )}
 
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                     <div>

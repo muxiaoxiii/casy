@@ -612,6 +612,21 @@ pub fn render_destination_folder(
     out
 }
 
+fn strip_trailing_date_tokens(raw: &str) -> String {
+    let re = Regex::new(r"(?:[_\-\.\s]+(?:20\d{2}[-./]?\d{2}[-./]?\d{2}))+$").expect("valid tail-date regex");
+    let trimmed = raw.trim();
+    re.replace(trimmed, "").trim_matches(|c| c == '_' || c == '-' || c == ' ').to_string()
+}
+
+fn digits_only_ymd(seg: &str) -> Option<String> {
+    let digits: String = seg.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() == 8 && (digits.starts_with("19") || digits.starts_with("20")) {
+        Some(digits)
+    } else {
+        None
+    }
+}
+
 fn render_file_stem(
     rules: &PocketRuleConfig,
     matter_code: &str,
@@ -620,20 +635,43 @@ fn render_file_stem(
     doc_title: &str,
     doc_date: &str,
 ) -> String {
+    let clean_doc_date = doc_date.trim();
+    let cleaned_title = if clean_doc_date.is_empty() {
+        doc_title.trim().to_string()
+    } else {
+        let stripped = strip_trailing_date_tokens(doc_title);
+        if stripped.is_empty() {
+            doc_title.trim().to_string()
+        } else {
+            stripped
+        }
+    };
     let tokens = rules
         .file_name_template
         .replace("{matterCode}", matter_code.trim())
         .replace("{partyOrRole}", party_role.trim())
         .replace("{evidenceOrRef}", evidence_or_ref.trim())
-        .replace("{docTitle}", doc_title.trim())
-        .replace("{docDate}", doc_date.trim());
+        .replace("{docTitle}", &cleaned_title)
+        .replace("{docDate}", clean_doc_date);
 
-    let compact: Vec<String> = tokens
-        .split('_')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(sanitize_path_segment)
-        .collect();
+    let mut compact: Vec<String> = Vec::new();
+    for seg in tokens.split('_').map(str::trim).filter(|s| !s.is_empty()) {
+        let safe = sanitize_path_segment(seg);
+        if safe.is_empty() {
+            continue;
+        }
+        if let (Some(prev), Some(cur_d)) = (compact.last(), digits_only_ymd(&safe)) {
+            if digits_only_ymd(prev).as_deref() == Some(cur_d.as_str()) {
+                // Prefer ISO hyphenated YYYY-MM-DD when both YYYYMMDD and YYYY-MM-DD appear adjacently
+                if safe.contains('-') && !prev.contains('-') {
+                    compact.pop();
+                } else {
+                    continue;
+                }
+            }
+        }
+        compact.push(safe);
+    }
 
     if compact.is_empty() {
         sanitize_path_segment(doc_title)
@@ -3794,47 +3832,66 @@ pub fn submit_universal_input(
     }
 
     if intent == "process_event" && !matter_code.is_empty() {
-        let ev = create_event(
-            pepin,
-            today,
-            CreateEventInput {
-                matter_code: matter_code.clone(),
-                event_date: None,
-                category: Some(if input.event_category.trim().is_empty() {
-                    "沟通记录".into()
-                } else {
-                    input.event_category.trim().to_string()
-                }),
-                title: title.to_string(),
-                detail: if input.detail.trim().is_empty() {
-                    None
-                } else {
-                    Some(input.detail.trim().to_string())
-                },
-                source_channel: Some("casy-pocket".into()),
-                importance: Some("normal".into()),
-                ..Default::default()
-            },
-        )?;
-        if input.sync_stage_summary {
-            let summary_txt = format!("{}：{title}", today.format("%m/%d"));
-            let _ = update_matter(
+        let mut target_matters = vec![matter_code.clone()];
+        for sib in &input.sibling_matter_codes {
+            let trimmed = sib.trim();
+            if !trimmed.is_empty() && !target_matters.iter().any(|x| x == trimmed) {
+                target_matters.push(trimmed.to_string());
+            }
+        }
+        let clean_detail = crate::agent::tools::sanitize_human_legal_note(input.detail.trim());
+        let category_str = if input.event_category.trim().is_empty() {
+            "沟通记录".to_string()
+        } else {
+            input.event_category.trim().to_string()
+        };
+        let mut first_ev_id: Option<i64> = None;
+        for mc in &target_matters {
+            let ev = create_event(
                 pepin,
                 today,
-                &matter_code,
-                UpdateMatterInput {
-                    stage_summary: Some(summary_txt),
+                CreateEventInput {
+                    matter_code: mc.clone(),
+                    event_date: None,
+                    category: Some(category_str.clone()),
+                    title: title.to_string(),
+                    detail: if clean_detail.is_empty() {
+                        None
+                    } else {
+                        Some(clean_detail.clone())
+                    },
+                    source_channel: Some("casy-pocket".into()),
+                    importance: Some("normal".into()),
                     ..Default::default()
                 },
-            );
+            )?;
+            if first_ev_id.is_none() {
+                first_ev_id = Some(ev.id);
+            }
+            if input.sync_stage_summary {
+                let summary_txt = format!("{}：{title}", today.format("%m/%d"));
+                let _ = update_matter(
+                    pepin,
+                    today,
+                    mc,
+                    UpdateMatterInput {
+                        stage_summary: Some(summary_txt),
+                        ..Default::default()
+                    },
+                );
+            }
         }
         return Ok(UniversalSubmitResult {
             kind: "process_event".into(),
             created_todo_id: None,
             created_node_codes: Vec::new(),
-            created_event_id: Some(ev.id),
+            created_event_id: first_ev_id,
             matter_code: matter_code.clone(),
-            summary: format!("已记入 {matter_code} 沟通动态"),
+            summary: if target_matters.len() > 1 {
+                format!("已同步记入 {} 沟通动态", target_matters.join(" / "))
+            } else {
+                format!("已记入 {matter_code} 沟通动态")
+            },
         });
     }
 
@@ -5330,5 +5387,30 @@ Counsel"#;
         assert!(prev.draft_markdown.contains("与客户确认和解范围"));
         assert!(prev.draft_markdown.contains("核对口审通知书"));
         assert_eq!(prev.next_focus, vec!["核对口审通知书".to_string()]);
+    }
+
+    #[test]
+    fn test_render_file_stem_strips_duplicate_trailing_date() {
+        let rules = PocketRuleConfig::default_for_machine();
+        let stem = render_file_stem(
+            &rules,
+            "",
+            "",
+            "",
+            "（2026）京0491民初1号_管辖权异议申请书_20261207",
+            "2026-12-07",
+        );
+        assert_eq!(stem, "（2026）京0491民初1号_管辖权异议申请书_2026-12-07");
+        assert!(!stem.contains("20261207"));
+
+        let stem2 = render_file_stem(
+            &rules,
+            "M-101",
+            "被告",
+            "",
+            "管辖权异议申请书_2026-12-07",
+            "2026-12-07",
+        );
+        assert_eq!(stem2, "M-101_被告_管辖权异议申请书_2026-12-07");
     }
 }

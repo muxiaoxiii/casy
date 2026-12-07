@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   CalendarPlus,
   ChevronDown,
@@ -9,6 +9,8 @@ import {
   GitCommitHorizontal,
   GripVertical,
   Lock,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   Sparkles,
   X,
@@ -23,7 +25,7 @@ import {
   formatCompanionSummaryLabel,
   shouldAutoCollapseCompanionPool,
 } from "../../lib/companionPool";
-import { beginPointerDrag, setInternalDragActive } from "../../lib/dragState";
+import { acquireDragSelectionLock, beginPointerDrag, setInternalDragActive } from "../../lib/dragState";
 import { api } from "../../lib/ipc";
 import { isImeComposing, useOverlayEscape } from "../../lib/keyboard";
 import {
@@ -116,14 +118,29 @@ export const ScheduleGantt: React.FC<Props> = ({
   const [pxPerDay, setPxPerDay] = useViewMemory<number>("schedule.ganttPxPerDay", 16);
   const [collapseL2, setCollapseL2] = useViewMemory<boolean>("schedule.ganttCollapseL2", false);
   const [showEvents, setShowEvents] = useViewMemory<boolean>("schedule.ganttShowEvents", true);
+  const [leftCollapsed, setLeftCollapsed] = useViewMemory<boolean>("schedule.gantt.leftCollapsed", false);
   const [onlyKeyEvents, setOnlyKeyEvents] = useState(false);
 
   const [ganttRangeDaysBack, setGanttRangeDaysBack] = useState<number>(21);
   const [ganttRangeDaysForward, setGanttRangeDaysForward] = useState<number>(120);
+  const [extraDaysBack, setExtraDaysBack] = useState<number>(0);
+  const [extraDaysForward, setExtraDaysForward] = useState<number>(0);
+  const [leftEdgeHint, setLeftEdgeHint] = useState<boolean>(false);
   const [calendarMarks, setCalendarMarks] = useState<CalendarDayMark[]>([]);
   const [dependencies, setDependencies] = useState<NodeDependency[]>([]);
   const [presetScrollTick, setPresetScrollTick] = useState(0);
   const ganttScrollRef = useRef<HTMLDivElement | null>(null);
+
+  const historyUnlockedRef = useRef(false);
+  const leftArmedAtRef = useRef(0);
+  const lastLeftEdgeWheelRef = useRef(0);
+  const pendingPrependPxRef = useRef(0);
+  const lastExtendAtRef = useRef(0);
+  const leftHintTimerRef = useRef<number | null>(null);
+  const pxPerDayRef = useRef(pxPerDay);
+  pxPerDayRef.current = pxPerDay;
+
+  const leftColWidth = leftCollapsed ? 0 : LEFT_COL_WIDTH;
 
   // Case dependency-chain focus (left-click to focus, right-click to restore global)
   const [focusedMatterCode, setFocusedMatterCode] = useState<string | null>(null);
@@ -226,21 +243,111 @@ export const ScheduleGantt: React.FC<Props> = ({
         prevScrollLeft: el.scrollLeft,
         containerLeft: rect.left,
         clientX,
-        stickyLeftWidth: LEFT_COL_WIDTH,
+        stickyLeftWidth: leftColWidth,
         prevValue,
         nextValue,
       });
     },
   });
 
+  const totalDaysBack = ganttRangeDaysBack + extraDaysBack;
+  const totalDaysForward = ganttRangeDaysForward + extraDaysForward;
+
   const matterByCode = useMemo(() => new Map(matters.map((m) => [m.matterCode, m])), [matters]);
-  const ganttStartYmd = useMemo(() => addCalendarDays(today, -ganttRangeDaysBack), [today, ganttRangeDaysBack]);
-  const ganttEndYmd = useMemo(() => addCalendarDays(today, ganttRangeDaysForward), [today, ganttRangeDaysForward]);
-  const ganttTotalDays = ganttRangeDaysBack + ganttRangeDaysForward + 1;
+  const ganttStartYmd = useMemo(() => addCalendarDays(today, -totalDaysBack), [today, totalDaysBack]);
+  const ganttEndYmd = useMemo(() => addCalendarDays(today, totalDaysForward), [today, totalDaysForward]);
+  const ganttTotalDays = totalDaysBack + totalDaysForward + 1;
   const ganttWidthPx = Math.max(820, ganttTotalDays * pxPerDay);
   const ganttStartMs = parseMs(ganttStartYmd) ?? Date.now();
   const isMacroMode = pxPerDay <= 10;
   const zoomTierLabel = pxPerDay <= 10 ? "全景案期" : pxPerDay >= 25 ? "日览详图" : "周览控制";
+
+  const clearLeftHintTimer = useCallback(() => {
+    if (leftHintTimerRef.current !== null) {
+      window.clearTimeout(leftHintTimerRef.current);
+      leftHintTimerRef.current = null;
+    }
+  }, []);
+
+  const resetTimelineExtensions = useCallback(() => {
+    setExtraDaysBack(0);
+    setExtraDaysForward(0);
+    historyUnlockedRef.current = false;
+    leftArmedAtRef.current = 0;
+    lastLeftEdgeWheelRef.current = 0;
+    pendingPrependPxRef.current = 0;
+    lastExtendAtRef.current = 0;
+    clearLeftHintTimer();
+    setLeftEdgeHint(false);
+  }, [clearLeftHintTimer]);
+
+  const expandPastHistory = useCallback(() => {
+    const currentPx = pxPerDayRef.current;
+    const chunkDays = currentPx <= 10 ? 120 : 60;
+    historyUnlockedRef.current = true;
+    lastExtendAtRef.current = Date.now();
+    clearLeftHintTimer();
+    setLeftEdgeHint(false);
+    pendingPrependPxRef.current += chunkDays * currentPx;
+    setExtraDaysBack((d) => d + chunkDays);
+  }, [clearLeftHintTimer]);
+
+  useEffect(() => {
+    return () => {
+      clearLeftHintTimer();
+    };
+  }, [clearLeftHintTimer]);
+
+  useLayoutEffect(() => {
+    if (pendingPrependPxRef.current > 0 && ganttScrollRef.current) {
+      ganttScrollRef.current.scrollLeft += pendingPrependPxRef.current;
+      pendingPrependPxRef.current = 0;
+    }
+  }, [extraDaysBack, pxPerDay]);
+
+  useEffect(() => {
+    const el = ganttScrollRef.current;
+    if (!el) return;
+
+    const handleLeftDetentWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) return;
+      const dx =
+        Math.abs(e.deltaX) >= Math.abs(e.deltaY)
+          ? e.deltaX
+          : e.shiftKey
+          ? e.deltaY
+          : 0;
+      if (dx >= -6 || el.scrollLeft > 4) return;
+
+      const now = Date.now();
+      if (!historyUnlockedRef.current) {
+        if (now - leftArmedAtRef.current > 2600) {
+          leftArmedAtRef.current = now;
+          lastLeftEdgeWheelRef.current = now;
+          setLeftEdgeHint(true);
+          clearLeftHintTimer();
+          leftHintTimerRef.current = window.setTimeout(() => {
+            setLeftEdgeHint(false);
+            leftHintTimerRef.current = null;
+          }, 2400);
+          return;
+        }
+        const sinceLastWheel = now - lastLeftEdgeWheelRef.current;
+        lastLeftEdgeWheelRef.current = now;
+        if (sinceLastWheel >= 300) {
+          expandPastHistory();
+        }
+      } else if (now - lastExtendAtRef.current > 250) {
+        lastExtendAtRef.current = now;
+        expandPastHistory();
+      }
+    };
+
+    el.addEventListener("wheel", handleLeftDetentWheel, { passive: true });
+    return () => {
+      el.removeEventListener("wheel", handleLeftDetentWheel);
+    };
+  }, [clearLeftHintTimer, expandPastHistory]);
 
   useEffect(() => {
     let active = true;
@@ -421,24 +528,50 @@ export const ScheduleGantt: React.FC<Props> = ({
     return { months, ticks, allDays };
   }, [ganttStartYmd, ganttTotalDays, pxPerDay, marksByDate]);
 
+  const latestTodayAnchorRef = useRef(0);
+  latestTodayAnchorRef.current = Math.max(
+    0,
+    totalDaysBack * pxPerDay - Math.round(pxPerDay * 3)
+  );
+
   const scrollGanttToToday = () => {
+    const hadExtraRange = extraDaysBack !== 0 || extraDaysForward !== 0;
+    resetTimelineExtensions();
+    if (hadExtraRange) {
+      setPresetScrollTick((t) => t + 1);
+      return;
+    }
     const el = ganttScrollRef.current;
     if (!el) return;
-    const todayOffset = ganttRangeDaysBack * pxPerDay;
-    el.scrollTo({ left: Math.max(0, todayOffset - el.clientWidth / 3), behavior: "smooth" });
+    el.scrollTo({
+      left: Math.max(0, totalDaysBack * pxPerDay - Math.round(pxPerDay * 3)),
+      behavior: "smooth",
+    });
   };
 
   useEffect(() => {
     const t = window.setTimeout(() => {
       const el = ganttScrollRef.current;
       if (!el) return;
-      const todayOffset = ganttRangeDaysBack * pxPerDay;
-      el.scrollTo({ left: Math.max(0, todayOffset - el.clientWidth / 3), behavior: "smooth" });
+      el.scrollTo({ left: latestTodayAnchorRef.current, behavior: "smooth" });
     }, 60);
     return () => window.clearTimeout(t);
   }, [presetScrollTick]);
 
-  const ROW_H = pxPerDay > 10 ? 48 : 44;
+  const handleGanttScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget;
+    const now = Date.now();
+    if (
+      el.scrollWidth - (el.scrollLeft + el.clientWidth) < 260 &&
+      now - lastExtendAtRef.current > 250
+    ) {
+      lastExtendAtRef.current = now;
+      const chunkDays = pxPerDay <= 10 ? 120 : 60;
+      setExtraDaysForward((d) => d + chunkDays);
+    }
+  };
+
+  const ROW_H = pxPerDay > 10 ? 54 : 46;
 
   const rowGeometryByCode = useMemo(() => {
     const map = new Map<
@@ -581,6 +714,7 @@ export const ScheduleGantt: React.FC<Props> = ({
     let moved = false;
     let latestStart = origStart;
     let latestEnd = origInternalEnd;
+    const selLock = acquireDragSelectionLock();
 
     const handleMove = (ev: PointerEvent) => {
       const dx = ev.clientX - startX;
@@ -588,6 +722,7 @@ export const ScheduleGantt: React.FC<Props> = ({
       if (!moved) {
         moved = true;
         setInternalDragActive(true);
+        selLock.activateGrabbing();
       }
       ev.preventDefault();
       const deltaDays = Math.round(dx / pxPerDay);
@@ -622,17 +757,19 @@ export const ScheduleGantt: React.FC<Props> = ({
       });
     };
 
-    const cleanup = () => {
+    const cleanup = (didDrag: boolean) => {
       window.removeEventListener("pointermove", handleMove);
       window.removeEventListener("pointerup", handleUp);
       window.removeEventListener("pointercancel", handleCancel);
       setInternalDragActive(false);
+      selLock.release(didDrag);
       setBarPreview(null);
     };
 
     const handleUp = async () => {
-      cleanup();
-      if (!moved) {
+      const didDrag = moved;
+      cleanup(didDrag);
+      if (!didDrag) {
         onInspectNode(n.nodeCode);
         return;
       }
@@ -706,7 +843,7 @@ export const ScheduleGantt: React.FC<Props> = ({
       }
     };
 
-    const handleCancel = () => cleanup();
+    const handleCancel = () => cleanup(moved);
 
     window.addEventListener("pointermove", handleMove, { passive: false });
     window.addEventListener("pointerup", handleUp);
@@ -935,6 +1072,7 @@ export const ScheduleGantt: React.FC<Props> = ({
                 setPxPerDay(preset.px);
                 setGanttRangeDaysBack(preset.back);
                 setGanttRangeDaysForward(preset.fwd);
+                resetTimelineExtensions();
                 setPresetScrollTick((t) => t + 1);
               }}
             >
@@ -948,6 +1086,36 @@ export const ScheduleGantt: React.FC<Props> = ({
 
           <button type="button" className="btn-secondary" style={{ fontSize: 11.5 }} onClick={scrollGanttToToday}>
             <Crosshair size={12} /> 定位今天
+          </button>
+
+          {extraDaysBack === 0 && (
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ fontSize: 11.5 }}
+              onClick={expandPastHistory}
+              title="展开更早历史排期（也可在时间轴最左端向左滑两次）"
+            >
+              ← 历史
+            </button>
+          )}
+
+          <button
+            type="button"
+            className={leftCollapsed ? "pill-btn is-active" : "pill-btn"}
+            style={{ fontSize: 11.5 }}
+            onClick={() => setLeftCollapsed((v) => !v)}
+            title={leftCollapsed ? "展开左侧案件与任务列表" : "收起左侧任务列表"}
+          >
+            {leftCollapsed ? (
+              <>
+                <PanelLeftOpen size={13} /> 展开任务列表 ({ganttRows.length})
+              </>
+            ) : (
+              <>
+                <PanelLeftClose size={13} /> 收起列表
+              </>
+            )}
           </button>
 
           <button
@@ -982,6 +1150,22 @@ export const ScheduleGantt: React.FC<Props> = ({
           >
             <Diamond size={10} /> 过程事件 ({eventsInRange.length})
           </button>
+          {onCreateEvent && (
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ fontSize: 11, padding: "2px 7px" }}
+              onClick={() =>
+                onCreateEvent({
+                  matterCode: focusedMatterCode || undefined,
+                  eventDate: today,
+                })
+              }
+              title="新增过程事件记录"
+            >
+              + 记事件
+            </button>
+          )}
           {showEvents && events.length > 0 && (
             <label style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
               <input
@@ -1181,8 +1365,8 @@ export const ScheduleGantt: React.FC<Props> = ({
           }
         }}
       >
-        {/* Collapsed Single-Line Bar (~36px) when Unscheduled Companion Pool is folded */}
-        {isUnscheduledCollapsed && (
+        {/* Collapsed Single-Line Bar (~36px) when Unscheduled Companion Pool is folded (hidden when 0) */}
+        {unscheduledNodes.length > 0 && isUnscheduledCollapsed && (
           <div className="companion-pool-tray" style={{ border: 0, borderBottom: "1px solid var(--c-border-light)", borderRadius: 0 }}>
             <button
               type="button"
@@ -1208,8 +1392,8 @@ export const ScheduleGantt: React.FC<Props> = ({
         )}
 
         <div style={{ display: "flex", minHeight: 0, width: "100%" }}>
-          {/* Expanded Left-Side Unscheduled Dashed Slots Drawer */}
-          {!isUnscheduledCollapsed && (
+          {/* Expanded Left-Side Unscheduled Dashed Slots Drawer (hidden when 0) */}
+          {unscheduledNodes.length > 0 && !isUnscheduledCollapsed && (
             <aside
               style={{
                 width: 244,
@@ -1278,175 +1462,230 @@ export const ScheduleGantt: React.FC<Props> = ({
           )}
 
           {/* Scrollable Gantt Surface (non-passive useContinuousWheelZoom attached to ganttScrollRef) */}
-          <div
-            ref={ganttScrollRef}
-            style={{
-              flex: 1,
-              minWidth: 0,
-              overflowX: "auto",
-              overflowY: "auto",
-              maxHeight: "64vh",
-              position: "relative",
-            }}
-          >
-            <div style={{ width: LEFT_COL_WIDTH + ganttWidthPx, position: "relative" }}>
-              {/* Sticky Header */}
+          <div style={{ flex: 1, minWidth: 0, position: "relative", display: "flex" }}>
+            {leftEdgeHint && (
               <div
                 style={{
-                  display: "flex",
-                  position: "sticky",
-                  top: 0,
-                  zIndex: 20,
-                  background: "var(--c-bg-subtle)",
-                  borderBottom: "1px solid var(--c-border)",
+                  position: "absolute",
+                  left: leftColWidth + 12,
+                  top: 50,
+                  zIndex: 35,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 8,
+                  padding: "5px 10px",
+                  borderRadius: 999,
+                  background: "var(--c-bg-elevated)",
+                  border: "1px solid var(--c-border-strong)",
+                  boxShadow: "var(--c-shadow-pop)",
+                  fontSize: 11.5,
+                  color: "var(--c-text-heading)",
+                  pointerEvents: "auto",
                 }}
               >
-                <div
-                  style={{
-                    width: LEFT_COL_WIDTH,
-                    flexShrink: 0,
-                    position: "sticky",
-                    left: 0,
-                    zIndex: 25,
-                    background: "var(--c-bg-subtle)",
-                    padding: "10px 12px",
-                    borderRight: "1px solid var(--c-border)",
-                    fontSize: 11.5,
-                    fontWeight: 700,
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 6,
-                  }}
+                <span>已到近期起点 · 再向左滑一次展开更早历史</span>
+                <button
+                  type="button"
+                  className="pill-btn is-active"
+                  style={{ fontSize: 10.5, padding: "2px 8px" }}
+                  onClick={expandPastHistory}
                 >
-                  <span>
-                    {isMacroMode
-                      ? `案件全景 (${macroCampaignRows.length})`
-                      : `案件 · 排期任务 (${ganttRows.length})`}
-                  </span>
-                  {focusedMatterCode && (
-                    <span style={{ fontSize: 10, fontWeight: 500, color: "var(--c-text-secondary)" }}>
-                      右键复原
-                    </span>
-                  )}
-                </div>
-                <div style={{ width: ganttWidthPx, height: 42, position: "relative" }}>
-                  {ganttDayHeaders.months.map((m) => (
-                    <div
-                      key={m.label}
-                      style={{
-                        position: "absolute",
-                        left: m.leftPx,
-                        width: m.widthPx,
-                        top: 0,
-                        height: 19,
-                        borderLeft: "1px solid var(--c-border)",
-                        paddingLeft: 6,
-                        fontSize: 11,
-                        fontWeight: 700,
-                        color: "var(--c-text-heading)",
-                        lineHeight: "19px",
-                        overflow: "hidden",
-                      }}
-                    >
-                      {m.label}
-                    </div>
-                  ))}
-                  {ganttDayHeaders.ticks.map((t) => (
-                    <div
-                      key={t.ymd}
-                      style={{
-                        position: "absolute",
-                        left: t.leftPx,
-                        width: pxPerDay,
-                        top: 19,
-                        height: 23,
-                        borderLeft: t.isMonday ? "1px solid var(--c-border)" : "1px solid var(--c-border-light)",
-                        background:
-                          t.mark?.kind === "holiday"
-                            ? "var(--c-holiday-stripe)"
-                            : t.mark?.kind === "makeup_workday"
-                            ? "var(--c-makeup-stripe)"
-                            : undefined,
-                        paddingLeft: 3,
-                        fontSize: 10,
-                        color: t.mark?.kind === "holiday" ? "var(--c-danger)" : "var(--c-text-secondary)",
-                        lineHeight: "22px",
-                        whiteSpace: "nowrap",
-                      }}
-                      title={t.mark ? `${t.ymd} ${t.mark.label}` : t.ymd}
-                    >
-                      {t.label}
-                    </div>
-                  ))}
-                  <div
-                    style={{
-                      position: "absolute",
-                      left: ganttRangeDaysBack * pxPerDay,
-                      top: 2,
-                      transform: "translateX(-50%)",
-                      padding: "1px 5px",
-                      borderRadius: 4,
-                      background: "var(--c-danger)",
-                      color: "var(--c-on-solid)",
-                      fontSize: 10,
-                      fontWeight: 700,
-                      zIndex: 5,
-                    }}
-                  >
-                    今天
-                  </div>
-                </div>
+                  ← 展开更早
+                </button>
               </div>
-
-              {/* Key Process-Event ◆ Anchor Strip */}
-              {showEvents && (
+            )}
+            <div
+              ref={ganttScrollRef}
+              onScroll={handleGanttScroll}
+              style={{
+                flex: 1,
+                minWidth: 0,
+                overflowX: "auto",
+                overflowY: "auto",
+                maxHeight: "64vh",
+                position: "relative",
+              }}
+            >
+              <div style={{ width: leftColWidth + ganttWidthPx, position: "relative" }}>
+                {/* Sticky Header */}
                 <div
                   style={{
                     display: "flex",
-                    height: 28,
+                    position: "sticky",
+                    top: 0,
+                    zIndex: 20,
+                    background: "var(--c-bg-subtle)",
                     borderBottom: "1px solid var(--c-border)",
-                    background: "color-mix(in srgb, var(--c-warning-light) 25%, var(--c-bg-page))",
-                    position: "relative",
-                    zIndex: 12,
                   }}
                 >
+                  {!leftCollapsed && (
+                    <div
+                      style={{
+                        width: leftColWidth,
+                        flexShrink: 0,
+                        position: "sticky",
+                        left: 0,
+                        zIndex: 25,
+                        background: "var(--c-bg-subtle)",
+                        padding: "10px 12px",
+                        borderRight: "1px solid var(--c-border)",
+                        fontSize: 11.5,
+                        fontWeight: 700,
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 6,
+                      }}
+                    >
+                      <span>
+                        {isMacroMode
+                          ? `案件全景 (${macroCampaignRows.length})`
+                          : `案件 · 排期任务 (${ganttRows.length})`}
+                      </span>
+                      <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                        {focusedMatterCode && (
+                          <span style={{ fontSize: 10, fontWeight: 500, color: "var(--c-text-secondary)" }}>
+                            右键复原
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{ padding: "2px 4px", lineHeight: 1 }}
+                          onClick={() => setLeftCollapsed(true)}
+                          title="收起左侧任务列表"
+                          aria-label="收起左侧任务列表"
+                        >
+                          <PanelLeftClose size={13} />
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  <div style={{ width: ganttWidthPx, height: 42, position: "relative" }}>
+                    {ganttDayHeaders.months.map((m) => (
+                      <div
+                        key={m.label}
+                        title={m.label}
+                        style={{
+                          position: "absolute",
+                          left: m.leftPx,
+                          width: m.widthPx,
+                          top: 0,
+                          height: 19,
+                          borderLeft: "1px solid var(--c-border)",
+                          paddingLeft: 6,
+                          fontSize: 11,
+                          fontWeight: 700,
+                          color: "var(--c-text-heading)",
+                          lineHeight: "19px",
+                          overflow: "hidden",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {m.widthPx < 36
+                          ? ""
+                          : m.widthPx < 70
+                          ? `${Number(m.label.slice(5))}月`
+                          : m.label}
+                      </div>
+                    ))}
+                    {ganttDayHeaders.ticks.map((t) => (
+                      <div
+                        key={t.ymd}
+                        style={{
+                          position: "absolute",
+                          left: t.leftPx,
+                          width: pxPerDay,
+                          top: 19,
+                          height: 23,
+                          borderLeft: t.isMonday ? "1px solid var(--c-border)" : "1px solid var(--c-border-light)",
+                          background:
+                            t.mark?.kind === "holiday"
+                              ? "var(--c-holiday-stripe)"
+                              : t.mark?.kind === "makeup_workday"
+                              ? "var(--c-makeup-stripe)"
+                              : undefined,
+                          paddingLeft: 3,
+                          fontSize: 10,
+                          color: t.mark?.kind === "holiday" ? "var(--c-danger)" : "var(--c-text-secondary)",
+                          lineHeight: "22px",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={t.mark ? `${t.ymd} ${t.mark.label}` : t.ymd}
+                      >
+                        {t.label}
+                      </div>
+                    ))}
+                    <div
+                      style={{
+                        position: "absolute",
+                        left: totalDaysBack * pxPerDay,
+                        top: 2,
+                        transform: "translateX(-50%)",
+                        padding: "1px 5px",
+                        borderRadius: 4,
+                        background: "var(--c-danger)",
+                        color: "var(--c-on-solid)",
+                        fontSize: 10,
+                        fontWeight: 700,
+                        zIndex: 5,
+                      }}
+                    >
+                      今天
+                    </div>
+                  </div>
+                </div>
+
+                {/* Key Process-Event ◆ Anchor Strip (hidden when empty) */}
+                {showEvents && eventsInRange.length > 0 && (
                   <div
                     style={{
-                      width: LEFT_COL_WIDTH,
-                      flexShrink: 0,
-                      position: "sticky",
-                      left: 0,
-                      zIndex: 15,
-                      background: "var(--c-bg-subtle)",
-                      borderRight: "1px solid var(--c-border)",
-                      padding: "0 12px",
                       display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      fontSize: 11,
-                      color: "var(--c-text-secondary)",
+                      height: 28,
+                      borderBottom: "1px solid var(--c-border)",
+                      background: "color-mix(in srgb, var(--c-warning-light) 25%, var(--c-bg-page))",
+                      position: "relative",
+                      zIndex: 12,
                     }}
                   >
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                      <Diamond size={10} style={{ color: "var(--c-warning)" }} /> 过程事件锚点 ({eventsInRange.length})
-                    </span>
-                    {onCreateEvent && (
-                      <button
-                        type="button"
-                        className="btn-ghost"
-                        style={{ fontSize: 10.5, padding: "1px 5px" }}
-                        onClick={() =>
-                          onCreateEvent({
-                            matterCode: focusedMatterCode || undefined,
-                            eventDate: today,
-                          })
-                        }
+                    {!leftCollapsed && (
+                      <div
+                        style={{
+                          width: leftColWidth,
+                          flexShrink: 0,
+                          position: "sticky",
+                          left: 0,
+                          zIndex: 15,
+                          background: "var(--c-bg-subtle)",
+                          borderRight: "1px solid var(--c-border)",
+                          padding: "0 12px",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          fontSize: 11,
+                          color: "var(--c-text-secondary)",
+                        }}
                       >
-                        + 记录
-                      </button>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                          <Diamond size={10} style={{ color: "var(--c-warning)" }} /> 过程事件锚点 ({eventsInRange.length})
+                        </span>
+                        {onCreateEvent && (
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            style={{ fontSize: 10.5, padding: "1px 5px" }}
+                            onClick={() =>
+                              onCreateEvent({
+                                matterCode: focusedMatterCode || undefined,
+                                eventDate: today,
+                              })
+                            }
+                          >
+                            + 记录
+                          </button>
+                        )}
+                      </div>
                     )}
-                  </div>
                   <div style={{ width: ganttWidthPx, height: 28, position: "relative" }}>
                     {eventsInRange.map((ev, idx) => {
                       const evMs = parseMs(ev.eventDate);
@@ -1492,7 +1731,7 @@ export const ScheduleGantt: React.FC<Props> = ({
                 <div
                   style={{
                     position: "absolute",
-                    left: LEFT_COL_WIDTH,
+                    left: leftColWidth,
                     top: 0,
                     bottom: 0,
                     width: ganttWidthPx,
@@ -1525,7 +1764,7 @@ export const ScheduleGantt: React.FC<Props> = ({
                 <div
                   style={{
                     position: "absolute",
-                    left: LEFT_COL_WIDTH,
+                    left: leftColWidth,
                     top: 0,
                     bottom: 0,
                     width: ganttWidthPx,
@@ -1561,7 +1800,7 @@ export const ScheduleGantt: React.FC<Props> = ({
                   <div
                     style={{
                       position: "absolute",
-                      left: ganttRangeDaysBack * pxPerDay,
+                      left: totalDaysBack * pxPerDay,
                       top: 0,
                       bottom: 0,
                       width: 1.5,
@@ -1578,7 +1817,7 @@ export const ScheduleGantt: React.FC<Props> = ({
                     height={ganttRows.length * ROW_H}
                     style={{
                       position: "absolute",
-                      left: LEFT_COL_WIDTH,
+                      left: leftColWidth,
                       top: 0,
                       pointerEvents: "none",
                       zIndex: 3,
@@ -1624,10 +1863,12 @@ export const ScheduleGantt: React.FC<Props> = ({
                       padding: "28px 20px",
                       fontSize: 12.5,
                       color: "var(--c-text-secondary)",
-                      paddingLeft: LEFT_COL_WIDTH + 20,
+                      paddingLeft: leftColWidth + 20,
                     }}
                   >
-                    当前无已设截止日期的排期节点，可从左侧待排卡槽直接拖入时间轴定日。
+                    {unscheduledNodes.length > 0
+                      ? "当前无已设截止日期的排期节点，可从左侧待排卡槽直接拖入时间轴定日。"
+                      : "当前无已设截止日期的排期节点，可点击上方“+ 快速节点”新增排期。"}
                   </div>
                 )}
 
@@ -1651,47 +1892,49 @@ export const ScheduleGantt: React.FC<Props> = ({
                           background: isFocused ? "var(--c-bg-selected)" : "transparent",
                         }}
                       >
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setFocusedMatterCode((prev) =>
-                              prev === row.matterCode ? null : row.matterCode
-                            )
-                          }
-                          title="点击聚焦单案依赖链 · 右键复原全局"
-                          style={{
-                            width: LEFT_COL_WIDTH,
-                            flexShrink: 0,
-                            position: "sticky",
-                            left: 0,
-                            zIndex: 10,
-                            background: isFocused ? "var(--c-bg-selected)" : "var(--c-bg-elevated)",
-                            border: 0,
-                            borderRight: "1px solid var(--c-border)",
-                            padding: "6px 12px",
-                            textAlign: "left",
-                            cursor: "pointer",
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 8,
-                          }}
-                        >
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontSize: 12, fontWeight: 700, color: "var(--c-text-heading)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                              {row.shortCase}
-                            </div>
-                            <div style={{ fontSize: 10.5, color: "var(--c-text-secondary)", marginTop: 1 }}>
-                              在途 {row.openCount} / {row.totalCount} · {row.earliestStart.slice(5)} → {row.furthestDue.slice(5)}
-                            </div>
-                          </div>
-                          <span
-                            className={row.overdueCount > 0 ? "dl-chip dl-chip--r1" : "dl-chip"}
-                            style={{ fontSize: 10, flexShrink: 0 }}
+                        {!leftCollapsed && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setFocusedMatterCode((prev) =>
+                                prev === row.matterCode ? null : row.matterCode
+                              )
+                            }
+                            title="点击聚焦单案依赖链 · 右键复原全局"
+                            style={{
+                              width: leftColWidth,
+                              flexShrink: 0,
+                              position: "sticky",
+                              left: 0,
+                              zIndex: 10,
+                              background: isFocused ? "var(--c-bg-selected)" : "var(--c-bg-elevated)",
+                              border: 0,
+                              borderRight: "1px solid var(--c-border)",
+                              padding: "6px 12px",
+                              textAlign: "left",
+                              cursor: "pointer",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                            }}
                           >
-                            {row.statusLabel}
-                          </span>
-                        </button>
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontSize: 12, fontWeight: 700, color: "var(--c-text-heading)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {row.shortCase}
+                              </div>
+                              <div style={{ fontSize: 10.5, color: "var(--c-text-secondary)", marginTop: 1 }}>
+                                在途 {row.openCount} / {row.totalCount} · {row.earliestStart.slice(5)} → {row.furthestDue.slice(5)}
+                              </div>
+                            </div>
+                            <span
+                              className={row.overdueCount > 0 ? "dl-chip dl-chip--r1" : "dl-chip"}
+                              style={{ fontSize: 10, flexShrink: 0 }}
+                            >
+                              {row.statusLabel}
+                            </span>
+                          </button>
+                        )}
 
                         <div style={{ width: ganttWidthPx, height: ROW_H, position: "relative", zIndex: 4 }}>
                           <div
@@ -1762,6 +2005,17 @@ export const ScheduleGantt: React.FC<Props> = ({
                     const waiting = isWaitingOfficial(n);
                     const overdue = !isNodeClosed(n.status) && !waiting && Boolean(n.isOverdue);
                     const l1 = isWbsL1(n);
+                    const estLabelWidth = n.title.length * 12 + (overdue ? 44 : 18);
+                    const showTitleOutside = locked || barWidthPx < Math.min(240, estLabelWidth);
+                    const showOverdueChipInside =
+                      overdue && (!showTitleOutside || (!locked && barWidthPx >= 42));
+                    const diamondCenterX = locked && statDue ? pinLeftPx + pxPerDay * 0.5 : -Infinity;
+                    const outsideLabelLeftPx =
+                      locked && statDue && diamondCenterX >= leftPx + barWidthPx
+                        ? Math.max(leftPx + barWidthPx + 10, diamondCenterX + 10)
+                        : locked && statDue && diamondCenterX + 8 >= leftPx + barWidthPx
+                        ? leftPx + barWidthPx + 10
+                        : leftPx + barWidthPx + 8;
                     const color = waiting
                       ? "var(--c-waiting)"
                       : overdue || locked
@@ -1812,99 +2066,108 @@ export const ScheduleGantt: React.FC<Props> = ({
                             : "transparent",
                         }}
                       >
-                        <div
-                          onClick={() => onInspectNode(n.nodeCode)}
-                          role="button"
-                          tabIndex={0}
-                          onKeyDown={(e) => {
-                            if (isImeComposing(e)) return;
-                            if (e.key === "Enter" || e.key === " ") {
-                              e.preventDefault();
-                              onInspectNode(n.nodeCode);
-                            }
-                          }}
-                          style={{
-                            width: LEFT_COL_WIDTH,
-                            flexShrink: 0,
-                            position: "sticky",
-                            left: 0,
-                            zIndex: 10,
-                            background: "var(--c-bg-elevated)",
-                            border: 0,
-                            borderRight: "1px solid var(--c-border)",
-                            padding: "5px 10px",
-                            paddingLeft: depth > 0 ? 24 : 10,
-                            textAlign: "left",
-                            cursor: "pointer",
-                            display: "flex",
-                            flexDirection: "column",
-                            justifyContent: "center",
-                          }}
-                        >
-                          <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-                            <LinearStatusGlyph status={n.status} size={12} />
-                            {locked && <Lock size={10} style={{ color: "var(--c-danger)", flexShrink: 0 }} />}
-                            {overdue && (
-                              <span
-                                className="dl-chip dl-chip--r1"
-                                style={{ fontSize: 9.5, padding: "0 4px", lineHeight: "14px", flexShrink: 0 }}
+                        {!leftCollapsed && (
+                          <div
+                            onClick={() => onInspectNode(n.nodeCode)}
+                            role="button"
+                            tabIndex={0}
+                            onKeyDown={(e) => {
+                              if (isImeComposing(e)) return;
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                onInspectNode(n.nodeCode);
+                              }
+                            }}
+                            style={{
+                              width: leftColWidth,
+                              flexShrink: 0,
+                              position: "sticky",
+                              left: 0,
+                              zIndex: 10,
+                              background: "var(--c-bg-elevated)",
+                              border: 0,
+                              borderRight: "1px solid var(--c-border)",
+                              padding: "5px 10px",
+                              paddingLeft: depth > 0 ? 24 : 10,
+                              textAlign: "left",
+                              cursor: "pointer",
+                              display: "flex",
+                              flexDirection: "column",
+                              justifyContent: "center",
+                            }}
+                          >
+                            <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                              <LinearStatusGlyph status={n.status} size={12} />
+                              {locked && <Lock size={10} style={{ color: "var(--c-danger)", flexShrink: 0 }} />}
+                              {overdue && (
+                                <span
+                                  className="dl-chip dl-chip--r1"
+                                  style={{ fontSize: 9.5, padding: "0 4px", lineHeight: "14px", flexShrink: 0 }}
+                                >
+                                  逾期
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setFocusedMatterCode((prev) =>
+                                    prev === n.matterCode ? null : n.matterCode
+                                  );
+                                }}
+                                title="点击聚焦此案依赖链（右键空白处复原）"
+                                style={{
+                                  border: 0,
+                                  background:
+                                    focusedMatterCode === n.matterCode
+                                      ? "var(--c-primary-light)"
+                                      : "transparent",
+                                  padding: "0 3px",
+                                  borderRadius: 4,
+                                  fontSize: 10.5,
+                                  fontWeight: 700,
+                                  color: "var(--c-primary)",
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                  minWidth: 0,
+                                  cursor: "pointer",
+                                }}
                               >
-                                逾期
+                                {shortCase}
+                              </button>
+                              <span
+                                className="font-mono-code"
+                                style={{
+                                  fontSize: 10,
+                                  color: overdue ? "var(--c-danger)" : "var(--c-text-secondary)",
+                                  marginLeft: "auto",
+                                  whiteSpace: "nowrap",
+                                  flexShrink: 0,
+                                  fontVariantNumeric: "tabular-nums",
+                                }}
+                              >
+                                {(n.dueDate || n.startDate || "").slice(5)}
                               </span>
-                            )}
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setFocusedMatterCode((prev) =>
-                                  prev === n.matterCode ? null : n.matterCode
-                                );
-                              }}
-                              title="点击聚焦此案依赖链（右键空白处复原）"
+                            </div>
+                            <div
                               style={{
-                                border: 0,
-                                background:
-                                  focusedMatterCode === n.matterCode
-                                    ? "var(--c-primary-light)"
-                                    : "transparent",
-                                padding: "0 3px",
-                                borderRadius: 4,
-                                fontSize: 10.5,
-                                fontWeight: 700,
-                                color: "var(--c-primary)",
+                                fontSize: 12,
+                                fontWeight: 600,
+                                color: "var(--c-text-heading)",
                                 overflow: "hidden",
                                 textOverflow: "ellipsis",
                                 whiteSpace: "nowrap",
-                                cursor: "pointer",
+                                marginTop: 2,
+                                lineHeight: "18px",
+                                minHeight: 18,
+                                paddingBottom: 1,
                               }}
                             >
-                              {shortCase}
-                            </button>
-                            <span
-                              className="font-mono-code"
-                              style={{
-                                fontSize: 10,
-                                color: overdue ? "var(--c-danger)" : "var(--c-text-secondary)",
-                                marginLeft: "auto",
-                              }}
-                            >
-                              {(n.dueDate || n.startDate || "").slice(5)}
-                            </span>
+                              {n.title}
+                            </div>
                           </div>
-                          <div
-                            style={{
-                              fontSize: 12,
-                              fontWeight: 600,
-                              color: "var(--c-text-heading)",
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
-                              marginTop: 2,
-                            }}
-                          >
-                            {n.title}
-                          </div>
-                        </div>
+                        )}
 
                         <div style={{ width: ganttWidthPx, height: ROW_H, position: "relative", zIndex: 4 }}>
                           {/* Internal Control Segments (初稿 → 复核 → 发客户 → 法定绝限) */}
@@ -1985,6 +2248,7 @@ export const ScheduleGantt: React.FC<Props> = ({
                               fontSize: 10.5,
                               fontWeight: 600,
                               userSelect: "none",
+                              WebkitUserSelect: "none",
                               boxShadow: preview ? "var(--c-shadow-pop)" : undefined,
                             }}
                           >
@@ -2004,7 +2268,7 @@ export const ScheduleGantt: React.FC<Props> = ({
                                 gap: 4,
                               }}
                             >
-                              {overdue && (
+                              {showOverdueChipInside && (
                                 <span
                                   style={{
                                     fontSize: 9.5,
@@ -2019,7 +2283,7 @@ export const ScheduleGantt: React.FC<Props> = ({
                                   逾期
                                 </span>
                               )}
-                              <span>{barWidthPx >= 68 ? n.title : barEndYmd.slice(5)}</span>
+                              {!showTitleOutside && <span>{n.title}</span>}
                             </span>
                             <span
                               onPointerDown={(ev) => startGanttPointerDrag(ev, n, "resize-end")}
@@ -2027,6 +2291,46 @@ export const ScheduleGantt: React.FC<Props> = ({
                               style={{ position: "absolute", right: 0, top: 0, bottom: 0, width: 7, cursor: "ew-resize" }}
                             />
                           </div>
+
+                          {/* External Right-Side Label for Narrow & Hollow-Locked Bars */}
+                          {showTitleOutside && (
+                            <div
+                              style={{
+                                position: "absolute",
+                                left: outsideLabelLeftPx,
+                                top: hasInternalControls ? 24 : "50%",
+                                transform: hasInternalControls ? undefined : "translateY(-50%)",
+                                height: hasInternalControls ? 17 : l1 ? 22 : 18,
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 5,
+                                whiteSpace: "nowrap",
+                                pointerEvents: "none",
+                                zIndex: 5,
+                              }}
+                            >
+                              {overdue && !showOverdueChipInside && (
+                                <span
+                                  className="dl-chip dl-chip--r1"
+                                  style={{ fontSize: 9.5, padding: "0 4px", lineHeight: "14px" }}
+                                >
+                                  逾期
+                                </span>
+                              )}
+                              <span
+                                style={{
+                                  fontSize: 11.5,
+                                  fontWeight: 600,
+                                  color: "var(--c-text-heading)",
+                                  padding: "1px 6px",
+                                  borderRadius: 4,
+                                  background: "color-mix(in srgb, var(--c-bg-card) 86%, transparent)",
+                                }}
+                              >
+                                {n.title}
+                              </span>
+                            </div>
+                          )}
 
                           {/* Statutory Deadline Pin Marker */}
                           {locked && statDue && (
@@ -2052,6 +2356,7 @@ export const ScheduleGantt: React.FC<Props> = ({
                       </div>
                     );
                   })}
+                </div>
               </div>
             </div>
           </div>

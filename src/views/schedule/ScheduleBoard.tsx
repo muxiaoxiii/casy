@@ -31,7 +31,12 @@ import {
 import { beginPointerDrag } from "../../lib/dragState";
 import { api, localTodayYmd } from "../../lib/ipc";
 import { isImeComposing, useOverlayEscape } from "../../lib/keyboard";
-import { formatShortCaseName, isNodeClosed, isStatutoryLocked } from "../../lib/nodeSemantics";
+import {
+  findSiblingMatters,
+  formatShortCaseName,
+  isNodeClosed,
+  isStatutoryLocked,
+} from "../../lib/nodeSemantics";
 import { useWheelZoom } from "../../lib/useWheelZoom";
 import { useViewMemory } from "../../lib/viewMemory";
 import type { EventAiDraftPreview, Matter, NodeItem, QuickTodo } from "../../lib/types";
@@ -180,6 +185,7 @@ export const ScheduleBoard: React.FC<Props> = ({
   } | null>(null);
 
   const [boardQuickAdd, setBoardQuickAdd] = useState<Record<string, string>>({});
+  const [boardQuickAddSiblings, setBoardQuickAddSiblings] = useState<Record<string, boolean>>({});
 
   // Short input -> AI Preview-then-Fill state
   const [quickPhrase, setQuickPhrase] = useState("");
@@ -761,6 +767,7 @@ export const ScheduleBoard: React.FC<Props> = ({
                               key={n.id}
                               onPointerDown={(ev) => {
                                 if (ev.button !== 0) return;
+                                if ((ev.target as HTMLElement | null)?.closest?.("button, input, textarea, select, a, [role='combobox']")) return;
                                 beginPointerDrag({
                                   startX: ev.clientX,
                                   startY: ev.clientY,
@@ -826,6 +833,7 @@ export const ScheduleBoard: React.FC<Props> = ({
                                 gap: boardDensity === "compact" ? 3 : 5,
                                 opacity: kanbanDrag?.nodeCode === n.nodeCode ? 0.45 : 1,
                                 userSelect: "none",
+                                WebkitUserSelect: "none",
                               }}
                             >
                               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 4 }}>
@@ -997,35 +1005,76 @@ export const ScheduleBoard: React.FC<Props> = ({
                         )}
                       </div>
 
-                      {(col.id === "todo" || col.id === "in_progress") && defaultMc && (
-                        <input
-                          className="input-token"
-                          style={{ fontSize: 11, padding: "4px 7px", marginTop: "auto" }}
-                          placeholder={`+ 回车快速记入 ${defaultMc}…`}
-                          value={draftVal}
-                          onChange={(e) => setBoardQuickAdd((p) => ({ ...p, [`${lane.key}:${col.id}`]: e.target.value }))}
-                          onKeyDown={async (e) => {
-                            if (isImeComposing(e)) return;
-                            if (e.key === "Enter" && draftVal.trim()) {
-                              e.preventDefault();
-                              const quickTitle = draftVal.trim();
-                              try {
-                                await api.createNode({
-                                  matterCode: defaultMc,
-                                  title: quickTitle,
-                                  status: col.targetStatus,
-                                  dateCertainty: "内部目标",
-                                });
-                                setBoardQuickAdd((p) => ({ ...p, [`${lane.key}:${col.id}`]: "" }));
-                                onMutated();
-                                onTriggerSeal("已快速记入排期", `${defaultMc} · ${quickTitle}`, "gold");
-                              } catch (err) {
-                                onTriggerSeal("快速记入失败", String(err), "oxblood");
-                              }
-                            }
-                          }}
-                        />
-                      )}
+                      {(col.id === "todo" || col.id === "in_progress") && defaultMc && (() => {
+                        const key = `${lane.key}:${col.id}`;
+                        const laneSibs = findSiblingMatters(matterByCode.get(defaultMc), matters);
+                        const withSibs = Boolean(boardQuickAddSiblings[key]) && laneSibs.length > 0;
+                        const targetMcs = withSibs
+                          ? [defaultMc, ...laneSibs.map((s) => s.matterCode)]
+                          : [defaultMc];
+                        return (
+                          <div style={{ marginTop: "auto", display: "flex", flexDirection: "column", gap: 4 }}>
+                            {laneSibs.length > 0 && (
+                              <button
+                                type="button"
+                                className={withSibs ? "pill-btn is-active" : "pill-btn"}
+                                style={{ fontSize: 10, padding: "1px 6px", alignSelf: "flex-start" }}
+                                onClick={() =>
+                                  setBoardQuickAddSiblings((p) => ({ ...p, [key]: !p[key] }))
+                                }
+                                title={`点击同步创建到并行案：${[defaultMc, ...laneSibs.map((s) => s.matterCode)].join(" / ")}`}
+                              >
+                                {withSibs
+                                  ? `✓ 并选 ${targetMcs.join("+")}`
+                                  : `+ 并选 ${laneSibs.map((s) => s.matterCode).join("/")}`}
+                              </button>
+                            )}
+                            <input
+                              className="input-token"
+                              style={{ fontSize: 11, padding: "4px 7px" }}
+                              placeholder={`+ 回车快速记入 ${targetMcs.join("/")}…`}
+                              value={draftVal}
+                              onChange={(e) => setBoardQuickAdd((p) => ({ ...p, [key]: e.target.value }))}
+                              onKeyDown={async (e) => {
+                                if (isImeComposing(e)) return;
+                                if (e.key === "Enter" && draftVal.trim()) {
+                                  e.preventDefault();
+                                  const quickTitle = draftVal.trim();
+                                  try {
+                                    if (targetMcs.length > 1) {
+                                      await api.createNodesBatch({
+                                        matterCodes: targetMcs,
+                                        template: {
+                                          matterCode: defaultMc,
+                                          title: quickTitle,
+                                          status: col.targetStatus,
+                                          dateCertainty: "内部目标",
+                                        },
+                                      });
+                                    } else {
+                                      await api.createNode({
+                                        matterCode: defaultMc,
+                                        title: quickTitle,
+                                        status: col.targetStatus,
+                                        dateCertainty: "内部目标",
+                                      });
+                                    }
+                                    setBoardQuickAdd((p) => ({ ...p, [key]: "" }));
+                                    onMutated();
+                                    onTriggerSeal(
+                                      targetMcs.length > 1 ? `已同步记入 ${targetMcs.length} 宗排期` : "已快速记入排期",
+                                      `${targetMcs.join(" / ")} · ${quickTitle}`,
+                                      "gold"
+                                    );
+                                  } catch (err) {
+                                    onTriggerSeal("快速记入失败", String(err), "oxblood");
+                                  }
+                                }
+                              }}
+                            />
+                          </div>
+                        );
+                      })()}
                     </div>
                   );
                 })}
@@ -1079,6 +1128,7 @@ export const ScheduleBoard: React.FC<Props> = ({
                         key={todo.id}
                         onPointerDown={(ev) => {
                           if (ev.button !== 0) return;
+                          if ((ev.target as HTMLElement | null)?.closest?.("button, input, textarea, select, a, [role='combobox']")) return;
                           beginPointerDrag({
                             startX: ev.clientX,
                             startY: ev.clientY,
@@ -1109,6 +1159,7 @@ export const ScheduleBoard: React.FC<Props> = ({
                           gap: 5,
                           cursor: "grab",
                           userSelect: "none",
+                          WebkitUserSelect: "none",
                           opacity: todoDrag?.todo.id === todo.id ? 0.45 : 1,
                         }}
                       >

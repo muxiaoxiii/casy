@@ -675,6 +675,7 @@ select:focus-visible {
   align-items: center;
   gap: 4px;
   cursor: grab;
+  -webkit-user-select: none;
   user-select: none;
 }
 
@@ -690,6 +691,7 @@ select:focus-visible {
   align-items: center;
   gap: 4px;
   cursor: pointer;
+  -webkit-user-select: none;
   user-select: none;
 }
 
@@ -900,6 +902,7 @@ select:focus-visible {
   justify-content: space-between;
   gap: 6px;
   cursor: grab;
+  -webkit-user-select: none;
   user-select: none;
 }
 

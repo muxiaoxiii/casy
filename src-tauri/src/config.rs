@@ -1,8 +1,15 @@
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+pub const DEFAULT_LOCAL_MAIIA_URL: &str = "http://127.0.0.1:8788";
+pub const DEFAULT_LOCAL_MYNA_URL: &str = "http://127.0.0.1:18600";
+pub const DEFAULT_EXTERNAL_PORT: &str = "44";
+pub const DEFAULT_REMOTE_MAIIA_URL: &str = "https://maiia4.muxiaoxi.top:44";
+pub const DEFAULT_REMOTE_MYNA_URL: &str = "https://myna4.muxiaoxi.top:44";
 
 pub const DEFAULT_MIMO_BASE_URL: &str = "https://token-plan-cn.xiaomimimo.com/v1";
 pub const AVAILABLE_MIMO_MODELS: [&str; 2] = ["mimo-v2.6-pro", "mimo-v2.6-flash"];
@@ -74,6 +81,16 @@ pub const EMBEDDED_WAX_SEAL_OXBLOOD: &[u8] =
     include_bytes!("../../public/assets/wax-seal-oxblood.png");
 pub const EMBEDDED_WAX_SEAL_GOLD: &[u8] =
     include_bytes!("../../public/assets/wax-seal-antique-gold.png");
+pub const EMBEDDED_FONT_PLAYFAIR: &[u8] =
+    include_bytes!("../../public/fonts/PlayfairDisplay-Bold.woff2");
+pub const EMBEDDED_FONT_CINZEL: &[u8] =
+    include_bytes!("../../public/fonts/Cinzel-Bold.woff2");
+pub const EMBEDDED_FONT_GARAMOND: &[u8] =
+    include_bytes!("../../public/fonts/EBGaramond-SemiBold.woff2");
+pub const EMBEDDED_FONT_JAKARTA: &[u8] =
+    include_bytes!("../../public/fonts/PlusJakartaSans-Bold.woff2");
+pub const EMBEDDED_FONT_JETBRAINS: &[u8] =
+    include_bytes!("../../public/fonts/JetBrainsMono-Regular.woff2");
 
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -93,6 +110,14 @@ pub struct AppConfig {
     pub myna_url: String,
     pub myna_web_url: String,
     pub myna_api_token: String,
+    pub federation_mode: String,
+    pub local_maiia_url: String,
+    pub local_myna_url: String,
+    pub external_port: String,
+    pub remote_maiia_url: String,
+    pub remote_myna_url: String,
+    pub federation_token: String,
+    pub federation_token_source: String,
     pub mimo_base_url: String,
     pub mimo_api_key: String,
     pub mimo_default_model: String,
@@ -185,6 +210,167 @@ pub struct AiTestResult {
     pub latency_ms: u64,
     pub reply_preview: String,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredFederationConfig {
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    local_maiia_url: String,
+    #[serde(default)]
+    local_myna_url: String,
+    #[serde(default)]
+    external_port: String,
+    #[serde(default)]
+    remote_maiia_url: String,
+    #[serde(default)]
+    remote_myna_url: String,
+    #[serde(default)]
+    tenant: String,
+    #[serde(default)]
+    auth_token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FederationConfigStatus {
+    pub mode: String,
+    pub local_maiia_url: String,
+    pub local_myna_url: String,
+    pub external_port: String,
+    pub remote_maiia_url: String,
+    pub remote_myna_url: String,
+    pub tenant: String,
+    pub has_auth_token: bool,
+    pub auth_token_masked: String,
+    pub token_source: String,
+    pub config_path: String,
+    pub sandbox_mode: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveFederationConfigInput {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub local_maiia_url: String,
+    #[serde(default)]
+    pub local_myna_url: String,
+    #[serde(default)]
+    pub external_port: String,
+    #[serde(default)]
+    pub remote_maiia_url: String,
+    #[serde(default)]
+    pub remote_myna_url: String,
+    #[serde(default)]
+    pub tenant: String,
+    #[serde(default)]
+    pub auth_token: Option<String>,
+    #[serde(default)]
+    pub clear_auth_token: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FederationLoginInput {
+    #[serde(default)]
+    pub tenant_id: String,
+    #[serde(default)]
+    pub passcode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FederationServiceProbe {
+    pub ok: bool,
+    pub route: String,
+    pub resolved_url: String,
+    pub latency_ms: u64,
+    pub status_code: u16,
+    pub principal: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FederationTestResult {
+    pub maiia: FederationServiceProbe,
+    pub myna: FederationServiceProbe,
+}
+
+pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let digest = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&digest);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k_block[i];
+        opad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(msg);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let out = outer.finalize();
+    let mut hex_out = String::with_capacity(out.len() * 2);
+    for b in out {
+        use std::fmt::Write;
+        let _ = write!(&mut hex_out, "{b:02x}");
+    }
+    hex_out
+}
+
+pub fn derive_maiia_gate_token(secret_hex: &str) -> String {
+    let trimmed = secret_hex.trim();
+    if trimmed.len() < 32 {
+        return String::new();
+    }
+    hmac_sha256_hex(trimmed.as_bytes(), b"maiia-stealth-gate-v3")
+        .chars()
+        .take(24)
+        .collect()
+}
+
+pub fn normalize_federation_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "local" => "local".to_string(),
+        "remote" => "remote".to_string(),
+        _ => "auto".to_string(),
+    }
+}
+
+pub fn normalize_external_port(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        DEFAULT_EXTERNAL_PORT.to_string()
+    } else {
+        digits
+    }
+}
+
+pub fn format_remote_host_with_port(host: &str, port: &str) -> String {
+    let clean_port = normalize_external_port(port);
+    if clean_port.is_empty() || clean_port == "443" {
+        format!("https://{host}")
+    } else {
+        format!("https://{host}:{clean_port}")
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -383,11 +569,20 @@ impl AppConfig {
         }
 
         let pepin_cli_path = pepin_root.join("scripts").join("pepin_cli.py");
-        let reports_dir = if sandbox_mode {
-            casy_data_dir.join("reports")
-        } else {
-            pepin_root.join("outputs").join("reports")
-        };
+        let reports_dir = std::env::var("CASY_REPORTS_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                if sandbox_mode {
+                    casy_data_dir.join("reports")
+                } else {
+                    dirs::download_dir()
+                        .unwrap_or_else(|| home_dir.join("Downloads"))
+                        .join("Casy")
+                        .join("reports")
+                }
+            });
 
         let workbench_db_path = std::env::var("CASY_WORKBENCH_DB_PATH")
             .ok()
@@ -509,15 +704,15 @@ impl AppConfig {
             myna_api_token = myna.security_api_token;
         }
 
-        let maiia_url = {
+        let local_maiia_default = {
             let v = env_get("MAIIA_BASE_URL");
             if v.is_empty() {
-                "http://127.0.0.1:8788".to_string()
+                DEFAULT_LOCAL_MAIIA_URL.to_string()
             } else {
                 v.trim_end_matches('/').to_string()
             }
         };
-        let maiia_tenant = {
+        let mut maiia_tenant = {
             let v = env_get("MAIIA_TENANT");
             if v.is_empty() {
                 "jade".to_string()
@@ -525,10 +720,10 @@ impl AppConfig {
                 v
             }
         };
-        let myna_url = {
+        let local_myna_default = {
             let v = env_get("MYNA_BASE_URL");
             if v.is_empty() {
-                "http://127.0.0.1:18600".to_string()
+                DEFAULT_LOCAL_MYNA_URL.to_string()
             } else {
                 v.trim_end_matches('/').to_string()
             }
@@ -540,6 +735,133 @@ impl AppConfig {
             } else {
                 v.trim_end_matches('/').to_string()
             }
+        };
+
+        let fed_path = casy_data_dir.join("federation_config.json");
+        let stored_fed = read_stored_federation_config(&fed_path);
+
+        let federation_mode = stored_fed
+            .as_ref()
+            .map(|s| s.mode.trim())
+            .filter(|s| !s.is_empty())
+            .map(normalize_federation_mode)
+            .unwrap_or_else(|| normalize_federation_mode(&env_get("CASY_FEDERATION_MODE")));
+
+        let local_maiia_url = stored_fed
+            .as_ref()
+            .map(|s| s.local_maiia_url.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(local_maiia_default);
+        let local_myna_url = stored_fed
+            .as_ref()
+            .map(|s| s.local_myna_url.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(local_myna_default);
+
+        let external_port = stored_fed
+            .as_ref()
+            .filter(|s| !s.external_port.trim().is_empty() || !s.remote_maiia_url.trim().is_empty())
+            .map(|s| normalize_external_port(&s.external_port))
+            .unwrap_or_else(|| {
+                let env_port = env_get("CASY_EXTERNAL_PORT");
+                if env_port.is_empty() {
+                    DEFAULT_EXTERNAL_PORT.to_string()
+                } else {
+                    normalize_external_port(&env_port)
+                }
+            });
+
+        let remote_maiia_url = stored_fed
+            .as_ref()
+            .map(|s| s.remote_maiia_url.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let v = env_get("MAIIA_REMOTE_URL");
+                if v.is_empty() {
+                    format_remote_host_with_port("maiia4.muxiaoxi.top", &external_port)
+                } else {
+                    v.trim_end_matches('/').to_string()
+                }
+            });
+        let remote_myna_url = stored_fed
+            .as_ref()
+            .map(|s| s.remote_myna_url.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let v = env_get("MYNA_REMOTE_URL");
+                if v.is_empty() {
+                    format_remote_host_with_port("myna4.muxiaoxi.top", &external_port)
+                } else {
+                    v.trim_end_matches('/').to_string()
+                }
+            });
+
+        if let Some(t) = stored_fed
+            .as_ref()
+            .map(|s| s.tenant.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            maiia_tenant = t;
+        }
+
+        let mut federation_token = String::new();
+        let mut federation_token_source = "none".to_string();
+        if let Some(tok) = stored_fed
+            .as_ref()
+            .map(|s| s.auth_token.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            federation_token = tok;
+            federation_token_source = "local_ui".to_string();
+        } else if !sandbox_mode {
+            let env_tok = {
+                let a = env_get("CASY_FEDERATION_TOKEN");
+                if !a.is_empty() {
+                    a
+                } else {
+                    env_get("MAIIA_CASY_TOKEN")
+                }
+            };
+            if !env_tok.is_empty() {
+                federation_token = env_tok;
+                federation_token_source = "env".to_string();
+            } else if !myna_api_token.is_empty() {
+                federation_token = myna_api_token.clone();
+                federation_token_source = "myna".to_string();
+            } else {
+                let maiia_secret_path = std::env::var("CASY_MAIIA_SECRET_PATH")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        home_dir
+                            .join("Maiia")
+                            .join("data")
+                            .join("raw_eml")
+                            .join(".maiia_gate_secret")
+                    });
+                if let Ok(raw_secret) = fs::read_to_string(&maiia_secret_path) {
+                    let gate = derive_maiia_gate_token(&raw_secret);
+                    if !gate.is_empty() {
+                        federation_token = gate;
+                        federation_token_source = "maiia_gate".to_string();
+                    }
+                }
+            }
+        }
+        if myna_api_token.is_empty() && !federation_token.is_empty() {
+            myna_api_token = federation_token.clone();
+        }
+
+        let maiia_url = if federation_mode == "remote" {
+            remote_maiia_url.clone()
+        } else {
+            local_maiia_url.clone()
+        };
+        let myna_url = if federation_mode == "remote" {
+            remote_myna_url.clone()
+        } else {
+            local_myna_url.clone()
         };
 
         Self {
@@ -559,6 +881,14 @@ impl AppConfig {
             myna_url,
             myna_web_url,
             myna_api_token,
+            federation_mode,
+            local_maiia_url,
+            local_myna_url,
+            external_port,
+            remote_maiia_url,
+            remote_myna_url,
+            federation_token,
+            federation_token_source,
             mimo_base_url,
             mimo_api_key,
             mimo_default_model,
@@ -652,6 +982,200 @@ impl AppConfig {
             myna_web_url: self.myna_web_url.clone(),
         }
     }
+}
+
+pub fn federation_config_file_path(cfg: &AppConfig) -> PathBuf {
+    cfg.casy_data_dir.join("federation_config.json")
+}
+
+fn read_stored_federation_config(path: &Path) -> Option<StoredFederationConfig> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str::<StoredFederationConfig>(&raw).ok()
+}
+
+pub fn get_federation_config_status(cfg: &AppConfig) -> FederationConfigStatus {
+    let path = federation_config_file_path(cfg);
+    let stored = read_stored_federation_config(&path);
+    let active_tok = stored
+        .as_ref()
+        .map(|s| s.auth_token.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| cfg.federation_token.trim().to_string());
+    let token_source = if stored
+        .as_ref()
+        .map(|s| !s.auth_token.trim().is_empty())
+        .unwrap_or(false)
+    {
+        "local_ui".to_string()
+    } else {
+        cfg.federation_token_source.clone()
+    };
+
+    FederationConfigStatus {
+        mode: stored
+            .as_ref()
+            .map(|s| s.mode.trim())
+            .filter(|s| !s.is_empty())
+            .map(normalize_federation_mode)
+            .unwrap_or_else(|| cfg.federation_mode.clone()),
+        local_maiia_url: stored
+            .as_ref()
+            .map(|s| s.local_maiia_url.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.local_maiia_url.clone()),
+        local_myna_url: stored
+            .as_ref()
+            .map(|s| s.local_myna_url.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.local_myna_url.clone()),
+        external_port: stored
+            .as_ref()
+            .filter(|s| !s.external_port.trim().is_empty() || !s.remote_maiia_url.trim().is_empty())
+            .map(|s| normalize_external_port(&s.external_port))
+            .unwrap_or_else(|| cfg.external_port.clone()),
+        remote_maiia_url: stored
+            .as_ref()
+            .map(|s| s.remote_maiia_url.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.remote_maiia_url.clone()),
+        remote_myna_url: stored
+            .as_ref()
+            .map(|s| s.remote_myna_url.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.remote_myna_url.clone()),
+        tenant: stored
+            .as_ref()
+            .map(|s| s.tenant.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| cfg.maiia_tenant.clone()),
+        has_auth_token: !active_tok.is_empty(),
+        auth_token_masked: mask_secret_key(&active_tok),
+        token_source,
+        config_path: path.to_string_lossy().to_string(),
+        sandbox_mode: cfg.sandbox_mode,
+    }
+}
+
+pub fn save_federation_config_to_path(
+    path: &Path,
+    cfg: &AppConfig,
+    input: SaveFederationConfigInput,
+) -> anyhow::Result<FederationConfigStatus> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let existing = read_stored_federation_config(path);
+    let mode = normalize_federation_mode(if input.mode.trim().is_empty() {
+        &cfg.federation_mode
+    } else {
+        &input.mode
+    });
+    let external_port = normalize_external_port(&input.external_port);
+    let local_maiia_url = {
+        let v = input.local_maiia_url.trim().trim_end_matches('/');
+        if v.is_empty() {
+            cfg.local_maiia_url.clone()
+        } else {
+            v.to_string()
+        }
+    };
+    let local_myna_url = {
+        let v = input.local_myna_url.trim().trim_end_matches('/');
+        if v.is_empty() {
+            cfg.local_myna_url.clone()
+        } else {
+            v.to_string()
+        }
+    };
+    let remote_maiia_url = {
+        let v = input.remote_maiia_url.trim().trim_end_matches('/');
+        if v.is_empty() {
+            format_remote_host_with_port("maiia4.muxiaoxi.top", &external_port)
+        } else {
+            v.to_string()
+        }
+    };
+    let remote_myna_url = {
+        let v = input.remote_myna_url.trim().trim_end_matches('/');
+        if v.is_empty() {
+            format_remote_host_with_port("myna4.muxiaoxi.top", &external_port)
+        } else {
+            v.to_string()
+        }
+    };
+    let tenant = {
+        let v = input.tenant.trim();
+        if v.is_empty() {
+            cfg.maiia_tenant.clone()
+        } else {
+            v.to_string()
+        }
+    };
+    let auth_token = if input.clear_auth_token.unwrap_or(false) {
+        String::new()
+    } else if let Some(raw) = input.auth_token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        raw.to_string()
+    } else if let Some(prev) = existing.as_ref() {
+        prev.auth_token.trim().to_string()
+    } else {
+        String::new()
+    };
+
+    let next = StoredFederationConfig {
+        mode,
+        local_maiia_url,
+        local_myna_url,
+        external_port,
+        remote_maiia_url,
+        remote_myna_url,
+        tenant,
+        auth_token,
+    };
+
+    let body = serde_json::to_string_pretty(&next)?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, format!("{body}\n"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, path)?;
+    Ok(get_federation_config_status(cfg))
+}
+
+pub fn save_federation_config(
+    cfg: &AppConfig,
+    input: SaveFederationConfigInput,
+) -> anyhow::Result<FederationConfigStatus> {
+    let path = federation_config_file_path(cfg);
+    save_federation_config_to_path(&path, cfg, input)
+}
+
+pub fn save_federation_login_token(
+    cfg: &AppConfig,
+    tenant_id: &str,
+    session_token: &str,
+) -> anyhow::Result<FederationConfigStatus> {
+    let status = get_federation_config_status(cfg);
+    save_federation_config(
+        cfg,
+        SaveFederationConfigInput {
+            mode: status.mode,
+            local_maiia_url: status.local_maiia_url,
+            local_myna_url: status.local_myna_url,
+            external_port: status.external_port,
+            remote_maiia_url: status.remote_maiia_url,
+            remote_myna_url: status.remote_myna_url,
+            tenant: if tenant_id.trim().is_empty() {
+                status.tenant
+            } else {
+                tenant_id.trim().to_string()
+            },
+            auth_token: Some(session_token.trim().to_string()),
+            clear_auth_token: Some(false),
+        },
+    )
 }
 
 pub fn ai_config_file_path(cfg: &AppConfig) -> PathBuf {
@@ -1132,5 +1656,78 @@ mod tests {
         .unwrap();
         assert!(!switched.has_api_key);
         assert!(!switched.configured);
+    }
+
+    #[test]
+    fn test_reports_dir_defaults_to_downloads_casy_reports() {
+        let cfg = AppConfig::load();
+        if !cfg.sandbox_mode && std::env::var("CASY_REPORTS_DIR").is_err() {
+            let suffix = Path::new("Downloads").join("Casy").join("reports");
+            assert!(
+                cfg.reports_dir.ends_with(&suffix),
+                "expected reports_dir to end with {:?}, got {:?}",
+                suffix,
+                cfg.reports_dir
+            );
+        }
+    }
+
+    #[test]
+    fn test_hmac_sha256_rfc4231_and_gate_token() {
+        let key = [0x0bu8; 20];
+        let mac = hmac_sha256_hex(&key, b"Hi There");
+        assert_eq!(
+            mac,
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        let gate = derive_maiia_gate_token("0123456789abcdef0123456789abcdef0123456789abcdef");
+        assert_eq!(gate.len(), 24);
+    }
+
+    #[test]
+    fn test_federation_config_save_preserves_token_and_port() {
+        let tmp = TempDir::new().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.casy_data_dir = tmp.path().to_path_buf();
+        let saved = save_federation_config(
+            &cfg,
+            SaveFederationConfigInput {
+                mode: "remote".into(),
+                local_maiia_url: "http://127.0.0.1:8788".into(),
+                local_myna_url: "http://127.0.0.1:18600".into(),
+                external_port: "8443".into(),
+                remote_maiia_url: String::new(),
+                remote_myna_url: String::new(),
+                tenant: "morrie".into(),
+                auth_token: Some("session-secret-token-123456".into()),
+                clear_auth_token: Some(false),
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.mode, "remote");
+        assert_eq!(saved.external_port, "8443");
+        assert_eq!(saved.remote_maiia_url, "https://maiia4.muxiaoxi.top:8443");
+        assert_eq!(saved.remote_myna_url, "https://myna4.muxiaoxi.top:8443");
+        assert!(saved.has_auth_token);
+        assert_eq!(saved.auth_token_masked, "sess****3456");
+
+        let resaved = save_federation_config(
+            &cfg,
+            SaveFederationConfigInput {
+                mode: "auto".into(),
+                local_maiia_url: "http://127.0.0.1:8788".into(),
+                local_myna_url: "http://127.0.0.1:18600".into(),
+                external_port: "44".into(),
+                remote_maiia_url: "https://maiia.muxiaoxi.top".into(),
+                remote_myna_url: "https://myna.muxiaoxi.top".into(),
+                tenant: "jade".into(),
+                auth_token: None,
+                clear_auth_token: Some(false),
+            },
+        )
+        .unwrap();
+        assert!(resaved.has_auth_token);
+        assert_eq!(resaved.mode, "auto");
+        assert_eq!(resaved.remote_maiia_url, "https://maiia.muxiaoxi.top");
     }
 }

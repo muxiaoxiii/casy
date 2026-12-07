@@ -72,6 +72,8 @@ pub struct WebDavSyncManifest {
     pub pepin_sha256: String,
     pub workbench_sha256: String,
     #[serde(default)]
+    pub sessions_count: usize,
+    #[serde(default)]
     pub cloud_roots: Vec<CloudRootManifestEntry>,
 }
 
@@ -622,8 +624,43 @@ fn build_sync_bundle_bytes(
     sqlite_integrity_ok(&pepin_snap)?;
     sqlite_integrity_ok(&wb_snap)?;
 
+    // Collect up to 30 most recent AI conversation files + diagnostic log for cross-device debugging
+    let mut session_entries: Vec<(String, PathBuf, std::time::SystemTime)> = Vec::new();
+    if config.sessions_dir.is_dir() {
+        if let Ok(rd) = fs::read_dir(&config.sessions_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let fname = ent.file_name().to_string_lossy().to_string();
+                if fname == "index.json" || fname.ends_with(".jsonl") {
+                    let mtime = ent
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    session_entries.push((fname, p, mtime));
+                }
+            }
+        }
+    }
+    session_entries.sort_by(|a, b| {
+        if a.0 == "index.json" {
+            std::cmp::Ordering::Less
+        } else if b.0 == "index.json" {
+            std::cmp::Ordering::Greater
+        } else {
+            b.2.cmp(&a.2)
+        }
+    });
+    session_entries.truncate(31);
+    let sessions_count = session_entries
+        .iter()
+        .filter(|(n, _, _)| n.ends_with(".jsonl"))
+        .count();
+
     let manifest = WebDavSyncManifest {
-        bundle_version: 1,
+        bundle_version: 2,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         device_label: device_label.to_string(),
         pushed_at: now_iso(),
@@ -632,6 +669,7 @@ fn build_sync_bundle_bytes(
         dossier_count,
         pepin_sha256: sha256_file_hex(&pepin_snap)?,
         workbench_sha256: sha256_file_hex(&wb_snap)?,
+        sessions_count,
         cloud_roots,
     };
 
@@ -647,6 +685,21 @@ fn build_sync_bundle_bytes(
 
         zw.start_file("casy_workbench.db", opts)?;
         io::copy(&mut File::open(&wb_snap)?, &mut zw)?;
+
+        for (fname, path, _) in &session_entries {
+            if let Ok(mut sf) = File::open(path) {
+                zw.start_file(format!("sessions/{fname}"), opts)?;
+                io::copy(&mut sf, &mut zw)?;
+            }
+        }
+
+        let agent_log_path = config.casy_data_dir.join("logs/agent_runs.jsonl");
+        if agent_log_path.is_file() {
+            if let Ok(mut lf) = File::open(&agent_log_path) {
+                zw.start_file("logs/agent_runs.jsonl", opts)?;
+                io::copy(&mut lf, &mut zw)?;
+            }
+        }
 
         zw.start_file(MANIFEST_FILE_NAME, opts)?;
         zw.write_all(&manifest_json)?;
@@ -712,6 +765,8 @@ fn install_pulled_bundle(
 
     let extracted_pepin = tmp.path().join("pepin.db");
     let extracted_wb = tmp.path().join("casy_workbench.db");
+    let extracted_sessions_dir = tmp.path().join("sessions");
+    let extracted_agent_log = tmp.path().join("remote_agent_runs.jsonl");
     let mut embedded_manifest: Option<WebDavSyncManifest> = None;
 
     {
@@ -730,6 +785,22 @@ fn install_pulled_bundle(
                 let mut buf = Vec::new();
                 entry.read_to_end(&mut buf)?;
                 embedded_manifest = serde_json::from_slice::<WebDavSyncManifest>(&buf).ok();
+            } else if let Some(rel) = name.strip_prefix("sessions/") {
+                if !rel.is_empty()
+                    && !rel.contains('/')
+                    && !rel.contains('\\')
+                    && !rel.contains("..")
+                    && (rel == "index.json" || rel.ends_with(".jsonl"))
+                {
+                    let _ = fs::create_dir_all(&extracted_sessions_dir);
+                    if let Ok(mut out) = File::create(extracted_sessions_dir.join(rel)) {
+                        let _ = io::copy(&mut entry, &mut out);
+                    }
+                }
+            } else if name == "logs/agent_runs.jsonl" {
+                if let Ok(mut out) = File::create(&extracted_agent_log) {
+                    let _ = io::copy(&mut entry, &mut out);
+                }
             }
         }
     }
@@ -782,6 +853,37 @@ fn install_pulled_bundle(
     remove_wal_sidecars(&config.workbench_db_path);
     fs::copy(&extracted_pepin, &config.db_path)?;
     fs::copy(&extracted_wb, &config.workbench_db_path)?;
+
+    // Merge remote AI sessions & diagnostic logs non-destructively (never deleting local-only sessions)
+    if extracted_sessions_dir.is_dir() {
+        let _ = fs::create_dir_all(&config.sessions_dir);
+        if let Ok(rd) = fs::read_dir(&extracted_sessions_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                    if let Some(fname) = p.file_name() {
+                        let dest = config.sessions_dir.join(fname);
+                        let remote_len = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                        let local_len = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+                        if !dest.exists() || remote_len >= local_len {
+                            let _ = fs::copy(&p, &dest);
+                        }
+                    }
+                }
+            }
+        }
+        let remote_metas: Vec<crate::agent::sessions::AgentSessionMeta> =
+            fs::read_to_string(extracted_sessions_dir.join("index.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+        let _ = crate::agent::sessions::merge_remote_session_index(&config.sessions_dir, &remote_metas);
+    }
+    if extracted_agent_log.is_file() {
+        let logs_dir = config.casy_data_dir.join("logs");
+        let _ = fs::create_dir_all(&logs_dir);
+        let _ = fs::copy(&extracted_agent_log, logs_dir.join("remote_agent_runs.jsonl"));
+    }
 
     // Rebase mapped cloud dossier roots according to local_root_mappings.json
     let mappings = read_local_mappings(config);

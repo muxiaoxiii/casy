@@ -473,6 +473,7 @@ fn build_chat_payload(
     stream: bool,
     tool_choice: &str,
     include_max_tokens: bool,
+    allow_thinking_param: bool,
 ) -> Value {
     let mut payload = json!({
         "model": chosen_model,
@@ -485,7 +486,12 @@ fn build_chat_payload(
     if include_max_tokens {
         payload["max_tokens"] = json!(8192);
     }
-    if chosen_model == "mimo-v2.6-flash" {
+    // Disable hidden reasoning monologue when tool definitions are active on MiMo models so
+    // tool-calling agent rounds respond in 2-5s instead of timing out in 40s-90s reasoning loops.
+    if allow_thinking_param
+        && chosen_model.starts_with("mimo-")
+        && (chosen_model == "mimo-v2.6-flash" || !tools.is_empty())
+    {
         payload["thinking"] = json!({ "type": "disabled" });
     }
     payload
@@ -501,38 +507,73 @@ async fn send_with_compat_retry(
     tool_choice: &str,
     cancel: &CancellationToken,
 ) -> Result<reqwest::Response> {
-    let payload = build_chat_payload(chosen_model, messages, tools, stream, tool_choice, true);
-    let resp = tokio::select! {
-        _ = cancel.cancelled() => anyhow::bail!("已中止本次 AI 运行"),
-        res = config.post_chat_completions(client).json(&payload).send() => res.context("连接 AI 接口失败")?,
-    };
-    if resp.status().is_success() {
-        return Ok(resp);
-    }
-    let status = resp.status();
-    let bytes = resp.bytes().await.unwrap_or_default();
-    let text = String::from_utf8_lossy(&bytes);
-    let lower = text.to_ascii_lowercase();
-    if status.as_u16() == 400
-        && (lower.contains("max_tokens")
-            || lower.contains("tool_choice")
-            || lower.contains("max_completion_tokens"))
-    {
-        let fallback_payload =
-            build_chat_payload(chosen_model, messages, tools, stream, "auto", false);
-        let retry_resp = tokio::select! {
+    let mut cur_tool_choice = tool_choice.to_string();
+    let mut include_max_tokens = true;
+    let mut allow_thinking = true;
+    let mut augmented_messages: Option<Vec<Value>> = None;
+
+    for attempt in 0..3 {
+        let msg_slice: &[Value] = augmented_messages
+            .as_deref()
+            .unwrap_or(messages);
+        let payload = build_chat_payload(
+            chosen_model,
+            msg_slice,
+            tools,
+            stream,
+            &cur_tool_choice,
+            include_max_tokens,
+            allow_thinking,
+        );
+        let resp = tokio::select! {
             _ = cancel.cancelled() => anyhow::bail!("已中止本次 AI 运行"),
-            res = config.post_chat_completions(client).json(&fallback_payload).send() => res.context("兼容参数重试连接 AI 接口失败")?,
+            res = config.post_chat_completions(client).json(&payload).send() => res.context("连接 AI 接口失败")?,
         };
-        if retry_resp.status().is_success() {
-            return Ok(retry_resp);
+        if resp.status().is_success() {
+            return Ok(resp);
         }
-        let r_status = retry_resp.status();
-        let r_bytes = retry_resp.bytes().await.unwrap_or_default();
-        let r_text = String::from_utf8_lossy(&r_bytes);
-        return Err(anyhow!("AI 接口返回 {r_status}: {r_text}"));
+        let status = resp.status();
+        let bytes = resp.bytes().await.unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
+        let lower = text.to_ascii_lowercase();
+
+        if status.as_u16() != 400 || attempt == 2 {
+            return Err(anyhow!("AI 接口返回 {status}: {text}"));
+        }
+
+        let mut changed = false;
+        if allow_thinking && lower.contains("thinking") {
+            allow_thinking = false;
+            changed = true;
+        }
+        if include_max_tokens
+            && (lower.contains("max_tokens") || lower.contains("max_completion_tokens"))
+        {
+            include_max_tokens = false;
+            changed = true;
+        }
+        if cur_tool_choice == "required" && lower.contains("tool_choice") {
+            cur_tool_choice = "auto".into();
+            let mut next_msgs = msg_slice.to_vec();
+            next_msgs.push(json!({
+                "role": "user",
+                "content": "【系统强制工具调用】本轮必须立刻发起至少一个 tool_calls 工具调用（如 pepin_update_node / pepin_add_node / pepin_add_nodes_batch / pepin_done_nodes），严禁仅回复纯文本。"
+            }));
+            augmented_messages = Some(next_msgs);
+            changed = true;
+        }
+
+        if !changed {
+            // Broad single fallback only if an unrecognized 400 parameter error occurred
+            allow_thinking = false;
+            include_max_tokens = false;
+            if cur_tool_choice == "required" {
+                cur_tool_choice = "auto".into();
+            }
+        }
     }
-    Err(anyhow!("AI 接口返回 {status}: {text}"))
+
+    Err(anyhow!("AI 接口兼容重试后仍失败"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -608,8 +649,9 @@ where
     let client = Client::builder()
         .no_proxy()
         .http1_only()
-        .connect_timeout(Duration::from_secs(20))
-        .tcp_keepalive(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(110))
+        .tcp_keepalive(Duration::from_secs(20))
         .build()?;
 
     let resp = send_with_compat_retry(
@@ -659,7 +701,7 @@ where
             _ = cancel.cancelled() => {
                 return Err(anyhow!("已中止本次 AI 运行"));
             }
-            next_chunk = tokio::time::timeout(Duration::from_secs(90), stream.next()) => {
+            next_chunk = tokio::time::timeout(Duration::from_secs(50), stream.next()) => {
                 let maybe_chunk = match next_chunk {
                     Ok(v) => v,
                     Err(_) => {
@@ -670,7 +712,7 @@ where
                             fallback_needed = true;
                             break;
                         }
-                        return Err(anyhow!("AI 响应分片超时（超过 90 秒无新数据）"));
+                        return Err(anyhow!("AI 响应分片超时（超过 50 秒无新数据）"));
                     }
                 };
                 let Some(chunk_res) = maybe_chunk else { break; };

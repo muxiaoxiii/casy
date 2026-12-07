@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import {
   Check,
   CheckCircle2,
+  FolderPlus,
   ListPlus,
   Plus,
   Sparkles,
@@ -11,9 +12,15 @@ import {
 import { api, localTodayYmd } from "../lib/ipc";
 import { isImeComposing, useOverlayEscape } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
-import { addCalendarDays, formatShortCaseName } from "../lib/nodeSemantics";
+import {
+  addCalendarDays,
+  findSameClientActiveMatters,
+  findSiblingMatters,
+  formatShortCaseName,
+} from "../lib/nodeSemantics";
 import type { ExtractedTaskDraft, Matter, NodeItem } from "../lib/types";
 import { resolveTaskCreateInitialState } from "../views/schedule/scheduleHelpers";
+import { InlineQuickCaseCreator } from "./InlineQuickCaseCreator";
 import { CustomSelect } from "./ui/Primitives";
 
 export interface TaskCreatePreset {
@@ -31,6 +38,7 @@ interface Props {
   preset?: TaskCreatePreset | null;
   onClose: () => void;
   onCreated: (createdNodes: NodeItem[]) => void;
+  onMatterCreated?: (matter: Matter) => void;
   onTriggerSeal: (title: string, subtitle?: string, tone?: "oxblood" | "gold") => void;
 }
 
@@ -56,6 +64,7 @@ export const TaskCreateModal: React.FC<Props> = ({
   preset,
   onClose,
   onCreated,
+  onMatterCreated,
   onTriggerSeal,
 }) => {
   const today = localTodayYmd();
@@ -83,12 +92,24 @@ export const TaskCreateModal: React.FC<Props> = ({
   const [drafts, setDrafts] = useState<EditableExtractedDraft[]>([]);
   const [savingBatch, setSavingBatch] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [localCreatedMatters, setLocalCreatedMatters] = useState<Matter[]>([]);
+  const [showQuickCase, setShowQuickCase] = useState(false);
+
+  const allMatters = useMemo(() => {
+    const map = new Map<string, Matter>();
+    for (const m of localCreatedMatters) map.set(m.matterCode, m);
+    for (const m of matters) {
+      if (!map.has(m.matterCode)) map.set(m.matterCode, m);
+    }
+    return Array.from(map.values());
+  }, [localCreatedMatters, matters]);
 
   useOverlayEscape(open, onClose);
 
   useEffect(() => {
     if (!open) return;
     setErrorMsg(null);
+    setShowQuickCase(false);
     const initial = resolveTaskCreateInitialState(preset, matters);
     setSelectedMatters(initial.selectedMatters);
     setMatterSearch("");
@@ -109,18 +130,32 @@ export const TaskCreateModal: React.FC<Props> = ({
 
   const filteredMatters = useMemo(() => {
     const q = matterSearch.trim().toLowerCase();
-    return matters.filter(
+    return allMatters.filter(
       (m) =>
         !q ||
         `${m.matterCode} ${m.clientGroup} ${m.title} ${m.docketNo}`.toLowerCase().includes(q)
     );
-  }, [matters, matterSearch]);
+  }, [allMatters, matterSearch]);
 
   const toggleMatter = (mc: string) => {
     setSelectedMatters((prev) =>
       prev.includes(mc) ? prev.filter((x) => x !== mc) : [...prev, mc]
     );
   };
+
+  const companionSuggestions = useMemo(() => {
+    const selectedSet = new Set(selectedMatters);
+    const primary = allMatters.find((m) => selectedSet.has(m.matterCode));
+    if (!primary) return { siblings: [] as Matter[], sameClient: [] as Matter[] };
+    const siblings = findSiblingMatters(primary, allMatters).filter(
+      (m) => !selectedSet.has(m.matterCode)
+    );
+    const sibSet = new Set(siblings.map((s) => s.matterCode));
+    const sameClient = findSameClientActiveMatters(primary, allMatters, selectedSet).filter(
+      (m) => !sibSet.has(m.matterCode)
+    );
+    return { siblings, sameClient };
+  }, [allMatters, selectedMatters]);
 
   if (!shouldRender) return null;
 
@@ -338,13 +373,23 @@ export const TaskCreateModal: React.FC<Props> = ({
               <span style={{ fontSize: 12, fontWeight: 700, color: "var(--c-text-heading)" }}>
                 目标案件（支持同时多选并行案件，已选 {selectedMatters.length} 宗）
               </span>
-              <input
-                className="input-token"
-                style={{ width: 210, fontSize: 11.5, padding: "4px 8px" }}
-                placeholder="筛选案号 / 客户 / 名称..."
-                value={matterSearch}
-                onChange={(e) => setMatterSearch(e.target.value)}
-              />
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  style={{ fontSize: 11.5, padding: "4px 9px" }}
+                  onClick={() => setShowQuickCase((v) => !v)}
+                >
+                  <FolderPlus size={12} /> {showQuickCase ? "收起新建" : "＋ 自动新建案件"}
+                </button>
+                <input
+                  className="input-token"
+                  style={{ width: 210, fontSize: 11.5, padding: "4px 8px" }}
+                  placeholder="筛选案号 / 客户 / 名称..."
+                  value={matterSearch}
+                  onChange={(e) => setMatterSearch(e.target.value)}
+                />
+              </div>
             </div>
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap", maxHeight: 110, overflowY: "auto" }}>
               {filteredMatters.map((m) => {
@@ -367,6 +412,100 @@ export const TaskCreateModal: React.FC<Props> = ({
                 );
               })}
             </div>
+            {(companionSuggestions.siblings.length > 0 || companionSuggestions.sameClient.length > 0) && (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
+                  flexWrap: "wrap",
+                  paddingTop: 4,
+                  borderTop: "1px dashed var(--c-border-light)",
+                }}
+              >
+                <span style={{ fontSize: 11, fontWeight: 600, color: "var(--c-primary)" }}>
+                  ⚡ 并选关联案：
+                </span>
+                {companionSuggestions.siblings.length > 0 && (
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    style={{
+                      fontSize: 11,
+                      padding: "2px 8px",
+                      borderColor: "var(--c-primary)",
+                      color: "var(--c-primary)",
+                      fontWeight: 600,
+                    }}
+                    onClick={() =>
+                      setSelectedMatters((prev) =>
+                        Array.from(
+                          new Set([
+                            ...prev,
+                            ...companionSuggestions.siblings.map((s) => s.matterCode),
+                          ])
+                        )
+                      )
+                    }
+                  >
+                    + 并行关联案 ({companionSuggestions.siblings.map((s) => s.matterCode).join(" / ")})
+                  </button>
+                )}
+                {companionSuggestions.siblings.slice(0, 4).map((s) => (
+                  <button
+                    key={`sib-${s.matterCode}`}
+                    type="button"
+                    className="pill-btn"
+                    style={{ fontSize: 10.5, padding: "2px 7px" }}
+                    onClick={() => toggleMatter(s.matterCode)}
+                  >
+                    + {s.matterCode} {formatShortCaseName(s)}
+                  </button>
+                ))}
+                {companionSuggestions.sameClient.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ fontSize: 10.5, padding: "2px 6px", color: "var(--c-text-secondary)" }}
+                    onClick={() =>
+                      setSelectedMatters((prev) =>
+                        Array.from(
+                          new Set([
+                            ...prev,
+                            ...companionSuggestions.siblings.map((s) => s.matterCode),
+                            ...companionSuggestions.sameClient.map((s) => s.matterCode),
+                          ])
+                        )
+                      )
+                    }
+                  >
+                    + 同客户全部 ({selectedMatters.length + companionSuggestions.siblings.length + companionSuggestions.sameClient.length}案)
+                  </button>
+                )}
+              </div>
+            )}
+            {showQuickCase && (
+              <InlineQuickCaseCreator
+                compact
+                seedText={mode === "extract" ? rawText : title}
+                defaultCreateStarterNodes={false}
+                onCancel={() => setShowQuickCase(false)}
+                onCreated={(res) => {
+                  setLocalCreatedMatters((prev) => [res.matter, ...prev]);
+                  setSelectedMatters((prev) =>
+                    prev.includes(res.matter.matterCode) ? prev : [...prev, res.matter.matterCode]
+                  );
+                  setDrafts((prev) =>
+                    prev.map((d) =>
+                      d.matterCodes.length === 0 ? { ...d, matterCodes: [res.matter.matterCode] } : d
+                    )
+                  );
+                  setShowQuickCase(false);
+                  setErrorMsg(null);
+                  onMatterCreated?.(res.matter);
+                }}
+              />
+            )}
           </div>
 
           {mode === "single" ? (
@@ -617,7 +756,7 @@ export const TaskCreateModal: React.FC<Props> = ({
 
                       <div style={{ display: "grid", gridTemplateColumns: "1.2fr 0.9fr 0.9fr 0.9fr 0.9fr", gap: 6, alignItems: "center" }}>
                         <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                          {matters.slice(0, 12).map((m) => {
+                          {allMatters.slice(0, 12).map((m) => {
                             const on = d.matterCodes.includes(m.matterCode);
                             return (
                               <button

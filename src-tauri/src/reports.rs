@@ -1,6 +1,7 @@
 use crate::config::{
-    resolve_python_bin, AppConfig, EMBEDDED_PAPER_FIBER_WARM, EMBEDDED_WAX_SEAL_GOLD,
-    EMBEDDED_WAX_SEAL_OXBLOOD,
+    resolve_python_bin, AppConfig, EMBEDDED_FONT_CINZEL, EMBEDDED_FONT_GARAMOND,
+    EMBEDDED_FONT_JAKARTA, EMBEDDED_FONT_JETBRAINS, EMBEDDED_FONT_PLAYFAIR,
+    EMBEDDED_PAPER_FIBER_WARM, EMBEDDED_WAX_SEAL_GOLD, EMBEDDED_WAX_SEAL_OXBLOOD,
 };
 use crate::db::{is_node_closed, is_waiting_official, is_wbs_l1, list_events, list_matters, list_nodes, open_conn};
 use crate::models::{Matter, NodeItem};
@@ -242,19 +243,187 @@ fn top_highlights(rows: Vec<String>) -> Vec<String> {
     out
 }
 
+fn embedded_report_fonts_css() -> String {
+    let playfair = B64.encode(EMBEDDED_FONT_PLAYFAIR);
+    let cinzel = B64.encode(EMBEDDED_FONT_CINZEL);
+    let garamond = B64.encode(EMBEDDED_FONT_GARAMOND);
+    let jakarta = B64.encode(EMBEDDED_FONT_JAKARTA);
+    let jetbrains = B64.encode(EMBEDDED_FONT_JETBRAINS);
+    format!(
+        r#"
+@font-face {{
+  font-family: 'Playfair Display';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url('data:font/woff2;base64,{playfair}') format('woff2');
+}}
+@font-face {{
+  font-family: 'Cinzel';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url('data:font/woff2;base64,{cinzel}') format('woff2');
+}}
+@font-face {{
+  font-family: 'EB Garamond';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url('data:font/woff2;base64,{garamond}') format('woff2');
+}}
+@font-face {{
+  font-family: 'Plus Jakarta Sans';
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url('data:font/woff2;base64,{jakarta}') format('woff2');
+}}
+@font-face {{
+  font-family: 'JetBrains Mono';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('data:font/woff2;base64,{jetbrains}') format('woff2');
+}}
+:root {{
+  --font-report-editorial: 'Playfair Display', 'LXGW Neo ZhiSong Plus', 'LXGW Neo ZhiSong', 'Source Han Serif CN', 'Source Han Serif SC', 'Noto Serif CJK SC', 'Noto Serif SC', 'Songti SC', 'STSong', Georgia, serif;
+  --font-report-engraved: 'Cinzel', 'Playfair Display', 'Source Han Serif CN', 'Source Han Serif SC', 'Noto Serif CJK SC', 'Noto Serif SC', 'Songti SC', serif;
+  --font-report-memo: 'EB Garamond', 'Source Han Serif CN', 'Source Han Serif SC', 'Noto Serif CJK SC', 'Noto Serif SC', 'Songti SC', Georgia, serif;
+  --font-report-swiss: 'Plus Jakarta Sans', 'LXGW Neo XiHei Plus', 'LXGW Neo XiHei', 'Source Han Sans CN', 'Source Han Sans SC', 'Noto Sans CJK SC', 'Noto Sans SC', 'PingFang SC', -apple-system, sans-serif;
+  --font-report-mono: 'JetBrains Mono', 'Source Han Mono', 'SF Mono', Menlo, Consolas, ui-monospace, monospace;
+}}
+"#
+    )
+}
+
+fn normalize_parallel_title(title: &str) -> String {
+    title
+        .trim()
+        .replace('（', "(")
+        .replace('）', ")")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn extract_leading_track_label(text: &str) -> Option<String> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"(\d+号|[（(][一二三四五六七八九十]+[）)])").expect("valid track regex")
+    });
+    re.find(text).map(|m| m.as_str().to_string())
+}
+
+fn format_merged_matter_title_from_pairs(pairs: &[(&str, &str)]) -> String {
+    if pairs.len() <= 1 {
+        return pairs.first().map(|(_, t)| (*t).to_string()).unwrap_or_default();
+    }
+    let tracks: Vec<String> = pairs
+        .iter()
+        .filter_map(|(_, t)| extract_leading_track_label(t))
+        .collect();
+    if tracks.len() == pairs.len() {
+        let unique: HashSet<&str> = tracks.iter().map(String::as_str).collect();
+        if unique.len() == tracks.len() {
+            let first_title = pairs[0].1.trim();
+            let rest = first_title.replace(&tracks[0], "");
+            let rest_core = rest.split(" vs ").next().unwrap_or("").trim();
+            let joined = tracks.join(" / ");
+            let core = if rest_core.is_empty() {
+                joined
+            } else {
+                format!("{joined}{rest_core}")
+            };
+            return format!("{core}（{}案）", pairs.len());
+        }
+    }
+    let codes: Vec<&str> = pairs.iter().map(|(c, _)| *c).collect();
+    format!("{}（{}案）", codes.join(" / "), pairs.len())
+}
+
+pub fn merge_parallel_brief_items(items: Vec<PersonalBriefItem>) -> Vec<PersonalBriefItem> {
+    struct Bucket {
+        items: Vec<PersonalBriefItem>,
+        codes: Vec<String>,
+    }
+    let mut buckets: Vec<Bucket> = Vec::new();
+    let mut index_by_key: HashMap<String, usize> = HashMap::new();
+
+    for item in items {
+        let cg = item.client_group.trim();
+        let norm_title = normalize_parallel_title(&item.title);
+        let dt = if item.due_date.trim().is_empty() {
+            item.window_label.trim()
+        } else {
+            item.due_date.trim()
+        };
+        let key = if !cg.is_empty() && !norm_title.is_empty() && !item.matter_code.trim().is_empty() {
+            format!("{cg}||{norm_title}||{dt}||{}", item.status.trim())
+        } else {
+            format!("single:{}:{}", item.code, buckets.len())
+        };
+
+        if let Some(&idx) = index_by_key.get(&key) {
+            if !buckets[idx].codes.contains(&item.matter_code) {
+                buckets[idx].codes.push(item.matter_code.clone());
+                buckets[idx].items.push(item);
+                continue;
+            }
+        }
+        index_by_key.insert(key, buckets.len());
+        let codes = if item.matter_code.trim().is_empty() {
+            vec![]
+        } else {
+            vec![item.matter_code.clone()]
+        };
+        buckets.push(Bucket {
+            items: vec![item],
+            codes,
+        });
+    }
+
+    buckets
+        .into_iter()
+        .map(|b| {
+            if b.items.len() <= 1 {
+                return b.items.into_iter().next().unwrap();
+            }
+            let pairs: Vec<(&str, &str)> = b
+                .items
+                .iter()
+                .map(|it| (it.matter_code.as_str(), it.matter_title.as_str()))
+                .collect();
+            let merged_title = format_merged_matter_title_from_pairs(&pairs);
+            let best_next = b
+                .items
+                .iter()
+                .map(|it| it.next_action.as_str())
+                .max_by_key(|s| s.len())
+                .unwrap_or("")
+                .to_string();
+            let mut primary = b.items.into_iter().next().unwrap();
+            primary.matter_code = b.codes.join(" / ");
+            primary.matter_title = merged_title;
+            primary.next_action = best_next;
+            primary
+        })
+        .collect()
+}
+
 fn pick_encouragement(day_seed: u32, quiet: bool) -> String {
     if quiet {
         let msgs = [
-            "安静推进的日子未必留下勾选痕迹，案卷里的每一步研判都算数。今天稳稳把眼前的事做好就很好。",
-            "案牍伏案本就是慢功夫，没有勾选完成的日子，往往都在啃最硬的技术比对和法律条文。",
-            "不必急着把每一格都填满，按部就班守住法定期限，就是最踏实的专业力量。",
+            "今日无已完成待办，建议优先复核近期法定期限与在途文书。",
+            "案卷推进平稳，可借今日梳理技术比对与待归档材料。",
+            "按期推进在办事项，优先核准临期法定期限与外部跟进。",
         ];
         return msgs[(day_seed as usize) % msgs.len()].to_string();
     }
     let msgs = [
-        "每一份按时归档的证据、每一轮严谨核验的绝限，都在为客户的确定性兜底。辛苦了！",
-        "昨天稳稳推进了实打实的进度，今天继续保持这份从容与敏锐，重要节点都有你在掌控之中。",
-        "复杂案件最怕节奏乱、最贵是条理清；你把繁杂事项拆成清晰节点，这本身就是极高水准的掌控力。",
+        "已完成节点与在途排期均已同步更新，请注意核对近期法定截止日。",
+        "昨日推进事项已记入台账，请继续留意未来 7 日关键程序窗口。",
+        "各项期限与客户反馈事项已按优先级梳理完毕，便于今日统筹推进。",
     ];
     msgs[(day_seed as usize) % msgs.len()].to_string()
 }
@@ -691,26 +860,38 @@ pub fn render_briefing_html(
     let oxblood_b64 = B64.encode(EMBEDDED_WAX_SEAL_OXBLOOD);
     let gold_b64 = B64.encode(EMBEDDED_WAX_SEAL_GOLD);
 
+    let fonts_css = embedded_report_fonts_css();
     let normalized_style = match style_id {
-        "scroll" | "dossier" => "xuan-scroll",
-        "gazette" => "ft-gazette",
-        "executive" | "wax-sealed-parchment" | "ledger" => "partner-memo",
-        "herbarium" => "botanical-note",
-        "glassmorphism" | "lunar-log" => "night-observatory",
+        "scroll" => "xuan-scroll",
+        "gazette" | "ft-gazette" => "ft-gazette",
+        "partner-brief" | "executive" | "wax-sealed-parchment" => "partner-memo",
+        "redline-brief" => "redline-brief",
+        "swiss-grid" => "swiss-grid",
+        "botanical" | "herbarium" => "botanical-note",
+        "dossier" | "blueprint" => "dossier-archive",
+        "receipt" | "keepsake-receipt" => "keepsake-receipt",
+        "magic-prophet" => "prophet-broadsheet",
+        "ledger" | "lunar-log" | "glassmorphism" | "night-observatory" => "night-observatory",
+        "terminal" => "terminal-mono",
         other => other,
     };
 
-    let is_dark = normalized_style == "night-observatory";
+    let is_dark = matches!(normalized_style, "night-observatory" | "terminal-mono");
     let use_gold_seal = normalized_style == "partner-memo";
-    let use_seal = matches!(normalized_style, "xuan-scroll" | "partner-memo");
+    let use_seal = matches!(normalized_style, "xuan-scroll" | "partner-memo" | "prophet-broadsheet");
 
     let (page_bg, card_bg, text_ink, accent, border_col) = match normalized_style {
         "ft-gazette" => ("#f8e6d6", "#fff1e5", "#262a33", "#990f3d", "#d9c1ad"),
         "xuan-scroll" => ("#f3ead7", "#fcf7ea", "#2f261c", "#924536", "#d6c5a3"),
+        "redline-brief" => ("#f5f4f0", "#fcfbf9", "#1c1c1a", "#c8161d", "#e3c5c2"),
+        "swiss-grid" => ("#ededeb", "#f7f7f5", "#111111", "#e03c31", "#111111"),
+        "dossier-archive" => ("#dfd3bc", "#e9dec8", "#24211d", "#8f2d22", "#bcae93"),
+        "prophet-broadsheet" => ("#e1d2b3", "#eadec4", "#1e1915", "#6e4e1e", "#bca982"),
         "keepsake-receipt" => ("#eceae4", "#fcfbf8", "#1d1d1b", "#222220", "#c8c4b8"),
         "partner-memo" => ("#f4f1ea", "#faf8f3", "#14243e", "#9b6d20", "#d4c8aa"),
         "botanical-note" => ("#ebefe8", "#f7f9f4", "#273529", "#476649", "#c7d1c4"),
-        "night-observatory" => ("#080e1e", "#101b36", "#e7eefb", "#8ab4f8", "#253b68"),
+        "night-observatory" => ("#10151d", "#151c26", "#eae4d7", "#c89d54", "#2e394a"),
+        "terminal-mono" => ("#0a0e14", "#0d1117", "#d1fae5", "#34d399", "#1f2e3a"),
         _ => ("#f3ead7", "#fcf7ea", "#2f261c", "#924536", "#d6c5a3"),
     };
 
@@ -795,7 +976,7 @@ pub fn render_briefing_html(
             ));
         }
         if ach_html.is_empty() {
-            ach_html = "<div class='quiet-note'>昨日蓄力研判，今日稳步向前。</div>".into();
+            ach_html = "<div class='quiet-note'>昨日集中于案卷审查与书面梳理，今日按期推进重点节点。</div>".into();
         }
         let mut sched_rows = String::new();
         for n in &d.near_7d {
@@ -838,7 +1019,7 @@ pub fn render_briefing_html(
 
     let polish_block = match polished_narrative {
         Some(text) if !text.trim().is_empty() => format!(
-            "<div class='narrative-box'><div class='narrative-kicker'>AI 温情手记（AI）</div><p>{}</p></div>",
+            "<div class='narrative-box'><div class='narrative-kicker'>工作札记与研判附注</div><p>{}</p></div>",
             escape_html(text.trim()).replace('\n', "<br/>")
         ),
         _ => String::new(),
@@ -863,13 +1044,14 @@ pub fn render_briefing_html(
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>{title}</title>
 <style>
+  {fonts_css}
   @page {{ size: A4; margin: 16mm; }}
   * {{ box-sizing: border-box; }}
   body {{
     margin: 0; padding: 36px 20px;
     background: {page_bg}; {bg_texture}
     color: {text_ink};
-    font-family: -apple-system, 'PingFang SC', 'Noto Sans SC', serif;
+    font-family: var(--font-report-swiss);
     line-height: 1.7;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
@@ -888,7 +1070,7 @@ pub fn render_briefing_html(
     border-bottom: 2px solid {accent}; padding-bottom: 18px; margin-bottom: 24px;
   }}
   .kicker {{ font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; opacity: 0.72; }}
-  h1 {{ margin: 6px 0 4px; font-family: 'Songti SC', 'Noto Serif SC', Georgia, serif; font-size: 27px; font-weight: 600; color: {accent}; }}
+  h1 {{ margin: 6px 0 4px; font-family: var(--font-report-editorial); font-size: 27px; font-weight: 700; color: {accent}; }}
   h2 {{ font-size: 14.5px; letter-spacing: 0.04em; color: {accent}; margin: 24px 0 12px; border-left: 3px solid {accent}; padding-left: 10px; }}
   .ach-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(165px, 1fr)); gap: 12px; }}
   .ach-card {{ border: 1px solid {border_col}; border-radius: 10px; padding: 14px; }}
@@ -899,7 +1081,7 @@ pub fn render_briefing_html(
   table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
   th, td {{ text-align: left; padding: 9px 10px; border-bottom: 1px solid {border_col}; }}
   th {{ font-size: 11px; text-transform: uppercase; opacity: 0.75; }}
-  .mono {{ font-family: 'SF Mono', ui-monospace, monospace; white-space: nowrap; }}
+  .mono {{ font-family: var(--font-report-mono); white-space: nowrap; }}
   .narrative-box {{ margin-top: 20px; padding: 14px 16px; border-radius: 10px; border: 1px solid {accent}; opacity: 0.95; }}
   .narrative-kicker {{ font-size: 11px; font-weight: 700; letter-spacing: 0.08em; color: {accent}; margin-bottom: 6px; }}
   .footer-quote {{
@@ -1067,7 +1249,11 @@ with sync_playwright() as p:
     try:
         vp = {"width": 1360, "height": 765} if layout == "1360x765" else {"width": 1180, "height": 860}
         page = browser.new_page(viewport=vp)
-        page.goto(html_path.resolve().as_uri(), wait_until="load")
+        page.goto(html_path.resolve().as_uri(), wait_until="domcontentloaded")
+        try:
+            page.evaluate("() => document.fonts ? Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 1500))]) : Promise.resolve()")
+        except Exception:
+            pass
         if layout == "1360x765":
             pdf_bytes = page.pdf(width="1360px", height="765px", print_background=True, margin={"top": "0px", "right": "0px", "bottom": "0px", "left": "0px"})
         elif layout == "A4-landscape":
@@ -1153,9 +1339,9 @@ with sync_playwright() as p:
     browser = p.chromium.launch()
     try:
         page = browser.new_page(viewport={"width": width, "height": 900}, device_scale_factor=2)
-        page.goto(html_path.resolve().as_uri(), wait_until="load")
+        page.goto(html_path.resolve().as_uri(), wait_until="domcontentloaded")
         try:
-            page.evaluate("() => document.fonts ? document.fonts.ready : Promise.resolve()")
+            page.evaluate("() => document.fonts ? Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 1500))]) : Promise.resolve()")
         except Exception:
             pass
         page.wait_for_timeout(120)
@@ -1500,9 +1686,53 @@ pub fn build_professional_report_html(
         })
         .collect();
 
+    let fonts_css = embedded_report_fonts_css();
+
+    fn group_parallel_table_nodes<'a>(
+        nodes: &[&'a NodeItem],
+        node_overrides: Option<&HashMap<String, NodeReportOverride>>,
+    ) -> Vec<(Vec<&'a NodeItem>, String)> {
+        let mut groups: Vec<(Vec<&'a NodeItem>, Vec<String>)> = Vec::new();
+        let mut idx_map: HashMap<String, usize> = HashMap::new();
+        for &n in nodes {
+            let has_ov = node_overrides.and_then(|m| m.get(&n.node_code)).is_some();
+            let cg = n.client_group.trim();
+            let norm_t = normalize_parallel_title(&n.title);
+            let dt_key = if n.due_date.trim().is_empty() {
+                n.window_label.trim()
+            } else {
+                n.due_date.trim()
+            };
+            let key = if !has_ov && !cg.is_empty() && !norm_t.is_empty() {
+                format!("{cg}||{norm_t}||{dt_key}||{}", n.status.trim())
+            } else {
+                format!("single:{}:{}", n.node_code, groups.len())
+            };
+            if let Some(&idx) = idx_map.get(&key) {
+                if !groups[idx].1.contains(&n.matter_code) {
+                    groups[idx].1.push(n.matter_code.clone());
+                    groups[idx].0.push(n);
+                    continue;
+                }
+            }
+            idx_map.insert(key, groups.len());
+            groups.push((vec![n], vec![n.matter_code.clone()]));
+        }
+        groups
+            .into_iter()
+            .map(|(items, codes)| {
+                let code_label = codes.join(" / ");
+                (items, code_label)
+            })
+            .collect()
+    }
+
     // Build rows
     let mut urgent_rows_html = String::new();
-    for n in &urgent_action_nodes {
+    for (grp, matter_codes_disp) in
+        group_parallel_table_nodes(&urgent_action_nodes, req.node_overrides.as_ref())
+    {
+        let n = grp[0];
         let no = node_override(&n.node_code);
         let (nat_label, nat_cls) = node_nature_badge(n);
         let dt_disp = no
@@ -1551,8 +1781,9 @@ pub fn build_professional_report_html(
             if !n.source_ref.trim().is_empty() {
                 parts.push(n.source_ref.trim().to_string());
             }
-            if !n.progress_note.trim().is_empty() {
-                parts.push(format!("内注: {}", n.progress_note.trim()));
+            let clean_prog = crate::agent::tools::sanitize_human_legal_note(&n.progress_note);
+            if !clean_prog.is_empty() {
+                parts.push(format!("内注: {clean_prog}"));
             }
             parts.join(" · ")
         };
@@ -1580,12 +1811,18 @@ pub fn build_professional_report_html(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| {
+                let sanitized = crate::agent::tools::sanitize_human_legal_note(&n.next_action);
                 if client_safe {
-                    clean_for_client(&n.next_action)
+                    clean_for_client(&sanitized)
                 } else {
-                    n.next_action.clone()
+                    sanitized
                 }
             });
+        let client_disp = if grp.len() > 1 {
+            format!("{}（{}案并行）", n.client_group, grp.len())
+        } else {
+            n.client_group.clone()
+        };
         urgent_rows_html.push_str(&format!(
             "<tr data-filter='active' data-search='{}'>
               <td class='mono nowrap'><strong>{}</strong><div class='sub'>{}</div></td>
@@ -1595,11 +1832,11 @@ pub fn build_professional_report_html(
               <td>{}</td>
               <td>{}</td>
             </tr>",
-            escape_html(&format!("{} {} {} {}", n.matter_code, n.client_group, raw_title, basis)),
+            escape_html(&format!("{} {} {} {}", matter_codes_disp, n.client_group, raw_title, basis)),
             escape_html(&dt_disp),
             escape_html(&rel),
-            escape_html(&n.matter_code),
-            escape_html(&n.client_group),
+            escape_html(&matter_codes_disp),
+            escape_html(&client_disp),
             escape_html(nat_label),
             escape_html(&raw_title),
             if basis.is_empty() {
@@ -1616,7 +1853,10 @@ pub fn build_professional_report_html(
     }
 
     let mut dec_rows_html = String::new();
-    for n in &decisions_needed {
+    for (grp, matter_codes_disp) in
+        group_parallel_table_nodes(&decisions_needed, req.node_overrides.as_ref())
+    {
+        let n = grp[0];
         let no = node_override(&n.node_code);
         let title_clean = no
             .and_then(|o| o.title.as_deref())
@@ -1641,7 +1881,7 @@ pub fn build_professional_report_html(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
-            .unwrap_or_else(|| clean_for_client(&n.next_action));
+            .unwrap_or_else(|| clean_for_client(&crate::agent::tools::sanitize_human_legal_note(&n.next_action)));
         let status_txt = no
             .and_then(|o| o.status.as_deref())
             .map(str::trim)
@@ -1654,7 +1894,7 @@ pub fn build_professional_report_html(
               <td><strong>{}</strong>{}</td>
               <td>{}</td>
             </tr>",
-            escape_html(&n.matter_code),
+            escape_html(&matter_codes_disp),
             escape_html(&dt),
             escape_html(&title_clean),
             if !next_act.trim().is_empty() {
@@ -1740,10 +1980,11 @@ pub fn build_professional_report_html(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| {
+                let sanitized = crate::agent::tools::sanitize_human_legal_note(&m.stage_summary);
                 if client_safe {
-                    clean_for_client(&m.stage_summary)
+                    clean_for_client(&sanitized)
                 } else {
-                    m.stage_summary.clone()
+                    sanitized
                 }
             });
         let custom_next_line = mo
@@ -1923,13 +2164,15 @@ pub fn build_professional_report_html(
         let recent_ev = list_events(&conn, Some(&target_m.matter_code), 10)?;
         let mut ev_html = String::new();
         for ev in &recent_ev {
+            let clean_ev_title = crate::agent::tools::sanitize_human_legal_note(&ev.title);
+            let clean_ev_detail = crate::agent::tools::sanitize_human_legal_note(&ev.detail);
             ev_html.push_str(&format!(
                 "<tr><td class='mono nowrap'>{}</td><td class='nowrap'><span class='badge badge-slate'>{}</span></td><td><strong>{}</strong>{}</td></tr>",
                 escape_html(&ev.event_date),
                 escape_html(&ev.category),
-                escape_html(&ev.title),
-                if !ev.detail.trim().is_empty() {
-                    format!("<div class='sub'>{}</div>", escape_html(&ev.detail))
+                escape_html(&clean_ev_title),
+                if !clean_ev_detail.trim().is_empty() {
+                    format!("<div class='sub'>{}</div>", escape_html(&clean_ev_detail))
                 } else {
                     String::new()
                 }
@@ -2159,12 +2402,13 @@ pub fn build_professional_report_html(
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <title>{title}</title>
 <style>
+  {fonts_css}
   @page {{ size: A4 landscape; margin: 10mm; }}
   * {{ box-sizing: border-box; }}
   body {{
     margin: 0; padding: 24px 28px;
     background: #f5f7fa; color: #162a3a;
-    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+    font-family: var(--font-report-swiss);
     font-size: 12.5px; line-height: 1.5;
     -webkit-print-color-adjust: exact; print-color-adjust: exact;
   }}
@@ -2217,13 +2461,13 @@ pub fn build_professional_report_html(
   }}
   td {{ padding: 8px 9px; border-bottom: 1px solid #e2e8f0; vertical-align: top; }}
   tr:nth-child(even) td {{ background: #fbfdff; }}
-  .mono {{ font-family: "SF Mono", ui-monospace, monospace; font-variant-numeric: tabular-nums; }}
+  .mono {{ font-family: var(--font-report-mono); font-variant-numeric: tabular-nums; }}
   .nowrap {{ white-space: nowrap; }}
   .sub {{ font-size: 11px; color: #5c7384; margin-top: 2px; line-height: 1.4; }}
   .sub-inline {{ font-size: 11px; color: #475569; }}
   .case-pill {{
     display: inline-block; padding: 1px 6px; border-radius: 4px;
-    background: #e6eef5; color: #0f2d40; font-weight: 700; font-family: "SF Mono", ui-monospace, monospace;
+    background: #e6eef5; color: #0f2d40; font-weight: 700; font-family: var(--font-report-mono);
   }}
   .badge {{ display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 600; white-space: nowrap; }}
   .badge-red {{ background: #fee2e2; color: #991b1b; }}
@@ -2419,7 +2663,7 @@ pub fn export_report_to_disk(
             let mut md = w.markdown.clone();
             if let Some(p) = polished_narrative {
                 if !p.trim().is_empty() {
-                    md.push_str(&format!("\n## AI 温情手记\n{}\n", p.trim()));
+                    md.push_str(&format!("\n## 工作札记与研判附注\n{}\n", p.trim()));
                 }
             }
             (md, true)
@@ -2444,7 +2688,7 @@ pub fn export_report_to_disk(
             let mut md = d.markdown.clone();
             if let Some(p) = polished_narrative {
                 if !p.trim().is_empty() {
-                    md.push_str(&format!("\n## AI 温情手记\n{}\n", p.trim()));
+                    md.push_str(&format!("\n## 工作札记与研判附注\n{}\n", p.trim()));
                 }
             }
             (md, true)
@@ -2464,7 +2708,7 @@ pub fn export_report_to_disk(
             .reports_dir
             .join(format!("casy-{kind}-{date_str}-{style_id}.pdf"));
         fs::write(&tmp_html, content.as_bytes())?;
-        let layout = if style_id == "keepsake-receipt" {
+        let layout = if style_id == "keepsake-receipt" || style_id == "receipt" {
             "receipt"
         } else {
             "A4"
@@ -2504,7 +2748,7 @@ fn node_to_brief_item(n: &NodeItem, matter_by_code: &std::collections::HashMap<S
         date_certainty: n.date_certainty.clone(),
         due_date: n.due_date.clone(),
         window_label: n.window_label.clone(),
-        next_action: n.next_action.clone(),
+        next_action: crate::agent::tools::sanitize_human_legal_note(&n.next_action),
         days_remaining: n.days_remaining,
     }
 }
@@ -2571,7 +2815,7 @@ pub fn generate_personal_brief(
         .filter(|n| !is_node_closed(&n.status) && !is_wbs_l1(&n.wbs_level, &n.node_kind))
         .map(|n| node_to_brief_item(n, &matter_by_code))
         .collect();
-    let completed_today: Vec<PersonalBriefItem> = all_nodes
+    let completed_today_raw: Vec<PersonalBriefItem> = all_nodes
         .iter()
         .filter(|n| {
             is_node_closed(&n.status)
@@ -2580,6 +2824,7 @@ pub fn generate_personal_brief(
         })
         .map(|n| node_to_brief_item(n, &matter_by_code))
         .collect();
+    let completed_today = merge_parallel_brief_items(completed_today_raw);
 
     let journal_note = wb_opt
         .as_ref()
@@ -2600,7 +2845,7 @@ pub fn generate_personal_brief(
     let note_text = journal_note.as_ref().map(|j| j.note_text.clone()).unwrap_or_default();
     let mood = journal_note.as_ref().map(|j| j.mood.clone()).unwrap_or_else(|| "从容".into());
 
-    let tomorrow_preview: Vec<PersonalBriefItem> = open_nodes
+    let tomorrow_preview_raw: Vec<PersonalBriefItem> = open_nodes
         .iter()
         .filter(|n| {
             !n.due_date.is_empty()
@@ -2608,6 +2853,7 @@ pub fn generate_personal_brief(
         })
         .cloned()
         .collect();
+    let tomorrow_preview = merge_parallel_brief_items(tomorrow_preview_raw);
 
     match kind {
         "evening" => {
@@ -2618,27 +2864,35 @@ pub fn generate_personal_brief(
                 .collect::<Vec<_>>();
             let event_items: Vec<PersonalBriefItem> = today_events
                 .iter()
-                .map(|ev| PersonalBriefItem {
-                    code: format!("EV-{}", ev.id),
-                    matter_code: ev.matter_code.clone(),
-                    client_group: matter_by_code
-                        .get(&ev.matter_code)
-                        .map(|m| m.client_group.clone())
-                        .unwrap_or_default(),
-                    matter_title: matter_by_code
-                        .get(&ev.matter_code)
-                        .map(|m| m.title.clone())
-                        .unwrap_or_default(),
-                    title: format!("[{}] {}", ev.category, ev.title),
-                    status: "已记录".into(),
-                    node_kind: "工作动态".into(),
-                    date_certainty: "实际日期".into(),
-                    due_date: ev.event_date.clone(),
-                    window_label: String::new(),
-                    next_action: ev.detail.clone(),
-                    days_remaining: Some(0),
+                .map(|ev| {
+                    let clean_ev_title = crate::agent::tools::sanitize_human_legal_note(&ev.title)
+                        .trim_end_matches(&format!("({date_str})"))
+                        .trim_end_matches(&format!("（{date_str}）"))
+                        .trim()
+                        .to_string();
+                    PersonalBriefItem {
+                        code: format!("EV-{}", ev.id),
+                        matter_code: ev.matter_code.clone(),
+                        client_group: matter_by_code
+                            .get(&ev.matter_code)
+                            .map(|m| m.client_group.clone())
+                            .unwrap_or_default(),
+                        matter_title: matter_by_code
+                            .get(&ev.matter_code)
+                            .map(|m| m.title.clone())
+                            .unwrap_or_default(),
+                        title: format!("[{}] {}", ev.category, clean_ev_title),
+                        status: "已记录".into(),
+                        node_kind: "工作动态".into(),
+                        date_certainty: "实际日期".into(),
+                        due_date: ev.event_date.clone(),
+                        window_label: String::new(),
+                        next_action: crate::agent::tools::sanitize_human_legal_note(&ev.detail),
+                        days_remaining: Some(0),
+                    }
                 })
                 .collect();
+            let event_items = merge_parallel_brief_items(event_items);
 
             let daily = generate_daily_brief(&pepin, target_date)?;
             let mut achievements = Vec::new();
@@ -2711,9 +2965,9 @@ pub fn generate_personal_brief(
                 headline: format!("晚间办案总结 · {date_str}"),
                 subtitle: "EVENING REVIEW & TOMORROW HANDOFF".into(),
                 stats: vec![
-                    PersonalBriefStat { label: "今日办结节点".into(), value: completed_today.len().to_string(), note: "台账真实结项".into() },
-                    PersonalBriefStat { label: "今日完成待办".into(), value: todos_done_today.len().to_string(), note: "随手清单打勾".into() },
-                    PersonalBriefStat { label: "明日与近3日".into(), value: tomorrow_preview.len().to_string(), note: "待优先接棒".into() },
+                    PersonalBriefStat { label: "今日办结节点".into(), value: completed_today.len().to_string(), note: "台账结项".into() },
+                    PersonalBriefStat { label: "今日完成待办".into(), value: todos_done_today.len().to_string(), note: "清单已勾".into() },
+                    PersonalBriefStat { label: "明日与近3日".into(), value: tomorrow_preview.len().to_string(), note: "近3日排期".into() },
                     PersonalBriefStat { label: "待完随手待办".into(), value: todos_open.len().to_string(), note: "个人待办池".into() },
                 ],
                 journal_note: note_text,
@@ -2729,21 +2983,27 @@ pub fn generate_personal_brief(
             })
         }
         "todo" => {
-            let urgent_now: Vec<PersonalBriefItem> = open_nodes
-                .iter()
-                .filter(|n| !n.due_date.is_empty() && n.days_remaining.unwrap_or(99) <= 2)
-                .cloned()
-                .collect();
-            let this_week: Vec<PersonalBriefItem> = open_nodes
-                .iter()
-                .filter(|n| !n.due_date.is_empty() && matches!(n.days_remaining, Some(d) if d > 2 && d <= 7))
-                .cloned()
-                .collect();
-            let client_gates: Vec<PersonalBriefItem> = open_nodes
-                .iter()
-                .filter(|n| n.status == "待客户确认" || n.node_kind == "待客户决策" || n.node_kind == "待澄清事项")
-                .cloned()
-                .collect();
+            let urgent_now = merge_parallel_brief_items(
+                open_nodes
+                    .iter()
+                    .filter(|n| !n.due_date.is_empty() && n.days_remaining.unwrap_or(99) <= 2)
+                    .cloned()
+                    .collect(),
+            );
+            let this_week = merge_parallel_brief_items(
+                open_nodes
+                    .iter()
+                    .filter(|n| !n.due_date.is_empty() && matches!(n.days_remaining, Some(d) if d > 2 && d <= 7))
+                    .cloned()
+                    .collect(),
+            );
+            let client_gates = merge_parallel_brief_items(
+                open_nodes
+                    .iter()
+                    .filter(|n| n.status == "待客户确认" || n.node_kind == "待客户决策" || n.node_kind == "待澄清事项")
+                    .cloned()
+                    .collect(),
+            );
 
             let sections = vec![
                 PersonalBriefSection {
@@ -2796,23 +3056,27 @@ pub fn generate_personal_brief(
                 todos_done_today,
                 tomorrow_preview,
                 completed_today,
-                reflection_quote: "把每一件待办清晰写下来并逐一打勾，本身就是对抗焦虑最有效的方式。".into(),
+                reflection_quote: "按优先级逐项核销待办与法定期限。".into(),
                 markdown: md,
             })
         }
         "weekly" => {
             let weekly = generate_weekly_summary(&pepin, target_date)?;
-            let next_14d: Vec<PersonalBriefItem> = weekly
-                .next_14d_nodes
-                .iter()
-                .map(|n| node_to_brief_item(n, &matter_by_code))
-                .collect();
-            let active_top: Vec<PersonalBriefItem> = open_nodes
-                .iter()
-                .filter(|n| n.date_certainty == "正式日期" || n.node_kind == "开庭/口审")
-                .take(12)
-                .cloned()
-                .collect();
+            let next_14d = merge_parallel_brief_items(
+                weekly
+                    .next_14d_nodes
+                    .iter()
+                    .map(|n| node_to_brief_item(n, &matter_by_code))
+                    .collect(),
+            );
+            let active_top = merge_parallel_brief_items(
+                open_nodes
+                    .iter()
+                    .filter(|n| n.date_certainty == "正式日期" || n.node_kind == "开庭/口审")
+                    .take(16)
+                    .cloned()
+                    .collect(),
+            );
             Ok(PersonalBriefPayload {
                 kind: "weekly".into(),
                 date: date_str,
@@ -2853,21 +3117,27 @@ pub fn generate_personal_brief(
         }
         _ => {
             let daily = generate_daily_brief(&pepin, target_date)?;
-            let hard_items: Vec<PersonalBriefItem> = daily
-                .hard_schedule
-                .iter()
-                .map(|n| node_to_brief_item(n, &matter_by_code))
-                .collect();
-            let near_7d_items: Vec<PersonalBriefItem> = daily
-                .near_7d
-                .iter()
-                .map(|n| node_to_brief_item(n, &matter_by_code))
-                .collect();
-            let client_items: Vec<PersonalBriefItem> = open_nodes
-                .iter()
-                .filter(|n| n.status == "待客户确认" || n.node_kind == "待客户决策")
-                .cloned()
-                .collect();
+            let hard_items = merge_parallel_brief_items(
+                daily
+                    .hard_schedule
+                    .iter()
+                    .map(|n| node_to_brief_item(n, &matter_by_code))
+                    .collect(),
+            );
+            let near_7d_items = merge_parallel_brief_items(
+                daily
+                    .near_7d
+                    .iter()
+                    .map(|n| node_to_brief_item(n, &matter_by_code))
+                    .collect(),
+            );
+            let client_items = merge_parallel_brief_items(
+                open_nodes
+                    .iter()
+                    .filter(|n| n.status == "待客户确认" || n.node_kind == "待客户决策")
+                    .cloned()
+                    .collect(),
+            );
 
             Ok(PersonalBriefPayload {
                 kind: "morning".into(),
@@ -2920,6 +3190,11 @@ pub fn hydrate_keepsake_html(html: &str) -> String {
     let paper_b64 = B64.encode(EMBEDDED_PAPER_FIBER_WARM);
     let oxblood_b64 = B64.encode(EMBEDDED_WAX_SEAL_OXBLOOD);
     let gold_b64 = B64.encode(EMBEDDED_WAX_SEAL_GOLD);
+    let playfair_b64 = B64.encode(EMBEDDED_FONT_PLAYFAIR);
+    let cinzel_b64 = B64.encode(EMBEDDED_FONT_CINZEL);
+    let garamond_b64 = B64.encode(EMBEDDED_FONT_GARAMOND);
+    let jakarta_b64 = B64.encode(EMBEDDED_FONT_JAKARTA);
+    let jetbrains_b64 = B64.encode(EMBEDDED_FONT_JETBRAINS);
 
     html.replace(
         "/assets/paper-fiber-warm.png",
@@ -2932,6 +3207,26 @@ pub fn hydrate_keepsake_html(html: &str) -> String {
     .replace(
         "/assets/wax-seal-antique-gold.png",
         &format!("data:image/png;base64,{gold_b64}"),
+    )
+    .replace(
+        "/fonts/PlayfairDisplay-Bold.woff2",
+        &format!("data:font/woff2;base64,{playfair_b64}"),
+    )
+    .replace(
+        "/fonts/Cinzel-Bold.woff2",
+        &format!("data:font/woff2;base64,{cinzel_b64}"),
+    )
+    .replace(
+        "/fonts/EBGaramond-SemiBold.woff2",
+        &format!("data:font/woff2;base64,{garamond_b64}"),
+    )
+    .replace(
+        "/fonts/PlusJakartaSans-Bold.woff2",
+        &format!("data:font/woff2;base64,{jakarta_b64}"),
+    )
+    .replace(
+        "/fonts/JetBrainsMono-Regular.woff2",
+        &format!("data:font/woff2;base64,{jetbrains_b64}"),
     )
 }
 
@@ -3536,5 +3831,41 @@ mod tests {
         let long_cjk = "案".repeat(120);
         let res_cjk = export_html_snapshot_to_html(&cfg, &long_cjk, raw_html).unwrap();
         assert!(std::path::Path::new(&res_cjk.path).exists());
+    }
+
+    #[test]
+    fn test_merge_parallel_brief_items_and_hydrate_fonts() {
+        let make_item = |code: &str, mcode: &str, mtitle: &str, title: &str, next: &str| PersonalBriefItem {
+            code: code.into(),
+            matter_code: mcode.into(),
+            client_group: "晨星材料".into(),
+            matter_title: mtitle.into(),
+            title: title.into(),
+            status: "待客户确认".into(),
+            node_kind: "待客户决策".into(),
+            date_certainty: "内部目标".into(),
+            due_date: "2026-12-08".into(),
+            window_label: String::new(),
+            next_action: next.into(),
+            days_remaining: Some(1),
+        };
+        let merged = merge_parallel_brief_items(vec![
+            make_item("P-404-01", "P-404", "晨星 · 5号专利侵权 vs 乙方", "元素检测方法技术咨询", "短备注"),
+            make_item("P-405-01", "P-405", "晨星 · 6号专利侵权 vs 乙方", "元素检测方法技术咨询", "征询专家确认取样方法"),
+            make_item("P-404-02", "P-404", "晨星 · 5号专利侵权 vs 乙方", "元素检测方法技术咨询", "同一案件第二个节点不误并"),
+        ]);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].matter_code, "P-404 / P-405");
+        assert!(merged[0].matter_title.contains("5号 / 6号"));
+        assert!(merged[0].matter_title.contains("2案"));
+        assert_eq!(merged[0].next_action, "征询专家确认取样方法");
+        assert_eq!(merged[1].matter_code, "P-404");
+
+        let hydrated = hydrate_keepsake_html(
+            "src: url('/fonts/PlayfairDisplay-Bold.woff2') format('woff2'); src: url('/fonts/JetBrainsMono-Regular.woff2');",
+        );
+        assert!(!hydrated.contains("/fonts/PlayfairDisplay-Bold.woff2"));
+        assert!(!hydrated.contains("/fonts/JetBrainsMono-Regular.woff2"));
+        assert!(hydrated.contains("data:font/woff2;base64,"));
     }
 }

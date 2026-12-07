@@ -55,6 +55,9 @@ import type {
   EvidenceCollectionItem,
   ExportResult,
   ExtractedTaskDraft,
+  FederationConfigStatus,
+  FederationLoginInput,
+  FederationTestResult,
   FeishuConfigStatus,
   FeishuSyncResult,
   FocusSession,
@@ -97,6 +100,7 @@ import type {
   SandboxSeedResult,
   SandboxStatus,
   SaveAiConfigInput,
+  SaveFederationConfigInput,
   SaveFeishuConfigInput,
   StageSummaryAiInput,
   StageSummaryAiPreview,
@@ -646,6 +650,8 @@ export const api = {
     invoke<number>("agent_resolve_all_approvals", { sessionId, approved }),
   agentCancelRun: (sessionId: string) =>
     invoke<boolean>("agent_cancel_run", { sessionId }),
+  agentExportDiagnostics: () =>
+    invoke<ExportResult>("agent_export_diagnostics"),
 
   // Sandbox Mode & Demo Seed
   getSandboxStatus: () => invoke<SandboxStatus>("get_sandbox_status"),
@@ -907,6 +913,15 @@ export const api = {
     }),
   dossierAckSyncChanges: (ids?: number[], rootId?: number) =>
     invoke<number>("dossier_ack_sync_changes", { ids, rootId }),
+
+  // Federation (Maiia / Myna Local + External :44 / 302)
+  federationGetStatus: () => invoke<FederationConfigStatus>("federation_get_status"),
+  federationSaveConfig: (input: SaveFederationConfigInput) =>
+    invoke<FederationConfigStatus>("federation_save_config", { input }),
+  federationTestConnection: (input?: SaveFederationConfigInput) =>
+    invoke<FederationTestResult>("federation_test_connection", { input }),
+  federationLogin: (input: FederationLoginInput) =>
+    invoke<FederationConfigStatus>("federation_login", { input }),
 };
 
 export function toAssetUrl(fullPath: string): string {

@@ -230,6 +230,50 @@ pub fn append_message(
     Ok(())
 }
 
+pub fn merge_remote_session_index(
+    sessions_dir: &PathBuf,
+    incoming_metas: &[AgentSessionMeta],
+) -> Result<usize> {
+    let _ = fs::create_dir_all(sessions_dir);
+    let mut current = read_index(sessions_dir);
+    let mut added = 0usize;
+
+    for inc in incoming_metas {
+        if validate_session_id(&inc.id).is_err() {
+            continue;
+        }
+        if let Some(existing) = current.iter_mut().find(|m| m.id == inc.id) {
+            if inc.updated_at > existing.updated_at || inc.message_count > existing.message_count {
+                *existing = inc.clone();
+            }
+        } else {
+            current.push(inc.clone());
+            added += 1;
+        }
+    }
+
+    // Ensure every local .jsonl has a valid metadata entry
+    if let Ok(entries) = fs::read_dir(sessions_dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    if validate_session_id(stem).is_ok() && !current.iter().any(|m| m.id == stem) {
+                        if let Ok(loaded) = load_session(sessions_dir, stem) {
+                            current.push(loaded.meta);
+                            added += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    current.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    write_index(sessions_dir, &current)?;
+    Ok(added)
+}
+
 pub fn delete_session(sessions_dir: &PathBuf, session_id: &str) -> Result<()> {
     let safe_id = validate_session_id(session_id)?;
     let p = session_file(sessions_dir, safe_id)?;

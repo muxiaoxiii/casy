@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   ArrowUpRight,
   CalendarPlus,
   Check,
   FileText,
   FolderOpen,
+  FolderPlus,
   Paperclip,
   Sparkles,
   Star,
@@ -12,10 +13,12 @@ import {
   Wand2,
   X,
 } from "lucide-react";
+import { InlineQuickCaseCreator } from "./InlineQuickCaseCreator";
 import { CustomSelect } from "./ui/Primitives";
 import { api, localTodayYmd } from "../lib/ipc";
 import { isImeComposing, useOverlayEscape } from "../lib/keyboard";
 import { useAnimatedPresence } from "../lib/motion";
+import { findSiblingMatters, formatShortCaseName } from "../lib/nodeSemantics";
 import type { EventAiDraftPreview, Matter, ProcessEvent } from "../lib/types";
 
 export interface EventModalPreset {
@@ -32,6 +35,7 @@ interface Props {
   preset?: EventModalPreset | null;
   onClose: () => void;
   onSaved: (ev?: ProcessEvent) => void | Promise<void>;
+  onMatterCreated?: (matter: Matter) => void;
   onInspectNode?: (nodeCode: string) => void;
   onTriggerSeal: (
     title: string,
@@ -58,6 +62,7 @@ export const EventRecordModal: React.FC<Props> = ({
   preset,
   onClose,
   onSaved,
+  onMatterCreated,
   onInspectNode,
   onTriggerSeal,
 }) => {
@@ -82,6 +87,38 @@ export const EventRecordModal: React.FC<Props> = ({
   const [promoting, setPromoting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState("");
+  const [localCreatedMatters, setLocalCreatedMatters] = useState<Matter[]>([]);
+  const [selectedSiblingCodes, setSelectedSiblingCodes] = useState<string[]>([]);
+  const [showQuickCase, setShowQuickCase] = useState(false);
+
+  const allMatters = useMemo(() => {
+    const map = new Map<string, Matter>();
+    for (const m of localCreatedMatters) map.set(m.matterCode, m);
+    for (const m of matters) {
+      if (!map.has(m.matterCode)) map.set(m.matterCode, m);
+    }
+    return Array.from(map.values());
+  }, [localCreatedMatters, matters]);
+
+  const siblingMatters = useMemo(() => {
+    if (isEdit || !matterCode) return [];
+    const cur = allMatters.find((m) => m.matterCode === matterCode);
+    return cur ? findSiblingMatters(cur, allMatters) : [];
+  }, [isEdit, matterCode, allMatters]);
+
+  useEffect(() => {
+    if (open) {
+      setShowQuickCase(false);
+      setSelectedSiblingCodes([]);
+    }
+  }, [open]);
+
+  useEffect(() => {
+    // Keep only siblings valid for current primary matter
+    setSelectedSiblingCodes((prev) =>
+      prev.filter((c) => siblingMatters.some((s) => s.matterCode === c))
+    );
+  }, [matterCode, siblingMatters]);
 
   useOverlayEscape(open, onClose);
 
@@ -202,8 +239,9 @@ export const EventRecordModal: React.FC<Props> = ({
         });
         onTriggerSeal("案件事件已更新", `${savedEv.matterCode} · ${savedEv.title}`, "gold");
       } else {
+        const targetMatters = Array.from(new Set([opts.mc, ...selectedSiblingCodes].filter(Boolean)));
         savedEv = await api.createEvent({
-          matterCode: opts.mc,
+          matterCode: targetMatters[0],
           eventDate: opts.dt || localTodayYmd(),
           category: opts.cat,
           title: opts.ttl.trim(),
@@ -211,19 +249,33 @@ export const EventRecordModal: React.FC<Props> = ({
           importance: opts.imp,
           localFilePath: opts.filePath.trim() || undefined,
         });
+        for (const extraMc of targetMatters.slice(1)) {
+          await api.createEvent({
+            matterCode: extraMc,
+            eventDate: opts.dt || localTodayYmd(),
+            category: opts.cat,
+            title: opts.ttl.trim(),
+            detail: opts.det.trim() || undefined,
+            importance: opts.imp,
+            localFilePath: opts.filePath.trim() || undefined,
+          });
+        }
 
-        // Optional follow-up task or todo from AI preview
+        // Optional follow-up task or todo from AI preview across all target matters
         if (opts.followupPv && alsoCreateFollowup) {
           if (opts.followupPv.suggestedNodeTitle) {
-            await api.createNode({
-              matterCode: opts.mc,
-              title: opts.followupPv.suggestedNodeTitle,
-              nodeKind: opts.followupPv.category === "送达/官文" ? "法定期限" : "内部任务",
-              dateCertainty: opts.followupPv.suggestedDueDate ? "内部目标" : "预计窗口",
-              startDate: opts.dt || localTodayYmd(),
-              dueDate: opts.followupPv.suggestedDueDate || undefined,
-              status: "未开始",
-              sourceRef: `过程事件 #${savedEv.id}`,
+            await api.createNodesBatch({
+              matterCodes: targetMatters,
+              template: {
+                matterCode: targetMatters[0],
+                title: opts.followupPv.suggestedNodeTitle,
+                nodeKind: opts.followupPv.category === "送达/官文" ? "法定期限" : "内部任务",
+                dateCertainty: opts.followupPv.suggestedDueDate ? "内部目标" : "预计窗口",
+                startDate: opts.dt || localTodayYmd(),
+                dueDate: opts.followupPv.suggestedDueDate || undefined,
+                status: "未开始",
+                sourceRef: `过程事件 #${savedEv.id}`,
+              },
             });
           } else if (opts.followupPv.suggestedTodoTitle) {
             await api.quickTodoCreate(
@@ -235,8 +287,8 @@ export const EventRecordModal: React.FC<Props> = ({
         }
 
         onTriggerSeal(
-          "过程事件已记入案件",
-          `${savedEv.matterCode} · ${savedEv.title}`,
+          targetMatters.length > 1 ? `过程事件已同步记入 ${targetMatters.length} 宗案件` : "过程事件已记入案件",
+          `${targetMatters.join(" / ")} · ${savedEv.title}`,
           "gold"
         );
       }
@@ -287,10 +339,13 @@ export const EventRecordModal: React.FC<Props> = ({
     }
   };
 
-  const matterOptions = matters.map((m) => ({
-    value: m.matterCode,
-    label: `${m.matterCode} · ${m.title}`,
-  }));
+  const matterOptions = [
+    { value: "__CREATE_NEW_MATTER__", label: "＋ 自动新建案件…" },
+    ...allMatters.map((m) => ({
+      value: m.matterCode,
+      label: `${m.matterCode} · ${m.title}`,
+    })),
+  ];
   const categoryOptions = Array.from(
     new Set([category, ...EVENT_CATEGORY_OPTIONS].filter(Boolean))
   ).map((c) => ({ value: c, label: c }));
@@ -398,13 +453,29 @@ export const EventRecordModal: React.FC<Props> = ({
           >
             <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
               <div style={{ flex: "1 1 280px", minWidth: 200 }}>
-                <div style={{ fontSize: 11, color: "var(--c-text-secondary)", marginBottom: 4 }}>
-                  所属案件
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+                  <span style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>
+                    所属案件
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ fontSize: 11, padding: "0 5px", color: "var(--c-primary)", fontWeight: 600 }}
+                    onClick={() => setShowQuickCase((v) => !v)}
+                  >
+                    <FolderPlus size={11} /> {showQuickCase ? "收起建案" : "＋ 新建案件"}
+                  </button>
                 </div>
                 <CustomSelect
                   width="100%"
                   value={matterCode}
-                  onChange={setMatterCode}
+                  onChange={(val) => {
+                    if (val === "__CREATE_NEW_MATTER__") {
+                      setShowQuickCase(true);
+                      return;
+                    }
+                    setMatterCode(val);
+                  }}
                   options={matterOptions}
                   placeholder="选择案件..."
                 />
@@ -422,6 +493,50 @@ export const EventRecordModal: React.FC<Props> = ({
                 />
               </div>
             </div>
+
+            {!isEdit && siblingMatters.length > 0 && (
+              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <span style={{ fontSize: 11, color: "var(--c-primary)", fontWeight: 600 }}>
+                  同步记入并行案：
+                </span>
+                {siblingMatters.map((sib) => {
+                  const checked = selectedSiblingCodes.includes(sib.matterCode);
+                  return (
+                    <button
+                      key={sib.matterCode}
+                      type="button"
+                      className={checked ? "pill-btn is-active" : "pill-btn"}
+                      style={{ fontSize: 11, padding: "2px 8px" }}
+                      onClick={() =>
+                        setSelectedSiblingCodes((prev) =>
+                          checked ? prev.filter((x) => x !== sib.matterCode) : [...prev, sib.matterCode]
+                        )
+                      }
+                    >
+                      {checked && <Check size={10} />}
+                      {checked ? sib.matterCode : `+ ${sib.matterCode} ${formatShortCaseName(sib)}`}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {showQuickCase && (
+              <InlineQuickCaseCreator
+                compact
+                seedText={rawInput || title}
+                seedFilePaths={localFilePath ? [localFilePath] : undefined}
+                defaultCreateStarterNodes={false}
+                onCancel={() => setShowQuickCase(false)}
+                onCreated={(res) => {
+                  setLocalCreatedMatters((prev) => [res.matter, ...prev]);
+                  setMatterCode(res.matter.matterCode);
+                  setShowQuickCase(false);
+                  setError("");
+                  onMatterCreated?.(res.matter);
+                }}
+              />
+            )}
 
             <div>
               <div

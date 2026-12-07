@@ -9,8 +9,135 @@ use crate::reports;
 use crate::workbench_db;
 use anyhow::{anyhow, Result};
 use chrono::NaiveDate;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::sync::OnceLock;
+
+/// Strips internal machine/tool artifacts (SHA256 digests, storageMode/mynaSyncStatus flags,
+/// doubled filename dates, temporary inbox paths, and Maiia/Myna offline diagnostics) from
+/// lawyer-facing notes, event details, and report fields while preserving real legal substance.
+pub fn sanitize_human_legal_note(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    static RE_DUP_DATE: OnceLock<Regex> = OnceLock::new();
+    static RE_META_PAREN: OnceLock<Regex> = OnceLock::new();
+    static RE_META_TOKEN: OnceLock<Regex> = OnceLock::new();
+    static RE_INBOX_PATH: OnceLock<Regex> = OnceLock::new();
+    static RE_BRIDGE_FAIL: OnceLock<Regex> = OnceLock::new();
+    static RE_TOOL_CALC: OnceLock<Regex> = OnceLock::new();
+    static RE_EMPTY_PAREN: OnceLock<Regex> = OnceLock::new();
+    static RE_MULTI_PUNCT: OnceLock<Regex> = OnceLock::new();
+    static RE_MULTI_SPACE: OnceLock<Regex> = OnceLock::new();
+
+    let re_dup = RE_DUP_DATE.get_or_init(|| {
+        Regex::new(r"(20\d{6})[_-](20\d{2}-\d{2}-\d{2})").expect("valid dup-date regex")
+    });
+    let re_meta_paren = RE_META_PAREN.get_or_init(|| {
+        Regex::new(r"(?i)\s*[（(][^）)]*(?:sha256|storagemode\s*=|mynasyncstatus\s*=|docdate\s*[\d-])[^）)]*[）)]")
+            .expect("valid meta-paren regex")
+    });
+    let re_meta_token = RE_META_TOKEN.get_or_init(|| {
+        Regex::new(r"(?i)(?:,\s*|，\s*|\s)*(?:SHA256\s+[0-9a-fA-F.…]{4,}|storageMode\s*=\s*[a-zA-Z0-9_]+|mynaSyncStatus\s*=\s*[a-zA-Z0-9_]+|docDate\s*\d{2,4}[-/]\d{2}(?:[-/]\d{2})?)")
+            .expect("valid meta-token regex")
+    });
+    let re_inbox = RE_INBOX_PATH.get_or_init(|| {
+        Regex::new(r"(?:[，,;；\s]*)(?:暂存|现存放|存放于|存放在)?\s*00_待归案收件箱[^\s，,。；;）)]*")
+            .expect("valid inbox regex")
+    });
+    let re_bridge = RE_BRIDGE_FAIL.get_or_init(|| {
+        Regex::new(r"(?i)(?:[；;。，,\s]*|[（(])(?:Maiia|Myna)[^。；;）)]*(?:不可用|无记录|未响应|暂未响应|令牌失效|token\s*失效|无法交叉核验|未能交叉核验|无法检索|暂不可用)[^。；;）)]*[）)]?[。；;]?")
+            .expect("valid bridge regex")
+    });
+    let re_calc = RE_TOOL_CALC.get_or_init(|| {
+        Regex::new(r"(?i)经?\s*deadline_calc\s*复核\s*[:：]?")
+            .expect("valid calc regex")
+    });
+    let re_empty_paren = RE_EMPTY_PAREN.get_or_init(|| {
+        Regex::new(r"\s*[（(][\s，,；;。、]*[）)]").expect("valid empty-paren regex")
+    });
+    let re_punct = RE_MULTI_PUNCT.get_or_init(|| {
+        Regex::new(r"([，,；;。])\s*[，,；;。]+").expect("valid multi-punct regex")
+    });
+    let re_space = RE_MULTI_SPACE.get_or_init(|| Regex::new(r"[ \t]{2,}").expect("valid space regex"));
+
+    let s = re_dup.replace_all(trimmed, |caps: &regex::Captures| {
+        if caps[1] == caps[2].replace('-', "") {
+            caps[2].to_string()
+        } else {
+            caps[0].to_string()
+        }
+    });
+    let s = re_meta_paren.replace_all(&s, "");
+    let s = re_meta_token.replace_all(&s, "");
+    let s = re_inbox.replace_all(&s, "");
+    let s = re_bridge.replace_all(&s, "。");
+    let s = re_calc.replace_all(&s, "期限复核：");
+    let s = re_empty_paren.replace_all(&s, "");
+    let s = re_space.replace_all(&s, " ");
+    let s = re_punct.replace_all(&s, "$1");
+
+    s.lines()
+        .map(|ln| ln.trim().trim_matches(|c| c == '；' || c == ';').trim())
+        .filter(|ln| !ln.is_empty() && !matches!(*ln, "。" | "，" | ","))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .replace("。。", "。")
+        .replace("，，", "，")
+        .trim()
+        .to_string()
+}
+
+fn sanitize_string_field(obj: &mut serde_json::Map<String, Value>, key: &str) {
+    if let Some(val) = obj.get(key).and_then(|v| v.as_str()).map(str::to_string) {
+        obj.insert(key.to_string(), Value::String(sanitize_human_legal_note(&val)));
+    }
+}
+
+pub fn sanitize_write_tool_args(name: &str, args: &Value) -> Value {
+    let mut out = args.clone();
+    match name {
+        "pepin_add_node" | "pepin_update_node" => {
+            if let Some(obj) = out.as_object_mut() {
+                sanitize_string_field(obj, "next_action");
+                sanitize_string_field(obj, "progress_note");
+                sanitize_string_field(obj, "source_ref");
+            }
+        }
+        "pepin_add_nodes_batch" => {
+            if let Some(items) = out.get_mut("items").and_then(|v| v.as_array_mut()) {
+                for item in items {
+                    if let Some(obj) = item.as_object_mut() {
+                        sanitize_string_field(obj, "next_action");
+                        sanitize_string_field(obj, "source_ref");
+                    }
+                }
+            }
+        }
+        "pepin_done_nodes" => {
+            if let Some(obj) = out.as_object_mut() {
+                sanitize_string_field(obj, "note");
+            }
+        }
+        "pepin_update_matter" => {
+            if let Some(obj) = out.as_object_mut() {
+                sanitize_string_field(obj, "stage_summary");
+                sanitize_string_field(obj, "next_steps_summary");
+            }
+        }
+        "pepin_add_event" => {
+            if let Some(obj) = out.as_object_mut() {
+                sanitize_string_field(obj, "title");
+                sanitize_string_field(obj, "detail");
+            }
+        }
+        _ => {}
+    }
+    out
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,11 +184,15 @@ pub fn classify_tool_with_args(name: &str, args: &Value) -> RiskLevel {
 }
 
 pub fn tool_definitions_json() -> Vec<Value> {
+    tool_definitions_json_filtered(true, true)
+}
+
+pub fn tool_definitions_json_filtered(include_maiia: bool, include_myna: bool) -> Vec<Value> {
     let all_deadline_rule_ids: Vec<String> = deadlines::list_statutory_rules()
         .into_iter()
         .map(|r| r.id)
         .collect();
-    vec![
+    let mut tools = vec![
         json!({
             "type": "function",
             "function": {
@@ -235,7 +366,7 @@ pub fn tool_definitions_json() -> Vec<Value> {
                         "status": { "type": "string" },
                         "review_status": { "type": "string", "enum": ["✅ 已核对", "🔍 待人工核对", "⚠️ 期限待核"] },
                         "source_ref": { "type": "string" },
-                        "next_action": { "type": "string" },
+                        "next_action": { "type": "string", "description": "精炼办案动作说明（仅写法律实质动作，严禁写SHA256/storageMode/工具报错）" },
                         "assignee": { "type": "string" }
                     },
                     "required": ["matter_code", "title"]
@@ -315,9 +446,9 @@ pub fn tool_definitions_json() -> Vec<Value> {
                         "date_certainty": { "type": "string" },
                         "status": { "type": "string" },
                         "review_status": { "type": "string" },
-                        "next_action": { "type": "string" },
+                        "next_action": { "type": "string", "description": "精炼下一步办案动作（严禁包含调试参数或外部服务报错）" },
                         "source_ref": { "type": "string" },
-                        "progress_note": { "type": "string" }
+                        "progress_note": { "type": "string", "description": "简明进展备注（80字内人读法律语言，禁止SHA256/系统路径/工具失败信息）" }
                     },
                     "required": ["node_code"]
                 }
@@ -361,7 +492,7 @@ pub fn tool_definitions_json() -> Vec<Value> {
                     "type": "object",
                     "properties": {
                         "matter_code": { "type": "string" },
-                        "stage_summary": { "type": "string" },
+                        "stage_summary": { "type": "string", "description": "简明案件阶段摘要（人读专业法律口径）" },
                         "health_status": { "type": "string" },
                         "next_steps_summary": { "type": "string" }
                     },
@@ -380,7 +511,7 @@ pub fn tool_definitions_json() -> Vec<Value> {
                         "matter_code": { "type": "string" },
                         "category": { "type": "string" },
                         "title": { "type": "string" },
-                        "detail": { "type": "string" },
+                        "detail": { "type": "string", "description": "简洁人读动态正文（建议80字内，严禁写SHA256、storageMode、mynaSyncStatus或工具报错）" },
                         "event_date": { "type": "string" }
                     },
                     "required": ["matter_code", "title"]
@@ -403,7 +534,18 @@ pub fn tool_definitions_json() -> Vec<Value> {
                 "parameters": { "type": "object", "properties": {}, "required": [] }
             }
         }),
-    ]
+    ];
+    tools.retain(|t| {
+        let name = t["function"]["name"].as_str().unwrap_or("");
+        if !include_maiia && name.starts_with("maiia_") {
+            return false;
+        }
+        if !include_myna && name.starts_with("myna_") {
+            return false;
+        }
+        true
+    });
+    tools
 }
 
 pub fn build_approval_preview(config: &AppConfig, name: &str, args: &Value) -> ApprovalPreview {
@@ -540,6 +682,8 @@ pub fn build_approval_preview(config: &AppConfig, name: &str, args: &Value) -> A
 }
 
 pub async fn execute_tool(config: &AppConfig, name: &str, args: &Value) -> Result<(Value, bool)> {
+    let sanitized_args = sanitize_write_tool_args(name, args);
+    let args = &sanitized_args;
     let today = db::today_date();
     match name {
         "pepin_brief" => {
@@ -839,5 +983,48 @@ pub async fn execute_tool(config: &AppConfig, name: &str, args: &Value) -> Resul
         "feishu_sync_pull" => Ok((bridges::run_feishu_sync_pull(config).await?, true)),
         "feishu_sync_push" => Ok((bridges::run_feishu_sync_push(config).await?, true)),
         _ => Err(anyhow!("未知工具: {name}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sanitize_human_legal_note_removes_machine_artifacts() {
+        let noisy = "2026-12-07 卷宗库入库《管辖权异议申请书》（（2026）京0491民初1号_管辖权异议申请书_20261207_2026-12-07.pdf，暂存00_待归案收件箱/01官方文书，docDate 12-07）。\n文件已记录（4.4MB, SHA256 3ca8abcd709d, docDate 2026-12-07, official），现存放 00_待归案收件箱/01 官方文书（storageMode=reference, mynaSyncStatus=local_only）。程序定位：属被告方在答辩期内提出的管辖权异议。Maiia 邮件库无记录、Myna OCR 令牌失效，无法交叉核验。排期处理：经 deadline_calc 复核：12/07 起算15日至 12/22（无顺延），建议更新 C-101-02 进度。";
+        let clean = sanitize_human_legal_note(noisy);
+        assert!(clean.contains("_2026-12-07.pdf"));
+        assert!(!clean.contains("20261207_2026-12-07"));
+        assert!(!clean.contains("SHA256"));
+        assert!(!clean.contains("storageMode"));
+        assert!(!clean.contains("mynaSyncStatus"));
+        assert!(!clean.contains("00_待归案收件箱"));
+        assert!(!clean.contains("docDate"));
+        assert!(!clean.contains("Maiia"));
+        assert!(!clean.contains("Myna"));
+        assert!(!clean.contains("deadline_calc"));
+        assert!(clean.contains("属被告方在答辩期内提出的管辖权异议"));
+        assert!(clean.contains("期限复核：12/07 起算15日至 12/22（无顺延）"));
+    }
+
+    #[test]
+    fn test_sanitize_write_tool_args_and_filtered_definitions() {
+        let raw_args = json!({
+            "matter_code": "M-101",
+            "title": "归档《管辖权异议申请书》",
+            "detail": "文件（SHA256 abcd1234, storageMode=reference）已归档；Myna 令牌失效无法检索；已纳入卷宗。"
+        });
+        let cleaned = sanitize_write_tool_args("pepin_add_event", &raw_args);
+        let det = cleaned["detail"].as_str().unwrap();
+        assert!(!det.contains("SHA256"));
+        assert!(!det.contains("Myna"));
+        assert!(det.contains("已归档"));
+        assert!(det.contains("已纳入卷宗"));
+
+        let no_bridges = tool_definitions_json_filtered(false, false);
+        assert!(!no_bridges.iter().any(|t| t["function"]["name"] == "maiia_search"));
+        assert!(!no_bridges.iter().any(|t| t["function"]["name"] == "myna_search"));
+        assert!(no_bridges.iter().any(|t| t["function"]["name"] == "pepin_update_node"));
     }
 }

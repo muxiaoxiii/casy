@@ -1558,6 +1558,7 @@ export const App: React.FC = () => {
                   }}
                   matters={matters}
                   onClose={() => setDropIntake(null)}
+                  onMatterCreated={() => markMutated()}
                   onAdopted={(res) => {
                     markMutated();
                     triggerSeal(
@@ -1604,6 +1605,9 @@ export const App: React.FC = () => {
           matters={matters}
           preset={taskCreatePreset}
           onClose={() => setTaskCreateOpen(false)}
+          onMatterCreated={() => {
+            markMutated();
+          }}
           onCreated={() => {
             markMutated();
           }}
@@ -1616,6 +1620,9 @@ export const App: React.FC = () => {
           initialEvent={eventModalState.event}
           preset={eventModalState.preset}
           onClose={() => setEventModalState({ open: false })}
+          onMatterCreated={() => {
+            markMutated();
+          }}
           onSaved={() => {
             markMutated();
           }}

@@ -1,0 +1,19 @@
+Open-Source Commercial-Free Typography Bundle (SIL Open Font License 1.1)
+==========================================================================
+
+All fonts bundled under `public/fonts/` and paired CJK stacks are licensed under
+the SIL Open Font License, Version 1.1 (OFL-1.1), which explicitly permits
+free commercial use, redistribution, embedding in desktop applications, and
+embedding in generated HTML / PDF / PNG documents without royalty fees.
+
+1. PlayfairDisplay-Bold.woff2 — SIL OFL 1.1 (Claus Eggers Sørensen / Fontsource)
+2. Cinzel-Bold.woff2 — SIL OFL 1.1 (Natanael Gama / Fontsource)
+3. EBGaramond-SemiBold.woff2 — SIL OFL 1.1 (Georg Duffner & Octavio Pardo / Fontsource)
+4. PlusJakartaSans-Bold.woff2 — SIL OFL 1.1 (Tokotype / Fontsource)
+5. JetBrainsMono-Regular.woff2 — SIL OFL 1.1 (JetBrains / Philipp Nurullin / Fontsource)
+
+Paired CJK SIL OFL 1.1 Families (system-installed or progressively loaded):
+- Source Han Serif / Noto Serif SC (Adobe & Google, SIL OFL 1.1)
+- Source Han Sans / Noto Sans SC (Adobe & Google, SIL OFL 1.1)
+- LXGW WenKai / LXGW WenKai GB / LXGW Neo ZhiSong / LXGW Neo XiHei (Lxgw, SIL OFL 1.1)
+- Source Han Mono (Adobe & Google, SIL OFL 1.1)

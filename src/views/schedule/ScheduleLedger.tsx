@@ -25,6 +25,7 @@ import {
   isStatutoryLocked,
   isWaitingOfficial,
 } from "../../lib/nodeSemantics";
+import { groupParallelNodes } from "../../lib/parallelNodes";
 import { useViewMemory } from "../../lib/viewMemory";
 import type { ContactRecord, Matter, NodeItem } from "../../lib/types";
 import type { ReportsOpenPreset } from "../TodayView";
@@ -76,6 +77,7 @@ export const ScheduleLedger: React.FC<Props> = ({
   const [groupByMode, setGroupByMode] = useViewMemory<
     "matter" | "status" | "urgency" | "client" | "none"
   >("schedule.ledgerGroupBy", "matter");
+  const [mergeParallel, setMergeParallel] = useViewMemory<boolean>("schedule.ledgerMergeParallel", true);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [visibleCols, setVisibleCols] = useViewMemory<Record<ColKey, boolean>>("schedule.ledgerCols", {
     nature: true,
@@ -328,6 +330,18 @@ export const ScheduleLedger: React.FC<Props> = ({
                 ]}
               />
 
+              {groupByMode !== "matter" && (
+                <button
+                  type="button"
+                  className={mergeParallel ? "pill-btn is-active" : "pill-btn"}
+                  style={{ fontSize: 11, padding: "3px 9px" }}
+                  onClick={() => setMergeParallel((v) => !v)}
+                  title="将同客户并行案的相同排期节点合并展示为一行"
+                >
+                  合并并行案
+                </button>
+              )}
+
               <div ref={colsRef} style={{ position: "relative" }}>
                 <button
                   type="button"
@@ -455,7 +469,29 @@ export const ScheduleLedger: React.FC<Props> = ({
                       </tr>
                     )}
                     {!isGrpCollapsed &&
-                      grp.rows.map(({ node: n }) => {
+                      (mergeParallel && groupByMode !== "matter"
+                        ? groupParallelNodes(
+                            grp.rows.map((r) => r.node),
+                            matterByCode
+                          )
+                        : grp.rows.map((r) => ({
+                            key: r.node.nodeCode,
+                            primary: r.node,
+                            items: [r.node],
+                            matterCodes: [r.node.matterCode],
+                            mergedCaseLabel: formatShortCaseName(
+                              matterByCode.get(r.node.matterCode) ?? {
+                                matterCode: r.node.matterCode,
+                                clientGroup: r.node.clientGroup,
+                                title: r.node.matterTitle,
+                              }
+                            ),
+                            isMerged: false,
+                          }))
+                      ).map((pg) => {
+                        const n = pg.primary;
+                        const groupCodes = pg.items.map((x) => x.nodeCode);
+                        const allChecked = groupCodes.every((c) => Boolean(selectedCodes[c]));
                         const smart = formatSmartNodeDate(n);
                         const isDeleting = confirmDeleteCode === n.nodeCode;
                         const m = matterByCode.get(n.matterCode);
@@ -466,7 +502,7 @@ export const ScheduleLedger: React.FC<Props> = ({
 
                         return (
                           <tr
-                            key={n.id}
+                            key={pg.key}
                             ref={(el) => {
                               if (el) rowRefs.current.set(n.nodeCode, el);
                               else rowRefs.current.delete(n.nodeCode);
@@ -478,16 +514,54 @@ export const ScheduleLedger: React.FC<Props> = ({
                             <td style={{ padding: "7px 8px 7px 12px" }}>
                               <input
                                 type="checkbox"
-                                checked={Boolean(selectedCodes[n.nodeCode])}
-                                onChange={(e) => setSelectedCodes((p) => ({ ...p, [n.nodeCode]: e.target.checked }))}
+                                checked={allChecked}
+                                onChange={(e) => {
+                                  const nextVal = e.target.checked;
+                                  setSelectedCodes((p) => {
+                                    const next = { ...p };
+                                    for (const c of groupCodes) next[c] = nextVal;
+                                    return next;
+                                  });
+                                }}
                               />
                             </td>
-                            <td style={{ padding: "7px 8px", minWidth: 200, maxWidth: 280 }}>
-                              <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                            <td style={{ padding: "7px 8px", minWidth: 200, maxWidth: 300 }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
                                 <LinearPriorityBars node={n} size={11} />
-                                <span style={{ fontSize: 10.5, fontWeight: 700, color: "var(--c-primary)" }}>
-                                  {m ? formatShortCaseName(m) : n.matterCode}
-                                </span>
+                                {pg.isMerged ? (
+                                  <>
+                                    <span style={{ fontSize: 10.5, fontWeight: 700, color: "var(--c-primary)" }}>
+                                      {pg.mergedCaseLabel}
+                                    </span>
+                                    {pg.items.map((it) => (
+                                      <button
+                                        key={it.nodeCode}
+                                        type="button"
+                                        className="font-mono-code"
+                                        style={{
+                                          fontSize: 9.5,
+                                          padding: "0 5px",
+                                          borderRadius: 4,
+                                          border: "1px solid var(--c-border)",
+                                          background: "var(--c-bg-page)",
+                                          color: "var(--c-primary)",
+                                          cursor: "pointer",
+                                        }}
+                                        onClick={(ev) => {
+                                          ev.stopPropagation();
+                                          onInspectNode(it.nodeCode);
+                                        }}
+                                        title={`打开 ${it.matterCode} · ${it.nodeCode} 详情`}
+                                      >
+                                        {it.matterCode}
+                                      </button>
+                                    ))}
+                                  </>
+                                ) : (
+                                  <span style={{ fontSize: 10.5, fontWeight: 700, color: "var(--c-primary)" }}>
+                                    {m ? formatShortCaseName(m) : n.matterCode}
+                                  </span>
+                                )}
                               </div>
                               <button
                                 type="button"

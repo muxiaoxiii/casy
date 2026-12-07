@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Check,
   FolderCog,
+  FolderPlus,
   History,
   Inbox,
   RefreshCw,
@@ -24,6 +25,7 @@ import type {
   PocketRuleConfig,
   UniversalSubmitResult,
 } from "../lib/types";
+import { InlineQuickCaseCreator } from "./InlineQuickCaseCreator";
 import { OmniComposer } from "./OmniComposer";
 import { CustomSelect } from "./ui/Primitives";
 
@@ -145,7 +147,18 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
   const [batchStageFolder, setBatchStageFolder] = useState("");
   const [batchActionMode, setBatchActionMode] = useState("");
   const [autoRecordEvent, setAutoRecordEvent] = useState(true);
+  const [localCreatedMatters, setLocalCreatedMatters] = useState<Matter[]>([]);
+  const [creatingCaseFor, setCreatingCaseFor] = useState<{ target: "batch" | number } | null>(null);
   const { shouldRender, state } = useAnimatedPresence(open, 170);
+
+  const allMatters = useMemo(() => {
+    const map = new Map<string, Matter>();
+    for (const m of localCreatedMatters) map.set(m.matterCode, m);
+    for (const m of matters) {
+      if (!map.has(m.matterCode)) map.set(m.matterCode, m);
+    }
+    return Array.from(map.values());
+  }, [localCreatedMatters, matters]);
 
   useOverlayEscape(open, onClose);
 
@@ -197,6 +210,7 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
     setBatchMatterCode("");
     setBatchStageFolder("");
     setBatchActionMode("");
+    setCreatingCaseFor(null);
     setError("");
     api.pocketGetRules().then(setRules).catch(() => {});
     loadRecentBatches();
@@ -218,7 +232,7 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
   const patchItem = (idx: number, patch: Partial<EditablePocketItem>) => {
     setItems((prev) =>
       prev.map((x, i) =>
-        i === idx ? recomputeItemPreviewPath({ ...x, ...patch }, rules, matters) : x
+        i === idx ? recomputeItemPreviewPath({ ...x, ...patch }, rules, allMatters) : x
       )
     );
   };
@@ -228,7 +242,7 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
     setItems((prev) =>
       prev.map((x) =>
         !hasChecked || x.checked
-          ? recomputeItemPreviewPath({ ...x, ...patch }, rules, matters)
+          ? recomputeItemPreviewPath({ ...x, ...patch }, rules, allMatters)
           : x
       )
     );
@@ -472,8 +486,12 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
         <div style={{ padding: 16, overflowY: "auto", display: "flex", flexDirection: "column", gap: 12 }}>
           {/* Single Muse/Grok Composer at Top */}
           <OmniComposer
-            matters={matters}
+            matters={allMatters}
             defaultMatterCode={defaultMatterCode}
+            onMatterCreated={(m) => {
+              setLocalCreatedMatters((prev) => [m, ...prev]);
+              onMutated();
+            }}
             variant="modal"
             autoFocus={paths.length === 0}
             externalText={noteText}
@@ -803,6 +821,10 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
                         width={165}
                         value={batchMatterCode}
                         onChange={(v) => {
+                          if (v === "__CREATE_NEW_MATTER__") {
+                            setCreatingCaseFor({ target: "batch" });
+                            return;
+                          }
                           setBatchMatterCode(v);
                           if (v === "__inbox__") {
                             batchPatchItems({ matterCode: "" });
@@ -813,14 +835,27 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
                         placeholder="全部归入同一案件…"
                         options={[
                           { value: "", label: "全部归入同一案件…" },
+                          { value: "__CREATE_NEW_MATTER__", label: "＋ 自动新建案件并归入…" },
                           { value: "__inbox__", label: "全部暂存收件箱" },
-                          ...matters.map((m) => ({
+                          ...allMatters.map((m) => ({
                             value: m.matterCode,
                             label: m.matterCode,
                             sublabel: m.clientGroup,
                           })),
                         ]}
                       />
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ fontSize: 11.5, padding: "3px 7px", color: "var(--c-primary)", fontWeight: 600 }}
+                        onClick={() =>
+                          setCreatingCaseFor((prev) =>
+                            prev?.target === "batch" ? null : { target: "batch" }
+                          )
+                        }
+                      >
+                        <FolderPlus size={12} /> 新建案件
+                      </button>
                       <CustomSelect
                         compact
                         width={150}
@@ -853,6 +888,38 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
                       />
                     </div>
                   </div>
+                )}
+                {creatingCaseFor?.target === "batch" && (
+                  <InlineQuickCaseCreator
+                    compact
+                    seedText={noteText}
+                    seedFilePaths={paths}
+                    defaultCreateStarterNodes={false}
+                    titleLabel="自动新建案件并批量归入已选文件"
+                    onCancel={() => setCreatingCaseFor(null)}
+                    onCreated={(res) => {
+                      setLocalCreatedMatters((prev) => [res.matter, ...prev]);
+                      setBatchMatterCode(res.matter.matterCode);
+                      setCreatingCaseFor(null);
+                      const hasChecked = items.some((x) => x.checked);
+                      const updatedMatters = [
+                        res.matter,
+                        ...allMatters.filter((m) => m.matterCode !== res.matter.matterCode),
+                      ];
+                      setItems((prev) =>
+                        prev.map((x) =>
+                          !hasChecked || x.checked
+                            ? recomputeItemPreviewPath(
+                                { ...x, matterCode: res.matter.matterCode },
+                                rules,
+                                updatedMatters
+                              )
+                            : x
+                        )
+                      );
+                      onMutated();
+                    }}
+                  />
                 )}
                 {items.map((it, idx) => (
                   <div
@@ -984,6 +1051,14 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
                             >
                               暂存收件箱
                             </button>
+                            <button
+                              type="button"
+                              className="pill-btn"
+                              style={{ fontSize: 11, padding: "2px 8px", color: "var(--c-primary)" }}
+                              onClick={() => setCreatingCaseFor({ target: idx })}
+                            >
+                              ＋ 新建案件
+                            </button>
                           </div>
                         )}
                       </div>
@@ -991,16 +1066,40 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
 
                     {/* 7-Slot Editable Bar (Responsive 2-row wrap at narrower widths) */}
                     <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(136px, 1fr))", gap: 6 }}>
-                      <CustomSelect
-                        compact
-                        width="100%"
-                        value={it.matterCode}
-                        onChange={(v) => patchItem(idx, { matterCode: v })}
-                        options={[
-                          { value: "", label: "未归案（收件箱）" },
-                          ...matters.map((m) => ({ value: m.matterCode, label: m.matterCode })),
-                        ]}
-                      />
+                      <div style={{ display: "flex", alignItems: "center", gap: 4, minWidth: 0 }}>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <CustomSelect
+                            compact
+                            width="100%"
+                            value={it.matterCode}
+                            onChange={(v) => {
+                              if (v === "__CREATE_NEW_MATTER__") {
+                                setCreatingCaseFor({ target: idx });
+                                return;
+                              }
+                              patchItem(idx, { matterCode: v });
+                            }}
+                            options={[
+                              { value: "", label: "未归案（收件箱）" },
+                              { value: "__CREATE_NEW_MATTER__", label: "＋ 自动新建案件…" },
+                              ...allMatters.map((m) => ({ value: m.matterCode, label: m.matterCode })),
+                            ]}
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{ fontSize: 11, padding: "2px 5px", color: "var(--c-primary)", flexShrink: 0 }}
+                          title="为此文件自动新建案件"
+                          onClick={() =>
+                            setCreatingCaseFor((prev) =>
+                              prev?.target === idx ? null : { target: idx }
+                            )
+                          }
+                        >
+                          <FolderPlus size={12} />
+                        </button>
+                      </div>
                       <CustomSelect
                         compact
                         width="100%"
@@ -1037,6 +1136,36 @@ export const OmniPocketModal: React.FC<OmniPocketModalProps> = ({
                         onChange={(e) => patchItem(idx, { docDate: e.target.value })}
                       />
                     </div>
+
+                    {creatingCaseFor?.target === idx && (
+                      <InlineQuickCaseCreator
+                        compact
+                        seedText={noteText}
+                        seedFilePaths={[it.originalPath]}
+                        defaultCreateStarterNodes={false}
+                        onCancel={() => setCreatingCaseFor(null)}
+                        onCreated={(res) => {
+                          setLocalCreatedMatters((prev) => [res.matter, ...prev]);
+                          setCreatingCaseFor(null);
+                          const updatedMatters = [
+                            res.matter,
+                            ...allMatters.filter((m) => m.matterCode !== res.matter.matterCode),
+                          ];
+                          setItems((prev) =>
+                            prev.map((x, i) =>
+                              i === idx
+                                ? recomputeItemPreviewPath(
+                                    { ...x, matterCode: res.matter.matterCode },
+                                    rules,
+                                    updatedMatters
+                                  )
+                                : x
+                            )
+                          );
+                          onMutated();
+                        }}
+                      />
+                    )}
 
                     <div style={{ fontSize: 11, color: "var(--c-text-secondary)", display: "flex", flexDirection: "column", gap: 3 }}>
                       <div className="font-mono-code" style={{ wordBreak: "break-all" }}>

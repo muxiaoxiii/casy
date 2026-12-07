@@ -2142,6 +2142,9 @@ export const CasesView: React.FC<Props> = ({
                           matterCode: detail.matter.matterCode,
                         }}
                         matters={matters}
+                        onMatterCreated={() => {
+                          onMutated();
+                        }}
                         onAdopted={async (res) => {
                           onMutated();
                           await loadDetail(detail.matter.matterCode);
@@ -2242,6 +2245,7 @@ export const CasesView: React.FC<Props> = ({
                                   gap: 4,
                                   opacity: caseDragCode === cn.nodeCode ? 0.45 : 1,
                                   userSelect: "none",
+                                  WebkitUserSelect: "none",
                                 }}
                               >
                                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 4 }}>
@@ -2481,7 +2485,12 @@ export const CasesView: React.FC<Props> = ({
                                   <div
                                     key={qt.id}
                                     className="ui-hairline-row"
-                                    style={{ padding: "5px 4px", gap: 8 }}
+                                    style={{
+                                      padding: "5px 4px",
+                                      gap: 8,
+                                      userSelect: planSubMode === "board" ? "none" : undefined,
+                                      WebkitUserSelect: planSubMode === "board" ? "none" : undefined,
+                                    }}
                                     onPointerDown={
                                       planSubMode === "board"
                                         ? (ev) => {

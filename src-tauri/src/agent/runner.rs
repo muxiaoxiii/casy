@@ -1,20 +1,28 @@
 use crate::agent::llm::stream_chat_completion;
 use crate::agent::sessions::{self, SessionMessage, ToolCallRecord};
 use crate::agent::tools::{
-    build_approval_preview, classify_tool_with_args, execute_tool, tool_definitions_json, RiskLevel,
+    build_approval_preview, classify_tool_with_args, execute_tool, sanitize_write_tool_args,
+    tool_definitions_json_filtered, RiskLevel,
 };
+use crate::bridges;
 use crate::config::AppConfig;
 use crate::db;
+use crate::reports::ExportResult;
 use anyhow::Result;
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Instant;
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{oneshot, Mutex};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use zip::write::FileOptions;
+use zip::{CompressionMethod, ZipWriter};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -114,6 +122,16 @@ pub fn looks_like_unfulfilled_write_intent(
     reasoning: &str,
     finish_reason: Option<&str>,
 ) -> bool {
+    looks_like_unfulfilled_write_with_user("", false, content, reasoning, finish_reason)
+}
+
+pub fn looks_like_unfulfilled_write_with_user(
+    user_text: &str,
+    had_write_tool_in_run: bool,
+    content: &str,
+    reasoning: &str,
+    finish_reason: Option<&str>,
+) -> bool {
     if content.trim().is_empty() && reasoning.trim().is_empty() {
         return false;
     }
@@ -129,6 +147,26 @@ pub fn looks_like_unfulfilled_write_intent(
         "立即写入数据库",
         "弹出写入确认",
         "拟批量写入",
+        "修改方案如下",
+        "更新方案如下",
+        "变更如下",
+        "拟修改",
+        "拟更新",
+        "拟调整",
+        "拟新增",
+        "拟删除",
+        "拟标记",
+        "请确认是否修改",
+        "请确认以上修改",
+        "是否确认修改",
+        "请确认是否执行",
+        "确认后我将",
+        "修改确认卡",
+        "pepin_update_node",
+        "pepin_add_node",
+        "pepin_add_nodes_batch",
+        "pepin_done_nodes",
+        "pepin_update_matter",
     ];
     if content_cues.iter().any(|cue| content.contains(cue)) {
         return true;
@@ -140,8 +178,10 @@ pub fn looks_like_unfulfilled_write_intent(
         "let me write the batch",
         "call pepin_add",
         "call pepin_update",
+        "call pepin_done",
         "invoke pepin_add",
         "invoke pepin_update",
+        "invoke pepin_done",
         "call the batch tool",
         "call the tool now",
     ];
@@ -157,6 +197,28 @@ pub fn looks_like_unfulfilled_write_intent(
             || r_low.contains("pepin_done"))
     {
         return true;
+    }
+
+    // If the user explicitly asked to modify/create/complete tasks or pop an approval card in this turn,
+    // and no write tool has been called yet, nudge once unless user asked for read-only analysis.
+    if !had_write_tool_in_run && !user_text.trim().is_empty() {
+        let readonly_override = ["仅分析", "先别写", "不要修改", "只查询", "先不改", "不用弹卡"]
+            .iter()
+            .any(|k| user_text.contains(k));
+        let user_write_verb = [
+            "修改", "改成", "改为", "改到", "更新", "调整为", "顺延", "推迟", "提前", "办结",
+            "标记为已完成", "弹卡片", "确认卡", "修改卡", "新增节点", "批量添加", "写入",
+        ]
+        .iter()
+        .any(|k| user_text.contains(k));
+        let assistant_echoes_change = ["节点", "截止", "状态", "改为", "更新为", "调整为", "确认"]
+            .iter()
+            .filter(|k| content.contains(**k))
+            .count()
+            >= 2;
+        if !readonly_override && user_write_verb && assistant_echoes_change {
+            return true;
+        }
     }
 
     false
@@ -453,13 +515,30 @@ impl AgentManager {
 
         let mut active_model = initial_model.to_string();
         let mut active_matter_ctx = initial_matter_context.map(str::to_string);
-        let tools = tool_definitions_json();
+        let mut current_user_intent = user_text.to_string();
+        let (maiia_ready, myna_ready) = bridges::check_external_bridges_ready(config).await;
+        let tools = tool_definitions_json_filtered(maiia_ready, myna_ready);
         let mut steps_budget = 16usize;
+        let mut step_index = 0usize;
         let mut unfulfilled_write_retries = 0usize;
+        let mut had_write_tool_in_turn = false;
         let mut transient_followup_nudge: Option<String> = None;
         let mut force_required_tool = false;
 
         let matters_digest = build_active_matters_digest(config);
+        append_agent_diagnostic_log(
+            config,
+            json!({
+                "ts": Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
+                "event": "run_start",
+                "sessionId": session_id,
+                "runId": run_id,
+                "model": active_model,
+                "maiiaReady": maiia_ready,
+                "mynaReady": myna_ready,
+                "activeMatterCtx": active_matter_ctx,
+            }),
+        );
 
         while steps_budget > 0 {
             if session_run.run_cancel.is_cancelled() {
@@ -479,6 +558,9 @@ impl AgentManager {
                     if st.matter_context.is_some() {
                         active_matter_ctx = st.matter_context.clone();
                     }
+                    current_user_intent = st.text.clone();
+                    had_write_tool_in_turn = false;
+                    unfulfilled_write_retries = 0;
                     let steered_msg = SessionMessage {
                         id: format!("msg-{}", Uuid::new_v4().simple()),
                         timestamp: st.created_at.clone(),
@@ -511,9 +593,24 @@ impl AgentManager {
 
             let now_str = Local::now().format("%Y-%m-%d %H:%M:%S %Z").to_string();
             let skill_text = config.load_legal_skill_prompt();
-            let mut system_prompt = format!(
-                "当前本地时间：{now_str}\n\n{skill_text}\n\n【重要操作守则】\n1. 若用户粘贴了一封多事项邮件、微信或会议纪要并要求添加/修改/办结任务（尤其是同时挂在多个案件下，如两个关联诉讼案），请在简短说明后**在同一轮响应中直接调用** `pepin_add_nodes_batch`（或对应写入工具）一次列出全部待建任务与 `matter_codes`；确认卡片会自动渲染表格详情，不要用长篇大表替代工具调用。\n2. 写入类工具调用后会弹出确认卡片由律师一键批准；只读检索可连续自动执行。严禁在未发出工具调用时回复『弹出确认卡片后请点击批准』。"
+            let bridge_note = match (maiia_ready, myna_ready) {
+                (true, true) => "",
+                (false, true) => "\n- 外部服务提示：Maiia 邮件当前未连接，仅可使用本地 Pepin 台账与 Myna/卷宗库；严禁在任何备注字段记录服务离线报错。",
+                (true, false) => "\n- 外部服务提示：Myna OCR 当前未连接，仅可使用本地 Pepin 台账与本地卷宗库；严禁在任何备注字段记录令牌失效或离线报错。",
+                (false, false) => "\n- 外部服务提示：Maiia 邮件与 Myna OCR 当前均未连接，仅直接使用下方已预载的 Pepin 台账与 `dossier_search`；严禁在任何备注字段提及 Maiia/Myna 不可用或技术报错。",
+            };
+            let focused_snapshot = build_focused_matters_snapshot(
+                config,
+                active_matter_ctx.as_deref(),
+                &current_user_intent,
             );
+            let mut system_prompt = format!(
+                "当前本地时间：{now_str}\n\n{skill_text}\n\n【重要操作守则】\n1. 若用户在下方『焦点案件当前排期快照』中已有目标 `node_code` 或 `matter_code`，**禁止**浪费轮次重复调用 `pepin_list_matters` / `pepin_get_matter` / `pepin_list_nodes`，请**直接在当前轮调用** `pepin_update_node` / `pepin_done_nodes` / `pepin_add_node` / `pepin_add_nodes_batch` 弹出确认卡片！\n2. 写入类工具调用后会弹出确认卡片由律师一键批准；严禁在未发出工具调用时回复『变更如下，请确认是否修改』或『弹出确认卡片后请点击批准』。\n3. 备注口径纪律：`progress_note`、`next_action`、`stage_summary`、`detail` 必须是人读专业法律口径（80字以内），**严禁**写入 SHA256、文件大小、storageMode、mynaSyncStatus、00_待归案收件箱、deadline_calc 或外部服务失败说明。{bridge_note}"
+            );
+            if !focused_snapshot.is_empty() {
+                system_prompt.push_str("\n\n【焦点案件当前排期快照（可直接据其中的 node_code 发起修改/办结）】\n");
+                system_prompt.push_str(&focused_snapshot);
+            }
             if !matters_digest.is_empty() {
                 system_prompt.push_str("\n\n【当前在办案件速查表（直接映射案号到 matter_code）】\n");
                 system_prompt.push_str(&matters_digest);
@@ -550,7 +647,10 @@ impl AgentManager {
             } else {
                 None
             };
+            let was_forced_tool = force_required_tool;
             force_required_tool = false;
+            step_index += 1;
+            let step_t0 = Instant::now();
 
             let turn_res = stream_chat_completion(
                 config,
@@ -622,15 +722,48 @@ impl AgentManager {
                         );
                         continue;
                     }
+                    append_agent_diagnostic_log(
+                        config,
+                        json!({
+                            "ts": Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
+                            "event": "step_error",
+                            "sessionId": session_id,
+                            "runId": run_id,
+                            "step": step_index,
+                            "model": active_model,
+                            "elapsedMs": step_t0.elapsed().as_millis() as u64,
+                            "error": format!("{e:#}"),
+                        }),
+                    );
                     return Err(e);
                 }
             };
+
+            append_agent_diagnostic_log(
+                config,
+                json!({
+                    "ts": Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
+                    "event": "step_complete",
+                    "sessionId": session_id,
+                    "runId": run_id,
+                    "step": step_index,
+                    "model": active_model,
+                    "forcedTool": was_forced_tool,
+                    "elapsedMs": step_t0.elapsed().as_millis() as u64,
+                    "finishReason": turn.finish_reason,
+                    "toolCallNames": turn.tool_calls.iter().map(|t| t.name.clone()).collect::<Vec<_>>(),
+                    "contentChars": turn.content.chars().count(),
+                    "reasoningChars": turn.reasoning_content.chars().count(),
+                }),
+            );
 
             steps_budget = steps_budget.saturating_sub(1);
 
             if turn.tool_calls.is_empty() {
                 if unfulfilled_write_retries < 2
-                    && looks_like_unfulfilled_write_intent(
+                    && looks_like_unfulfilled_write_with_user(
+                        &current_user_intent,
+                        had_write_tool_in_turn,
                         &turn.content,
                         &turn.reasoning_content,
                         turn.finish_reason.as_deref(),
@@ -689,6 +822,9 @@ impl AgentManager {
                     if next_turn.matter_context.is_some() {
                         active_matter_ctx = next_turn.matter_context.clone();
                     }
+                    current_user_intent = next_turn.text.clone();
+                    had_write_tool_in_turn = false;
+                    unfulfilled_write_retries = 0;
                     let injected = SessionMessage {
                         id: format!("msg-{}", Uuid::new_v4().simple()),
                         timestamp: next_turn.created_at.clone(),
@@ -743,7 +879,7 @@ impl AgentManager {
                     break;
                 }
 
-                let parsed_args: Value = match serde_json::from_str::<Value>(&tc.arguments) {
+                let raw_parsed_args: Value = match serde_json::from_str::<Value>(&tc.arguments) {
                     Ok(v) => v,
                     Err(parse_err) => {
                         let err_payload = json!({
@@ -779,9 +915,11 @@ impl AgentManager {
                         continue;
                     }
                 };
+                let parsed_args = sanitize_write_tool_args(&tc.name, &raw_parsed_args);
                 let risk = classify_tool_with_args(&tc.name, &parsed_args);
 
                 let approved = if risk == RiskLevel::WriteRequiresApproval {
+                    had_write_tool_in_turn = true;
                     let preview = build_approval_preview(config, &tc.name, &parsed_args);
                     let approval_id = format!("apr-{}", Uuid::new_v4().simple());
                     let payload = ApprovalRequestPayload {
@@ -801,6 +939,17 @@ impl AgentManager {
                         let mut guard = self.pending_approvals.lock().await;
                         guard.insert(approval_id.clone(), (payload.clone(), tx));
                     }
+                    append_agent_diagnostic_log(
+                        config,
+                        json!({
+                            "ts": Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
+                            "event": "approval_requested",
+                            "sessionId": session_id,
+                            "runId": run_id,
+                            "approvalId": approval_id,
+                            "toolName": tc.name,
+                        }),
+                    );
                     let _ = app.emit("agent:approval_request", &payload);
 
                     tokio::select! {
@@ -905,6 +1054,208 @@ fn build_active_matters_digest(config: &AppConfig) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn push_focus_target(targets: &mut Vec<String>, seen: &mut HashSet<String>, mc: &str) {
+    let trimmed = mc.trim();
+    if !trimmed.is_empty() && seen.insert(trimmed.to_string()) && targets.len() < 3 {
+        targets.push(trimmed.to_string());
+    }
+}
+
+fn build_focused_matters_snapshot(
+    config: &AppConfig,
+    active_matter_ctx: Option<&str>,
+    user_text: &str,
+) -> String {
+    let Ok(conn) = db::open_conn(&config.db_path) else {
+        return String::new();
+    };
+    let today = db::today_date();
+    let Ok(matters) = db::list_matters(&conn, today, None, None, false) else {
+        return String::new();
+    };
+
+    let mut targets: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    if let Some(ctx) = active_matter_ctx {
+        for m in &matters {
+            if ctx.contains(&m.matter_code) {
+                push_focus_target(&mut targets, &mut seen, &m.matter_code);
+            }
+        }
+        if targets.is_empty() && !ctx.trim().is_empty() {
+            push_focus_target(&mut targets, &mut seen, ctx);
+        }
+    }
+    for m in &matters {
+        if user_text.contains(&m.matter_code)
+            || (!m.docket_no.trim().is_empty() && user_text.contains(m.docket_no.trim()))
+        {
+            push_focus_target(&mut targets, &mut seen, &m.matter_code);
+        }
+    }
+    if targets.is_empty() {
+        return String::new();
+    }
+
+    let mut blocks = Vec::new();
+    for mc in targets {
+        let Ok(detail) = db::get_matter_detail(&conn, today, &mc) else {
+            continue;
+        };
+        let mut lines = vec![format!(
+            "### {} · {} | {}（阶段：{}）",
+            detail.matter.matter_code,
+            detail.matter.client_group,
+            detail.matter.title,
+            if detail.matter.stage_summary.trim().is_empty() {
+                "推进中"
+            } else {
+                detail.matter.stage_summary.trim()
+            }
+        )];
+        let mut open_nodes: Vec<_> = detail
+            .nodes
+            .iter()
+            .filter(|n| !db::is_node_closed(&n.status))
+            .collect();
+        open_nodes.truncate(24);
+        if open_nodes.is_empty() {
+            lines.push("  （当前无在途节点）".into());
+        } else {
+            for n in open_nodes {
+                let dt = if n.due_date.trim().is_empty() {
+                    if n.window_label.trim().is_empty() {
+                        "待定"
+                    } else {
+                        n.window_label.trim()
+                    }
+                } else {
+                    n.due_date.trim()
+                };
+                lines.push(format!(
+                    "  - {} | {} | {} | {} | {} | {}",
+                    n.node_code, n.title, dt, n.status, n.date_certainty, n.next_action
+                ));
+            }
+        }
+        blocks.push(lines.join("\n"));
+    }
+    blocks.join("\n")
+}
+
+pub fn append_agent_diagnostic_log(config: &AppConfig, entry: Value) {
+    let logs_dir = config.casy_data_dir.join("logs");
+    let _ = fs::create_dir_all(&logs_dir);
+    let log_path = logs_dir.join("agent_runs.jsonl");
+    if let Ok(line) = serde_json::to_string(&entry) {
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+            let _ = writeln!(file, "{line}");
+        }
+    }
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() > 512 * 1024 {
+            if let Ok(raw) = fs::read_to_string(&log_path) {
+                let all_lines: Vec<&str> = raw.lines().collect();
+                let keep_from = all_lines.len().saturating_sub(400);
+                let trimmed = all_lines[keep_from..].join("\n") + "\n";
+                let tmp = log_path.with_extension("jsonl.tmp");
+                if fs::write(&tmp, trimmed.as_bytes()).is_ok() {
+                    let _ = fs::rename(&tmp, &log_path);
+                }
+            }
+        }
+    }
+}
+
+pub fn export_agent_diagnostics(config: &AppConfig) -> Result<ExportResult> {
+    fs::create_dir_all(&config.reports_dir)?;
+    let ts = Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let out_path = config
+        .reports_dir
+        .join(format!("casy-ai-diagnostics-{ts}.zip"));
+    let tmp_path = config
+        .reports_dir
+        .join(format!(".tmp-diag-{}.zip", Uuid::new_v4()));
+
+    {
+        let file = File::create(&tmp_path)?;
+        let mut zw = ZipWriter::new(file);
+        let opts = FileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        let meta_json = json!({
+            "exportedAt": Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string(),
+            "appVersion": env!("CARGO_PKG_VERSION"),
+            "sandboxMode": config.sandbox_mode,
+            "aiConfig": {
+                "configured": config.is_ai_ready(),
+                "source": config.ai_source,
+                "providerLabel": config.ai_provider_label,
+                "baseUrl": config.mimo_base_url,
+                "defaultModel": config.mimo_default_model,
+                "fastModel": config.mimo_fast_model,
+                "availableModels": config.ai_available_models,
+            },
+            "bridgeUrls": {
+                "federationMode": config.federation_mode,
+                "maiiaConfigured": !config.local_maiia_url.is_empty() || !config.remote_maiia_url.is_empty(),
+                "mynaConfigured": !config.local_myna_url.is_empty() || !config.remote_myna_url.is_empty(),
+            }
+        });
+        zw.start_file("ai_status_sanitized.json", opts)?;
+        zw.write_all(&serde_json::to_vec_pretty(&meta_json)?)?;
+
+        let logs_dir = config.casy_data_dir.join("logs");
+        for log_name in ["agent_runs.jsonl", "remote_agent_runs.jsonl"] {
+            let p = logs_dir.join(log_name);
+            if p.is_file() {
+                if let Ok(bytes) = fs::read(&p) {
+                    zw.start_file(format!("logs/{log_name}"), opts)?;
+                    zw.write_all(&bytes)?;
+                }
+            }
+        }
+
+        if config.sessions_dir.is_dir() {
+            let mut session_files: Vec<(std::path::PathBuf, std::time::SystemTime)> = Vec::new();
+            if let Ok(entries) = fs::read_dir(&config.sessions_dir) {
+                for ent in entries.flatten() {
+                    let p = ent.path();
+                    if p.is_file() {
+                        let name = ent.file_name().to_string_lossy().to_string();
+                        if name == "index.json" || name.ends_with(".jsonl") {
+                            let mtime = ent
+                                .metadata()
+                                .and_then(|m| m.modified())
+                                .unwrap_or(std::time::UNIX_EPOCH);
+                            session_files.push((p, mtime));
+                        }
+                    }
+                }
+            }
+            session_files.sort_by(|a, b| b.1.cmp(&a.1));
+            for (p, _) in session_files.into_iter().take(40) {
+                if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                    if let Ok(bytes) = fs::read(&p) {
+                        zw.start_file(format!("sessions/{fname}"), opts)?;
+                        zw.write_all(&bytes)?;
+                    }
+                }
+            }
+        }
+
+        zw.finish()?;
+    }
+
+    fs::rename(&tmp_path, &out_path)?;
+    let bytes = fs::metadata(&out_path)?.len() as usize;
+    Ok(ExportResult {
+        path: out_path.to_string_lossy().to_string(),
+        format: "zip".into(),
+        bytes,
+    })
 }
 
 fn build_api_messages(system_prompt: &str, messages: &[SessionMessage]) -> Vec<Value> {
@@ -1025,5 +1376,56 @@ mod tests {
             "Summary complete.",
             Some("stop")
         ));
+        assert!(looks_like_unfulfilled_write_intent(
+            "我将为您把节点 M-404-02 修改如下：截止日调整为 2026-12-20，请确认是否修改？",
+            "",
+            Some("stop")
+        ));
+        assert!(looks_like_unfulfilled_write_with_user(
+            "请把 M-404-02 的日期改到 2026-12-20 并弹出修改卡片",
+            false,
+            "节点 M-404-02 的截止日期计划改为 2026-12-20，状态保持进行中。",
+            "",
+            Some("stop")
+        ));
+        assert!(!looks_like_unfulfilled_write_with_user(
+            "先别改，仅分析 M-404-02 的截止日期怎么顺延",
+            false,
+            "节点 M-404-02 截止日期若改为 2026-12-20，需确认是否顺延。",
+            "",
+            Some("stop")
+        ));
+    }
+
+    #[test]
+    fn test_export_agent_diagnostics_omits_secrets_and_includes_logs_and_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::load();
+        cfg.casy_data_dir = dir.path().to_path_buf();
+        cfg.sessions_dir = dir.path().join("sessions");
+        cfg.reports_dir = dir.path().join("reports");
+        cfg.mimo_api_key = "SECRET-SHOULD-NEVER-APPEAR".into();
+
+        fs::create_dir_all(&cfg.sessions_dir).unwrap();
+        fs::write(cfg.sessions_dir.join("index.json"), "[]").unwrap();
+        fs::write(cfg.sessions_dir.join("sess-demo.jsonl"), "{\"id\":\"m1\"}\n").unwrap();
+
+        append_agent_diagnostic_log(&cfg, json!({ "event": "run_start", "sessionId": "sess-demo" }));
+
+        let res = export_agent_diagnostics(&cfg).unwrap();
+        assert_eq!(res.format, "zip");
+        assert!(res.bytes > 100);
+        assert!(std::path::Path::new(&res.path).exists());
+
+        let mut archive = zip::ZipArchive::new(File::open(&res.path).unwrap()).unwrap();
+        let mut status_txt = String::new();
+        std::io::Read::read_to_string(
+            &mut archive.by_name("ai_status_sanitized.json").unwrap(),
+            &mut status_txt,
+        )
+        .unwrap();
+        assert!(!status_txt.contains("SECRET-SHOULD-NEVER-APPEAR"));
+        assert!(archive.by_name("logs/agent_runs.jsonl").is_ok());
+        assert!(archive.by_name("sessions/sess-demo.jsonl").is_ok());
     }
 }

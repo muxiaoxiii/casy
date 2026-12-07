@@ -180,6 +180,54 @@ async fn dispatch_rpc(cmd: &str, args: Value, ctx: &Arc<BridgeContext>) -> Resul
             let input: Option<config::SaveAiConfigInput> = opt_typed(&args, "input", "input")?;
             to_json(config::test_ai_connection(&cfg, input).await)
         }
+        "federation_get_status" => to_json(config::get_federation_config_status(&cfg)),
+        "federation_save_config" => {
+            let input: config::SaveFederationConfigInput = req_typed(&args, "input", "input")?;
+            let saved = config::save_federation_config(&cfg, input).map_err(err_str)?;
+            let _ = state.reload_config();
+            to_json(saved)
+        }
+        "federation_test_connection" => {
+            let input: Option<config::SaveFederationConfigInput> = opt_typed(&args, "input", "input")?;
+            let mut probe_cfg = cfg.clone();
+            if let Some(ov) = input {
+                if !ov.mode.trim().is_empty() {
+                    probe_cfg.federation_mode = config::normalize_federation_mode(&ov.mode);
+                }
+                if !ov.local_maiia_url.trim().is_empty() {
+                    probe_cfg.local_maiia_url = ov.local_maiia_url.trim().trim_end_matches('/').to_string();
+                }
+                if !ov.local_myna_url.trim().is_empty() {
+                    probe_cfg.local_myna_url = ov.local_myna_url.trim().trim_end_matches('/').to_string();
+                }
+                if !ov.external_port.trim().is_empty() {
+                    probe_cfg.external_port = config::normalize_external_port(&ov.external_port);
+                }
+                if !ov.remote_maiia_url.trim().is_empty() {
+                    probe_cfg.remote_maiia_url = ov.remote_maiia_url.trim().trim_end_matches('/').to_string();
+                }
+                if !ov.remote_myna_url.trim().is_empty() {
+                    probe_cfg.remote_myna_url = ov.remote_myna_url.trim().trim_end_matches('/').to_string();
+                }
+                if !ov.tenant.trim().is_empty() {
+                    probe_cfg.maiia_tenant = ov.tenant.trim().to_string();
+                }
+                if ov.clear_auth_token.unwrap_or(false) {
+                    probe_cfg.federation_token.clear();
+                    probe_cfg.myna_api_token.clear();
+                } else if let Some(tok) = ov.auth_token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    probe_cfg.federation_token = tok.to_string();
+                    probe_cfg.myna_api_token = tok.to_string();
+                }
+            }
+            to_json(bridges::test_federation_connection(&probe_cfg).await)
+        }
+        "federation_login" => {
+            let input: config::FederationLoginInput = req_typed(&args, "input", "input")?;
+            let saved = bridges::federation_login_and_save(&cfg, input).await.map_err(err_str)?;
+            let _ = state.reload_config();
+            to_json(saved)
+        }
         "check_ecosystem_health" => to_json(bridges::check_health(&cfg).await),
         "get_sandbox_status" => to_json(sandbox::get_sandbox_status(&cfg).map_err(err_str)?),
         "set_sandbox_mode" => {
@@ -1115,6 +1163,9 @@ async fn dispatch_rpc(cmd: &str, args: Value, ctx: &Arc<BridgeContext>) -> Resul
         "agent_resolve_approval" => Ok(Value::Bool(true)),
         "agent_resolve_all_approvals" => Ok(Value::from(1)),
         "agent_cancel_run" => Ok(Value::Bool(true)),
+        "agent_export_diagnostics" => {
+            to_json(casy_next_lib::agent::runner::export_agent_diagnostics(&cfg).map_err(err_str)?)
+        }
 
         // ─── DadaDuck Commands (Headless Sink) ───
         "dadaduck_get_settings" => to_json(dd_queue.get_settings()),

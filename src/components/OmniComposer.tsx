@@ -16,6 +16,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
+import { InlineQuickCaseCreator } from "./InlineQuickCaseCreator";
 import { CustomSelect } from "./ui/Primitives";
 import { api, localTodayYmd } from "../lib/ipc";
 import { isImeComposing } from "../lib/keyboard";
@@ -53,6 +54,7 @@ interface Props {
     initialText?: string;
     mode?: "single" | "extract";
   }) => void;
+  onMatterCreated?: (matter: Matter) => void;
 }
 
 const INTENT_META: Array<{
@@ -83,6 +85,7 @@ export const OmniComposer: React.FC<Props> = ({
   onOpenAiDrawerWithQuery,
   onOpenMatter,
   onOpenTaskCreate,
+  onMatterCreated,
 }) => {
   const [innerText, setInnerText] = useState("");
   const text = externalText !== undefined ? externalText : innerText;
@@ -103,6 +106,17 @@ export const OmniComposer: React.FC<Props> = ({
   const [submitting, setSubmitting] = useState(false);
   const [quickAnswer, setQuickAnswer] = useState<QuickQueryAnswer | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [localCreatedMatters, setLocalCreatedMatters] = useState<Matter[]>([]);
+  const [showQuickCase, setShowQuickCase] = useState(false);
+
+  const allMatters = useMemo(() => {
+    const map = new Map<string, Matter>();
+    for (const m of localCreatedMatters) map.set(m.matterCode, m);
+    for (const m of matters) {
+      if (!map.has(m.matterCode)) map.set(m.matterCode, m);
+    }
+    return Array.from(map.values());
+  }, [localCreatedMatters, matters]);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const previewTextRef = useRef<string | null>(null);
@@ -296,7 +310,7 @@ export const OmniComposer: React.FC<Props> = ({
       }
 
       const siblingCodes =
-        intentToUse === "schedule_node" && includeSiblings
+        (intentToUse === "schedule_node" || intentToUse === "process_event") && includeSiblings
           ? siblings.map((s) => s.matterCode)
           : [];
 
@@ -575,17 +589,32 @@ export const OmniComposer: React.FC<Props> = ({
                       compact
                       width={170}
                       value={effectiveMatter}
-                      onChange={setMatterOverride}
+                      onChange={(val) => {
+                        if (val === "__CREATE_NEW_MATTER__") {
+                          setShowQuickCase(true);
+                          return;
+                        }
+                        setMatterOverride(val);
+                      }}
                       placeholder="选择案件建入排期…"
                       options={[
                         { value: "", label: "选择案件建入排期…" },
-                        ...matters.map((m) => ({
+                        { value: "__CREATE_NEW_MATTER__", label: "＋ 自动新建案件…" },
+                        ...allMatters.map((m) => ({
                           value: m.matterCode,
                           label: m.matterCode,
                           sublabel: m.clientGroup,
                         })),
                       ]}
                     />
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ fontSize: 11, padding: "2px 6px", color: "var(--c-primary)", fontWeight: 600 }}
+                      onClick={() => setShowQuickCase((v) => !v)}
+                    >
+                      <FolderPlus size={11} /> 新建案件
+                    </button>
                     <button
                       type="button"
                       className="btn-primary"
@@ -700,16 +729,31 @@ export const OmniComposer: React.FC<Props> = ({
                   compact
                   width={165}
                   value={effectiveMatter}
-                  onChange={setMatterOverride}
+                  onChange={(val) => {
+                    if (val === "__CREATE_NEW_MATTER__") {
+                      setShowQuickCase(true);
+                      return;
+                    }
+                    setMatterOverride(val);
+                  }}
                   options={[
                     { value: "", label: "不关联案件（通用）" },
-                    ...matters.map((m) => ({
+                    { value: "__CREATE_NEW_MATTER__", label: "＋ 自动新建案件…" },
+                    ...allMatters.map((m) => ({
                       value: m.matterCode,
                       label: m.matterCode,
                       sublabel: m.clientGroup,
                     })),
                   ]}
                 />
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ fontSize: 11, padding: "2px 6px", color: "var(--c-primary)", fontWeight: 600 }}
+                  onClick={() => setShowQuickCase((v) => !v)}
+                >
+                  <FolderPlus size={11} /> {showQuickCase ? "收起建案" : "＋ 建案"}
+                </button>
 
                 {(effectiveDueDate || effectiveIntent === "schedule_node") && (
                   <input
@@ -726,16 +770,23 @@ export const OmniComposer: React.FC<Props> = ({
                   </span>
                 )}
 
-                {effectiveIntent === "schedule_node" && siblings.length > 0 && (
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer", color: "var(--c-primary)" }}>
-                    <input
-                      type="checkbox"
-                      checked={includeSiblings}
-                      onChange={(e) => setIncludeSiblings(e.target.checked)}
-                    />
-                    <Layers size={11} /> 同步 {siblings.length} 个姊妹案
-                  </label>
-                )}
+                {(effectiveIntent === "schedule_node" ||
+                  effectiveIntent === "process_event" ||
+                  effectiveIntent === "deadline_calc") &&
+                  siblings.length > 0 && (
+                    <button
+                      type="button"
+                      className={includeSiblings ? "pill-btn is-active" : "pill-btn"}
+                      style={{ fontSize: 11, padding: "2px 8px" }}
+                      onClick={() => setIncludeSiblings((v) => !v)}
+                      title={`同时写入关联并行案：${siblings.map((s) => s.matterCode).join(" / ")}`}
+                    >
+                      <Layers size={11} />
+                      {includeSiblings
+                        ? `已并选 ${siblings.map((s) => s.matterCode).join(" / ")}`
+                        : `+ 并选 ${siblings.map((s) => s.matterCode).join("/")}`}
+                    </button>
+                  )}
               </div>
             )}
 
@@ -745,6 +796,23 @@ export const OmniComposer: React.FC<Props> = ({
           </div>
         )}
       </div>
+
+      {showQuickCase && (
+        <div style={{ marginTop: 6 }}>
+          <InlineQuickCaseCreator
+            compact
+            seedText={text}
+            defaultCreateStarterNodes={false}
+            onCancel={() => setShowQuickCase(false)}
+            onCreated={(res) => {
+              setLocalCreatedMatters((prev) => [res.matter, ...prev]);
+              setMatterOverride(res.matter.matterCode);
+              setShowQuickCase(false);
+              onMatterCreated?.(res.matter);
+            }}
+          />
+        </div>
+      )}
 
       {quickAnswer && (
         <div

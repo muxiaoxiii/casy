@@ -285,8 +285,26 @@ export const Sidebar: React.FC<Props> = ({
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", fontSize: 10.5, color: "var(--c-text-secondary)" }}>
               {[
                 { label: "DB", ok: Boolean(health?.sqliteOk), hint: "本地数据库" },
-                { label: "Maiia", ok: Boolean(health?.maiiaOk), hint: "Maiia 邮件侧车" },
-                { label: "Myna", ok: Boolean(health?.mynaOk), hint: "Myna 兼容桥" },
+                {
+                  label: "Maiia",
+                  ok: Boolean(health?.maiiaOk),
+                  hint:
+                    health?.maiiaRoute === "remote"
+                      ? "Maiia 邮件侧车（外网 HTTPS 直连）"
+                      : health?.maiiaRoute === "local"
+                      ? "Maiia 邮件侧车（本机/内网直连）"
+                      : "Maiia 邮件侧车",
+                },
+                {
+                  label: "Myna",
+                  ok: Boolean(health?.mynaOk),
+                  hint:
+                    health?.mynaRoute === "remote"
+                      ? "Myna 兼容桥（外网 HTTPS 直连）"
+                      : health?.mynaRoute === "local"
+                      ? "Myna 兼容桥（本机/内网直连）"
+                      : "Myna 兼容桥",
+                },
                 {
                   label: "AI",
                   ok: Boolean(health?.mimoConfigured),

@@ -1,7 +1,10 @@
 use crate::agent::sessions::{self, AgentSessionMeta, LoadedSession};
 use crate::agent::AgentManager;
 use crate::bridges::{self, EcosystemHealth};
-use crate::config::{self, AiConfigStatus, AiTestResult, AppConfig, PublicConfigStatus, SaveAiConfigInput};
+use crate::config::{
+    self, AiConfigStatus, AiTestResult, AppConfig, FederationConfigStatus, FederationLoginInput,
+    FederationTestResult, PublicConfigStatus, SaveAiConfigInput, SaveFederationConfigInput,
+};
 use crate::db;
 use crate::deadlines::{self, CalendarDayMark, DeadlineResult, StatutoryRuleMeta};
 use crate::dossier::{
@@ -117,6 +120,75 @@ pub async fn ai_test_connection(
 ) -> Result<AiTestResult, String> {
     let cfg = state.config_snapshot();
     Ok(config::test_ai_connection(&cfg, input).await)
+}
+
+#[tauri::command]
+pub fn federation_get_status(state: State<'_, AppState>) -> FederationConfigStatus {
+    let cfg = state.config_snapshot();
+    config::get_federation_config_status(&cfg)
+}
+
+#[tauri::command]
+pub fn federation_save_config(
+    state: State<'_, AppState>,
+    input: SaveFederationConfigInput,
+) -> Result<FederationConfigStatus, String> {
+    let cfg = state.config_snapshot();
+    let saved = config::save_federation_config(&cfg, input).map_err(err_str)?;
+    let _ = state.reload_config();
+    Ok(saved)
+}
+
+#[tauri::command]
+pub async fn federation_test_connection(
+    state: State<'_, AppState>,
+    input: Option<SaveFederationConfigInput>,
+) -> Result<FederationTestResult, String> {
+    let mut cfg = state.config_snapshot();
+    if let Some(ov) = input {
+        if !ov.mode.trim().is_empty() {
+            cfg.federation_mode = config::normalize_federation_mode(&ov.mode);
+        }
+        if !ov.local_maiia_url.trim().is_empty() {
+            cfg.local_maiia_url = ov.local_maiia_url.trim().trim_end_matches('/').to_string();
+        }
+        if !ov.local_myna_url.trim().is_empty() {
+            cfg.local_myna_url = ov.local_myna_url.trim().trim_end_matches('/').to_string();
+        }
+        if !ov.external_port.trim().is_empty() {
+            cfg.external_port = config::normalize_external_port(&ov.external_port);
+        }
+        if !ov.remote_maiia_url.trim().is_empty() {
+            cfg.remote_maiia_url = ov.remote_maiia_url.trim().trim_end_matches('/').to_string();
+        }
+        if !ov.remote_myna_url.trim().is_empty() {
+            cfg.remote_myna_url = ov.remote_myna_url.trim().trim_end_matches('/').to_string();
+        }
+        if !ov.tenant.trim().is_empty() {
+            cfg.maiia_tenant = ov.tenant.trim().to_string();
+        }
+        if ov.clear_auth_token.unwrap_or(false) {
+            cfg.federation_token.clear();
+            cfg.myna_api_token.clear();
+        } else if let Some(tok) = ov.auth_token.as_ref().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            cfg.federation_token = tok.to_string();
+            cfg.myna_api_token = tok.to_string();
+        }
+    }
+    Ok(bridges::test_federation_connection(&cfg).await)
+}
+
+#[tauri::command]
+pub async fn federation_login(
+    state: State<'_, AppState>,
+    input: FederationLoginInput,
+) -> Result<FederationConfigStatus, String> {
+    let cfg = state.config_snapshot();
+    let saved = bridges::federation_login_and_save(&cfg, input)
+        .await
+        .map_err(err_str)?;
+    let _ = state.reload_config();
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -1555,6 +1627,12 @@ pub async fn agent_cancel_run(
     session_id: String,
 ) -> Result<bool, String> {
     Ok(state.agent.cancel_run(&session_id).await)
+}
+
+#[tauri::command]
+pub fn agent_export_diagnostics(state: State<'_, AppState>) -> Result<ExportResult, String> {
+    let cfg = state.config_snapshot();
+    crate::agent::runner::export_agent_diagnostics(&cfg).map_err(err_str)
 }
 
 #[tauri::command]

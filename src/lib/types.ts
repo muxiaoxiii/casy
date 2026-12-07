@@ -180,10 +180,59 @@ export interface SandboxSeedResult {
   inboxSamplePath: string;
 }
 
+export interface FederationConfigStatus {
+  mode: "auto" | "local" | "remote" | string;
+  localMaiiaUrl: string;
+  localMynaUrl: string;
+  externalPort: string;
+  remoteMaiiaUrl: string;
+  remoteMynaUrl: string;
+  tenant: string;
+  hasAuthToken: boolean;
+  authTokenMasked: string;
+  tokenSource: "local_ui" | "env" | "myna" | "maiia_gate" | "none" | string;
+  configPath: string;
+  sandboxMode: boolean;
+}
+
+export interface SaveFederationConfigInput {
+  mode: string;
+  localMaiiaUrl: string;
+  localMynaUrl: string;
+  externalPort: string;
+  remoteMaiiaUrl: string;
+  remoteMynaUrl: string;
+  tenant: string;
+  authToken?: string;
+  clearAuthToken?: boolean;
+}
+
+export interface FederationLoginInput {
+  tenantId: string;
+  passcode: string;
+}
+
+export interface FederationServiceProbe {
+  ok: boolean;
+  route: string;
+  resolvedUrl: string;
+  latencyMs: number;
+  statusCode: number;
+  principal: string;
+  error?: string | null;
+}
+
+export interface FederationTestResult {
+  maiia: FederationServiceProbe;
+  myna: FederationServiceProbe;
+}
+
 export interface EcosystemHealth {
   sqliteOk: boolean;
   maiiaOk: boolean;
   mynaOk: boolean;
+  maiiaRoute?: string;
+  mynaRoute?: string;
   mimoConfigured: boolean;
   feishuConfigured?: boolean;
 }
@@ -1767,6 +1816,7 @@ export interface WebDavSyncManifest {
   dossierCount: number;
   pepinSha256: string;
   workbenchSha256: string;
+  sessionsCount?: number;
   cloudRoots: CloudRootManifestEntry[];
 }
 

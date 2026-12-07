@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   FileText,
+  FolderPlus,
   Layers,
   RefreshCw,
   Scale,
@@ -21,6 +22,7 @@ import type {
   RecommendationRequest,
   RecommendedNodeItem,
 } from "../lib/types";
+import { InlineQuickCaseCreator } from "./InlineQuickCaseCreator";
 import { CustomSelect } from "./ui/Primitives";
 
 interface EditableRow extends RecommendedNodeItem {
@@ -36,6 +38,7 @@ interface NodeRecommendationPanelProps {
   compact?: boolean;
   title?: string;
   onAdopted?: (res: AdoptRecommendationResult) => void;
+  onMatterCreated?: (matter: Matter) => void;
   onClose?: () => void;
 }
 
@@ -45,6 +48,7 @@ export const NodeRecommendationPanel: React.FC<NodeRecommendationPanelProps> = (
   compact = false,
   title,
   onAdopted,
+  onMatterCreated,
   onClose,
 }) => {
   const [bundle, setBundle] = useState<RecommendationBundle | null>(null);
@@ -66,6 +70,17 @@ export const NodeRecommendationPanel: React.FC<NodeRecommendationPanelProps> = (
   const [stagePatch, setStagePatch] = useState("");
   const [showSnippet, setShowSnippet] = useState(false);
   const [adoptedBanner, setAdoptedBanner] = useState("");
+  const [localCreatedMatters, setLocalCreatedMatters] = useState<Matter[]>([]);
+  const [showQuickCreate, setShowQuickCreate] = useState(false);
+
+  const allMatters = useMemo(() => {
+    const map = new Map<string, Matter>();
+    for (const m of localCreatedMatters) map.set(m.matterCode, m);
+    for (const m of matters) {
+      if (!map.has(m.matterCode)) map.set(m.matterCode, m);
+    }
+    return Array.from(map.values());
+  }, [localCreatedMatters, matters]);
 
   const targetSig = `${request.mode}|${request.dossierEntryId ?? ""}|${request.filePath ?? ""}|${request.matterCode ?? ""}|${request.rawTitle ?? ""}`;
 
@@ -77,6 +92,7 @@ export const NodeRecommendationPanel: React.FC<NodeRecommendationPanelProps> = (
     setPartyScopeOverride(request.partyScope ?? "");
     setAdoptedBanner("");
     setStagePatch("");
+    setShowQuickCreate(false);
   }, [targetSig]);
 
   const effectiveRequest: RecommendationRequest = useMemo(
@@ -107,8 +123,11 @@ export const NodeRecommendationPanel: React.FC<NodeRecommendationPanelProps> = (
     );
     if (!matterCodeOverride && b.matchedMatterCode) {
       setMatterCodeOverride(b.matchedMatterCode);
+      setShowQuickCreate(false);
+    } else if (!matterCodeOverride && !request.matterCode && !b.matchedMatterCode) {
+      setShowQuickCreate(true);
     }
-  }, [matterCodeOverride]);
+  }, [matterCodeOverride, request.matterCode]);
 
   const runRecommend = useCallback(async () => {
     setLoading(true);
@@ -311,19 +330,41 @@ export const NodeRecommendationPanel: React.FC<NodeRecommendationPanelProps> = (
       )}
 
       {/* Primary Target + Playbook Selector */}
-      <div style={{ display: "grid", gridTemplateColumns: compact ? "1fr" : "220px 1fr", gap: 8 }}>
+      <div style={{ display: "grid", gridTemplateColumns: compact ? "1fr" : "240px 1fr", gap: 8 }}>
         <div>
-          <div style={{ fontSize: 11, color: "var(--c-text-secondary)", marginBottom: 3 }}>
-            归属主案件 {bundle?.matchedMatterCode ? "（已自动匹配）" : "（请指定）"}
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, marginBottom: 3 }}>
+            <span style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>
+              归属主案件 {bundle?.matchedMatterCode ? "（已自动匹配）" : "（请指定或新建）"}
+            </span>
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{
+                fontSize: 11,
+                padding: "1px 6px",
+                color: "var(--c-primary)",
+                fontWeight: 600,
+              }}
+              onClick={() => setShowQuickCreate((v) => !v)}
+            >
+              <FolderPlus size={11} /> {showQuickCreate ? "收起建案" : "＋ 新建案件"}
+            </button>
           </div>
           <CustomSelect
             compact
             width="100%"
             value={activeMatter}
-            onChange={(val) => setMatterCodeOverride(val)}
+            onChange={(val) => {
+              if (val === "__CREATE_NEW_MATTER__") {
+                setShowQuickCreate(true);
+                return;
+              }
+              setMatterCodeOverride(val);
+            }}
             options={[
               { value: "", label: "未匹配到案件 — 请手动选择" },
-              ...matters.map((m) => ({
+              { value: "__CREATE_NEW_MATTER__", label: "＋ 自动新建归属案件（未建档或匹配有误）" },
+              ...allMatters.map((m) => ({
                 value: m.matterCode,
                 label: `${m.matterCode} · ${m.title.slice(0, 18)}`,
               })),
@@ -348,6 +389,28 @@ export const NodeRecommendationPanel: React.FC<NodeRecommendationPanelProps> = (
           />
         </div>
       </div>
+
+      {showQuickCreate && (
+        <InlineQuickCaseCreator
+          compact
+          seedText={request.rawTitle || bundle?.aiSummary || undefined}
+          seedFilePaths={request.filePath ? [request.filePath] : undefined}
+          defaultCreateStarterNodes={false}
+          onCancel={() => setShowQuickCreate(false)}
+          onCreated={(res) => {
+            setLocalCreatedMatters((prev) => [res.matter, ...prev]);
+            setMatterCodeOverride(res.matter.matterCode);
+            setShowQuickCreate(false);
+            setError("");
+            if (request.dossierEntryId) {
+              void api
+                .dossierUpdate(request.dossierEntryId, { matterCode: res.matter.matterCode })
+                .catch(() => {});
+            }
+            onMatterCreated?.(res.matter);
+          }}
+        />
+      )}
 
       {/* Statutory Calculation Controls: Anchor Date / Service Mode / Party Scope */}
       {bundle && (

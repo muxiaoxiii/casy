@@ -15,6 +15,7 @@ import {
   FlaskConical,
   FolderCog,
   FolderOpen,
+  Globe,
   KeyRound,
   Lock,
   Mail,
@@ -64,6 +65,8 @@ import {
   type AiTestResult,
   type DeadlineResult,
   type DossierRoot,
+  type FederationConfigStatus,
+  type FederationTestResult,
   type FeishuConfigStatus,
   type LegalPlaybook,
   type Matter,
@@ -171,6 +174,7 @@ export type SettingsTab =
   | "appearance"
   | "ai"
   | "sandbox"
+  | "federation"
   | "feishu"
   | "webdav"
   | "pocket"
@@ -245,6 +249,23 @@ export const SettingsModal: React.FC<Props> = ({
   const [wdError, setWdError] = useState<string | null>(null);
   const [wdTestRes, setWdTestRes] = useState<WebDavTestResult | null>(null);
   const [wdSyncMsg, setWdSyncMsg] = useState<string | null>(null);
+
+  // Federation (Maiia / Myna local + external :44 / 302)
+  const [fedStatus, setFedStatus] = useState<FederationConfigStatus | null>(null);
+  const [fedMode, setFedMode] = useState("auto");
+  const [fedLocalMaiia, setFedLocalMaiia] = useState("http://127.0.0.1:8788");
+  const [fedLocalMyna, setFedLocalMyna] = useState("http://127.0.0.1:18600");
+  const [fedExtPort, setFedExtPort] = useState("44");
+  const [fedRemoteMaiia, setFedRemoteMaiia] = useState("https://maiia4.muxiaoxi.top:44");
+  const [fedRemoteMyna, setFedRemoteMyna] = useState("https://myna4.muxiaoxi.top:44");
+  const [fedTenant, setFedTenant] = useState("jade");
+  const [fedToken, setFedToken] = useState("");
+  const [fedShowToken, setFedShowToken] = useState(false);
+  const [fedClearToken, setFedClearToken] = useState(false);
+  const [fedLoginPasscode, setFedLoginPasscode] = useState("");
+  const [fedBusy, setFedBusy] = useState<"save" | "test" | "login" | null>(null);
+  const [fedError, setFedError] = useState<string | null>(null);
+  const [fedTestRes, setFedTestRes] = useState<FederationTestResult | null>(null);
 
   // Pocket 3-formula rules
   const [rules, setRules] = useState<PocketRuleConfig | null>(null);
@@ -371,6 +392,25 @@ export const SettingsModal: React.FC<Props> = ({
     setWdError(null);
     setWdTestRes(null);
     setWdSyncMsg(null);
+    setFedError(null);
+    setFedTestRes(null);
+    setFedShowToken(false);
+    setFedLoginPasscode("");
+    api
+      .federationGetStatus()
+      .then((st) => {
+        setFedStatus(st);
+        setFedMode(st.mode || "auto");
+        setFedLocalMaiia(st.localMaiiaUrl || "http://127.0.0.1:8788");
+        setFedLocalMyna(st.localMynaUrl || "http://127.0.0.1:18600");
+        setFedExtPort(st.externalPort ?? "44");
+        setFedRemoteMaiia(st.remoteMaiiaUrl || "https://maiia4.muxiaoxi.top:44");
+        setFedRemoteMyna(st.remoteMynaUrl || "https://myna4.muxiaoxi.top:44");
+        setFedTenant(st.tenant || "jade");
+        setFedToken("");
+        setFedClearToken(false);
+      })
+      .catch(() => {});
     api
       .webdavGetStatus()
       .then((st) => {
@@ -626,6 +666,85 @@ export const SettingsModal: React.FC<Props> = ({
     }
   };
 
+  const buildFedSaveInput = () => ({
+    mode: fedMode,
+    localMaiiaUrl: fedLocalMaiia.trim(),
+    localMynaUrl: fedLocalMyna.trim(),
+    externalPort: fedExtPort.trim(),
+    remoteMaiiaUrl: fedRemoteMaiia.trim(),
+    remoteMynaUrl: fedRemoteMyna.trim(),
+    tenant: fedTenant.trim() || "jade",
+    authToken: fedToken.trim() ? fedToken.trim() : undefined,
+    clearAuthToken: fedClearToken || undefined,
+  });
+
+  const handleApplyExternalPort = () => {
+    const digits = fedExtPort.trim().replace(/[^\d]/g, "");
+    const suffix = !digits || digits === "443" ? "" : `:${digits}`;
+    setFedExtPort(digits);
+    setFedRemoteMaiia(`https://maiia4.muxiaoxi.top${suffix}`);
+    setFedRemoteMyna(`https://myna4.muxiaoxi.top${suffix}`);
+  };
+
+  const handleSaveFederation = async () => {
+    setFedError(null);
+    setFedBusy("save");
+    try {
+      const updated = await api.federationSaveConfig(buildFedSaveInput());
+      setFedStatus(updated);
+      setFedToken("");
+      setFedClearToken(false);
+      onRefreshWorkbench?.();
+      onTriggerSeal("联邦服务与外网配置已保存", `${updated.mode} · ${updated.remoteMaiiaUrl}`, "gold");
+    } catch (e) {
+      setFedError(String(e));
+    } finally {
+      setFedBusy(null);
+    }
+  };
+
+  const handleTestFederation = async () => {
+    setFedError(null);
+    setFedTestRes(null);
+    setFedBusy("test");
+    try {
+      const res = await api.federationTestConnection(buildFedSaveInput());
+      setFedTestRes(res);
+    } catch (e) {
+      setFedError(String(e));
+    } finally {
+      setFedBusy(null);
+    }
+  };
+
+  const handleFederationLogin = async () => {
+    if (!fedLoginPasscode.trim()) {
+      setFedError("请输入统一工作区访问密码");
+      return;
+    }
+    setFedError(null);
+    setFedBusy("login");
+    try {
+      await api.federationSaveConfig(buildFedSaveInput());
+      const updated = await api.federationLogin({
+        tenantId: fedTenant.trim() || "jade",
+        passcode: fedLoginPasscode,
+      });
+      setFedStatus(updated);
+      setFedLoginPasscode("");
+      setFedToken("");
+      setFedClearToken(false);
+      const probe = await api.federationTestConnection().catch(() => null);
+      if (probe) setFedTestRes(probe);
+      onRefreshWorkbench?.();
+      onTriggerSeal("统一登录成功，已写入 30 天凭证", `账号 ${updated.tenant} · Maiia × Myna 互通`, "gold");
+    } catch (e) {
+      setFedError(String(e));
+    } finally {
+      setFedBusy(null);
+    }
+  };
+
   const buildWebDavSaveInput = () => ({
     endpoint: wdEndpoint.trim(),
     username: wdUsername.trim(),
@@ -778,6 +897,7 @@ export const SettingsModal: React.FC<Props> = ({
                 { id: "appearance", label: "外观皮肤与声效", icon: Palette },
                 { id: "ai", label: "AI 模型与接口", icon: Sparkles },
                 { id: "sandbox", label: "数据与沙盒", icon: FlaskConical },
+                { id: "federation", label: "联邦服务与外网", icon: Globe },
                 { id: "feishu", label: "飞书多维表同步", icon: Cloud },
                 { id: "webdav", label: "WebDAV 与网盘同步", icon: UploadCloud },
                 { id: "pocket", label: "大口袋归档公式", icon: FolderCog },
@@ -1323,6 +1443,252 @@ export const SettingsModal: React.FC<Props> = ({
               </div>
             )}
 
+            {/* Federation Routing & Unified Auth (Maiia / Myna Local + :44 / 302) */}
+            {tab === "federation" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                <div>
+                  <h3 style={{ margin: 0, fontSize: 15 }}>联邦服务与外网直连（Maiia × Myna）</h3>
+                  <div style={{ fontSize: 12, color: "var(--c-text-secondary)", marginTop: 2 }}>
+                    支持内网优先自动切换外网 HTTPS（自动处理 VPS Caddy 302 跳转并保持 POST 与统一鉴权头）。Pepin 已由 Casy 内核直连本地 SQLite，无需开启 Pepin Web 端口。
+                  </div>
+                </div>
+
+                <div className="ui-panel-subtle" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 11 }}>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 140px auto", gap: 10, alignItems: "end" }}>
+                    <div>
+                      <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)", marginBottom: 4 }}>
+                        连接路由模式
+                      </div>
+                      <CustomSelect
+                        width="100%"
+                        value={fedMode}
+                        onChange={setFedMode}
+                        options={[
+                          { value: "auto", label: "智能自动（先内网 900ms 探测，外出自动切外网 HTTPS）" },
+                          { value: "local", label: "仅本机 / 局域网直连" },
+                          { value: "remote", label: "强制外网 HTTPS（外出办公测试用）" },
+                        ]}
+                      />
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)", marginBottom: 4 }}>
+                        外网直连端口
+                      </div>
+                      <input
+                        className="input-token font-mono-code"
+                        placeholder="44"
+                        value={fedExtPort}
+                        onChange={(e) => setFedExtPort(e.target.value)}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      style={{ fontSize: 12, whiteSpace: "nowrap" }}
+                      onClick={handleApplyExternalPort}
+                      title="按当前端口号生成 *4.muxiaoxi.top:<端口> 直连地址"
+                    >
+                      套用 *4.muxiaoxi.top:{fedExtPort.trim() || "443"}
+                    </button>
+                  </div>
+
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                    <div>
+                      <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)", marginBottom: 4 }}>
+                        内网 Maiia 地址
+                      </div>
+                      <input
+                        className="input-token font-mono-code"
+                        value={fedLocalMaiia}
+                        onChange={(e) => setFedLocalMaiia(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)", marginBottom: 4 }}>
+                        内网 Myna 地址
+                      </div>
+                      <input
+                        className="input-token font-mono-code"
+                        value={fedLocalMyna}
+                        onChange={(e) => setFedLocalMyna(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)", marginBottom: 4 }}>
+                        外网 Maiia 地址（直连 :44 或无后缀 302 入口均可）
+                      </div>
+                      <input
+                        className="input-token font-mono-code"
+                        value={fedRemoteMaiia}
+                        onChange={(e) => setFedRemoteMaiia(e.target.value)}
+                      />
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)", marginBottom: 4 }}>
+                        外网 Myna 地址（直连 :44 或无后缀 302 入口均可）
+                      </div>
+                      <input
+                        className="input-token font-mono-code"
+                        value={fedRemoteMyna}
+                        onChange={(e) => setFedRemoteMyna(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="ui-panel-subtle" style={{ padding: 14, display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <strong style={{ fontSize: 13 }}>方式 A：统一工作区账号一键登录（外网设备推荐）</strong>
+                    <span className="dl-chip font-mono-code" style={{ fontSize: 10.5 }}>
+                      凭证来源：{fedStatus?.tokenSource || "none"} {fedStatus?.hasAuthToken ? `(${fedStatus.authTokenMasked})` : "(未配置)"}
+                    </span>
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "150px 1fr auto", gap: 8, alignItems: "end" }}>
+                    <div>
+                      <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)", marginBottom: 4 }}>工作区账号</div>
+                      <CustomSelect
+                        width="100%"
+                        value={fedTenant}
+                        onChange={setFedTenant}
+                        options={[
+                          { value: "jade", label: "jade（主工作区）" },
+                          { value: "morrie", label: "morrie" },
+                        ]}
+                      />
+                    </div>
+                    <div>
+                      <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)", marginBottom: 4 }}>统一访问密码</div>
+                      <input
+                        type="password"
+                        className="input-token"
+                        placeholder="输入 Maiia / Myna 统一密码获取 30 天凭证"
+                        value={fedLoginPasscode}
+                        onChange={(e) => setFedLoginPasscode(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (isImeComposing(e)) return;
+                          if (e.key === "Enter" && fedLoginPasscode.trim()) {
+                            e.preventDefault();
+                            void handleFederationLogin();
+                          }
+                        }}
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      disabled={fedBusy !== null}
+                      onClick={() => void handleFederationLogin()}
+                    >
+                      <Lock size={13} /> {fedBusy === "login" ? "登录中..." : "登录并保存凭证"}
+                    </button>
+                  </div>
+
+                  <div style={{ borderTop: "1px solid var(--c-border-light)", paddingTop: 10 }}>
+                    <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)", marginBottom: 4 }}>
+                      方式 B：手动填写统一 API Token（留空则在本机自动读取 Myna / Maiia 密钥或保留当前凭证）
+                    </div>
+                    <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                      <input
+                        type={fedShowToken ? "text" : "password"}
+                        className="input-token font-mono-code"
+                        style={{ flex: 1 }}
+                        placeholder={fedStatus?.hasAuthToken ? `当前已就绪 (${fedStatus.authTokenMasked})` : "粘贴统一 Bearer / Casy Token"}
+                        value={fedToken}
+                        onChange={(e) => {
+                          setFedToken(e.target.value);
+                          setFedClearToken(false);
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ padding: "5px 8px" }}
+                        onClick={() => setFedShowToken((v) => !v)}
+                        title={fedShowToken ? "隐藏凭证" : "预览凭证"}
+                      >
+                        {fedShowToken ? <EyeOff size={13} /> : <Eye size={13} />}
+                      </button>
+                      {fedStatus?.hasAuthToken && (
+                        <button
+                          type="button"
+                          className="btn-ghost"
+                          style={{ fontSize: 11.5, color: "var(--c-danger)" }}
+                          onClick={() => {
+                            setFedToken("");
+                            setFedClearToken(true);
+                          }}
+                        >
+                          清除已存
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {fedError && (
+                  <div
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: 8,
+                      background: "var(--c-danger-light)",
+                      color: "var(--c-danger)",
+                      fontSize: 12,
+                    }}
+                  >
+                    {fedError}
+                  </div>
+                )}
+
+                {fedTestRes && (
+                  <div className="ui-panel-subtle" style={{ padding: 12, display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, fontSize: 12 }}>
+                    {[
+                      { name: "Maiia 邮件侧车", probe: fedTestRes.maiia },
+                      { name: "Myna 文档引擎", probe: fedTestRes.myna },
+                    ].map(({ name, probe }) => (
+                      <div key={name} style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
+                          <span style={{ width: 7, height: 7, borderRadius: "50%", background: probe.ok ? "var(--c-success)" : "var(--c-danger)" }} />
+                          <span>{name}</span>
+                          <span className="dl-chip" style={{ fontSize: 10 }}>
+                            {probe.route === "remote" ? "外网 HTTPS" : probe.route === "local" ? "内网直连" : "离线"}
+                          </span>
+                          <span className="font-mono-code" style={{ fontSize: 10.5, color: "var(--c-text-secondary)" }}>
+                            {probe.latencyMs}ms
+                          </span>
+                        </div>
+                        <div className="font-mono-code" style={{ fontSize: 11, color: "var(--c-text-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {probe.resolvedUrl || "—"} {probe.principal ? `(${probe.principal})` : ""}
+                        </div>
+                        {probe.error && (
+                          <div style={{ fontSize: 11, color: "var(--c-danger)" }}>{probe.error}</div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={fedBusy !== null}
+                    onClick={() => void handleTestFederation()}
+                  >
+                    <RefreshCw size={13} className={fedBusy === "test" ? "spin-slow" : ""} />{" "}
+                    {fedBusy === "test" ? "探测中..." : "测试双端连接"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={fedBusy !== null}
+                    onClick={() => void handleSaveFederation()}
+                  >
+                    <Check size={13} /> {fedBusy === "save" ? "保存中..." : "保存配置"}
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* Feishu Bidirectional Sync Local Config */}
             {tab === "feishu" && (
               <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -1540,6 +1906,7 @@ export const SettingsModal: React.FC<Props> = ({
                 {/* Preset Servers */}
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   {[
+                    { label: "家宽直连 (whale:44)", endpoint: "https://whale.muxiaoxi.top:44", dir: "CasySync" },
                     { label: "坚果云 Nutstore", endpoint: "https://dav.jianguoyun.com/dav/", dir: "CasySync" },
                     { label: "Nextcloud / OwnCloud", endpoint: "https://cloud.example.com/remote.php/dav/files/username/", dir: "CasySync" },
                     { label: "群晖 Synology / OpenList", endpoint: "http://nas.local:5005/", dir: "CasySync" },
@@ -1602,7 +1969,7 @@ export const SettingsModal: React.FC<Props> = ({
                       <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)", marginBottom: 4 }}>WebDAV 服务器地址 (URL)</div>
                       <input
                         className="input-token font-mono-code"
-                        placeholder="https://dav.jianguoyun.com/dav/"
+                        placeholder="https://whale.muxiaoxi.top:44"
                         value={wdEndpoint}
                         onChange={(e) => setWdEndpoint(e.target.value)}
                       />

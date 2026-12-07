@@ -207,32 +207,80 @@ export function buildMatterWbsTree(nodes: NodeItem[]): {
 }
 
 /**
- * Finds parallel / sibling cases for quick switching and batch deadline entry
- * (e.g., same-patent civil / invalidation / admin tracks such as C-101 <-> C-102).
+ * Parses matter codes like "M-404", "M404", "404", "C-2026-05" into normalized prefix & trailing number.
+ */
+function parseMatterCodeParts(mc: string): { prefix: string; num: number; digitsLen: number } {
+  const clean = mc.trim();
+  const match = clean.match(/^(.*?)(?:[-_])?(\d+)$/);
+  if (!match) return { prefix: clean, num: NaN, digitsLen: 0 };
+  return {
+    prefix: match[1] ?? "",
+    num: Number(match[2]),
+    digitsLen: match[2].length,
+  };
+}
+
+/**
+ * Strips leading ordinal numbers such as "5号", "6号", "(一)", "#1" to compare parallel matter titles.
+ */
+function normalizeParallelMatterTitleBase(title: string): string {
+  return title
+    .replace(/^(?:第)?\s*\d+\s*号/u, "#")
+    .replace(/[（(][一二三四五六七八九十\d]+[）)]/gu, "#")
+    .replace(/\d+/g, "#")
+    .trim();
+}
+
+/**
+ * Finds parallel / sibling cases for quick switching and shared task creation
+ * (e.g., same-client civil / invalidation / admin tracks such as M-404 <-> M-405, 5号 <-> 6号).
  */
 export function findSiblingMatters(target: Matter | undefined | null, allMatters: Matter[]): Matter[] {
   if (!target) return [];
-  const parseCode = (mc: string) => {
-    const idx = mc.lastIndexOf("-");
-    if (idx < 0) return { prefix: mc, num: NaN };
-    return { prefix: mc.slice(0, idx), num: Number(mc.slice(idx + 1)) };
-  };
-  const base = parseCode(target.matterCode);
+  const base = parseMatterCodeParts(target.matterCode);
+  const baseTitleShape = normalizeParallelMatterTitleBase(target.title || "");
   return allMatters.filter((m) => {
-    if (m.matterCode === target.matterCode) return false;
-    if (m.clientGroup !== target.clientGroup || m.caseType !== target.caseType) return false;
-    const cand = parseCode(m.matterCode);
-    if (base.prefix !== cand.prefix) return false;
-    if (!Number.isNaN(base.num) && !Number.isNaN(cand.num)) {
-      if (Math.abs(base.num - cand.num) <= 20) return true;
-      // Same 4-digit P-6xxx admin litigation batch
-      if (target.caseType === "行政诉讼" && String(base.num).length === String(cand.num).length) {
+    if (m.matterCode === target.matterCode || m.archived) return false;
+    if (!target.clientGroup || m.clientGroup !== target.clientGroup) return false;
+
+    const cand = parseMatterCodeParts(m.matterCode);
+    const samePrefix = base.prefix.toLowerCase() === cand.prefix.toLowerCase();
+    if (samePrefix && !Number.isNaN(base.num) && !Number.isNaN(cand.num)) {
+      if (Math.abs(base.num - cand.num) <= 25) return true;
+      if (target.caseType === "行政诉讼" && m.caseType === target.caseType && base.digitsLen === cand.digitsLen) {
         return true;
       }
-      return false;
     }
+
+    if (m.caseType === target.caseType) {
+      if (baseTitleShape && baseTitleShape === normalizeParallelMatterTitleBase(m.title || "")) {
+        return true;
+      }
+      if (target.parties && m.parties && target.parties.trim() === m.parties.trim()) {
+        return true;
+      }
+    }
+
     return false;
   });
+}
+
+/**
+ * Returns other active matters belonging to the exact same clientGroup (excluding target & optional excludeCodes).
+ */
+export function findSameClientActiveMatters(
+  target: Matter | undefined | null,
+  allMatters: Matter[],
+  excludeCodes?: Set<string>
+): Matter[] {
+  if (!target || !target.clientGroup?.trim()) return [];
+  return allMatters.filter(
+    (m) =>
+      !m.archived &&
+      m.matterCode !== target.matterCode &&
+      m.clientGroup === target.clientGroup &&
+      (!excludeCodes || !excludeCodes.has(m.matterCode))
+  );
 }
 
 export function extractMatterSummaryTags(m: Matter): string[] {

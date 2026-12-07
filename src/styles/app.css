@@ -35,3 +35,14 @@ body,
 ::-webkit-scrollbar-thumb:hover {
   background: var(--c-text-secondary);
 }
+
+html.casy-drag-noselect,
+html.casy-drag-noselect * {
+  -webkit-user-select: none !important;
+  user-select: none !important;
+}
+
+html.casy-drag-grabbing,
+html.casy-drag-grabbing * {
+  cursor: grabbing !important;
+}

@@ -55,6 +55,7 @@ import {
   isWaitingOfficial,
   isWbsL1,
 } from "../lib/nodeSemantics";
+import { groupParallelNodes, type ParallelNodeGroup } from "../lib/parallelNodes";
 import { playCheckChime } from "../lib/sound";
 import { useWheelZoom } from "../lib/useWheelZoom";
 import { useViewMemory } from "../lib/viewMemory";
@@ -227,6 +228,7 @@ export const TodayView: React.FC<Props> = ({
   const todayContainerRef = useRef<HTMLDivElement | null>(null);
 
   const [horizon, setHorizon] = useViewMemory<TodayHorizon>("today.horizon", "today");
+  const [mergeParallel, setMergeParallel] = useViewMemory<boolean>("today.mergeParallel", true);
   useWheelZoom<TodayHorizon>({
     containerRef: todayContainerRef,
     levels: HORIZON_LEVELS,
@@ -1111,6 +1113,127 @@ export const TodayView: React.FC<Props> = ({
     }
   };
 
+  const renderParallelGroupRow = (pg: ParallelNodeGroup) => {
+    if (!pg.isMerged) return renderNodeRow(pg.primary);
+    const n = pg.primary;
+    const sd = formatSmartNodeDate(n);
+    const isPinned = pinnedNodeSet.has(n.nodeCode);
+    const handleCompleteAll = async () => {
+      try {
+        const codes = pg.items.map((x) => x.nodeCode);
+        await api.completeNodes(codes, `${today} 并行案联合办结`);
+        playCheckChime();
+        onMutated();
+        onTriggerSeal(
+          `已完成并行案 ${codes.length} 项任务`,
+          `${pg.matterCodes.join(" / ")} · ${n.title}`,
+          "gold"
+        );
+      } catch (e) {
+        onTriggerSeal("批量完成失败", String(e), "oxblood");
+      }
+    };
+    return (
+      <div
+        key={pg.key}
+        onPointerDown={(ev) => startNodeTop3Drag(ev, n)}
+        style={{
+          padding: "10px 12px",
+          borderRadius: 10,
+          background: "var(--c-bg-page)",
+          border: isPinned ? "1px solid var(--c-primary)" : "1px solid var(--c-border-light)",
+          display: "flex",
+          alignItems: "flex-start",
+          justifyContent: "space-between",
+          gap: 10,
+          cursor: "grab",
+          userSelect: "none",
+          WebkitUserSelect: "none",
+        }}
+        title="已合并同客户并行案同一事项；点击右侧案号徽标可单独查看对应节点"
+      >
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 4 }}>
+            <span
+              style={{
+                fontSize: 11.5,
+                fontWeight: 700,
+                padding: "1px 7px",
+                borderRadius: 99,
+                background: "color-mix(in srgb, var(--c-primary) 13%, transparent)",
+                color: "var(--c-primary)",
+              }}
+            >
+              {pg.mergedCaseLabel}
+            </span>
+            {pg.items.map((it) => (
+              <button
+                key={it.nodeCode}
+                type="button"
+                className="font-mono-code"
+                style={{
+                  fontSize: 10,
+                  fontWeight: 700,
+                  padding: "1px 6px",
+                  borderRadius: 5,
+                  border: "1px solid var(--c-border)",
+                  background: "var(--c-bg-card)",
+                  color: "var(--c-primary)",
+                  cursor: "pointer",
+                }}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  onInspectNode(it.nodeCode);
+                }}
+                title={`点击单独查看 ${it.matterCode} · ${it.nodeCode}`}
+              >
+                {it.matterCode}
+              </button>
+            ))}
+            <NodeNatureBadge node={n} />
+            <DeadlineChip
+              daysRemaining={n.daysRemaining}
+              status={n.status}
+              needsReview={n.needsReview}
+              dateCertainty={n.dateCertainty}
+              dueDate={n.dueDate}
+              windowLabel={n.windowLabel}
+            />
+            <span className="font-mono-code" style={{ fontSize: 10.5, color: "var(--c-text-secondary)" }}>
+              {sd.primaryLabel}
+            </span>
+          </div>
+          <div
+            style={{ fontSize: 13.5, fontWeight: 700, color: "var(--c-text-heading)", lineHeight: 1.4, cursor: "pointer" }}
+            onClick={() => onInspectNode(n.nodeCode)}
+          >
+            {n.title}
+          </div>
+          {n.nextAction && (
+            <div style={{ fontSize: 11.5, color: "var(--c-text-secondary)", marginTop: 2, lineHeight: 1.4 }}>
+              下一步：{n.nextAction}
+            </div>
+          )}
+        </div>
+
+        <div
+          style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="btn-secondary"
+            style={{ fontSize: 11.5, padding: "4px 9px" }}
+            onClick={() => void handleCompleteAll()}
+            title={`一并办结 ${pg.matterCodes.join(" / ")} 的该任务`}
+          >
+            <Check size={12} /> 联合完成 ({pg.items.length}案)
+          </button>
+        </div>
+      </div>
+    );
+  };
+
   const renderNodeRow = (n: NodeItem) => {
     const matter = matterByCode.get(n.matterCode);
     const shortCase = matter
@@ -1132,6 +1255,8 @@ export const TodayView: React.FC<Props> = ({
           justifyContent: "space-between",
           gap: 10,
           cursor: "grab",
+          userSelect: "none",
+          WebkitUserSelect: "none",
         }}
         title="可拖拽至上方 Top-3 槽位钉选"
       >
@@ -1656,7 +1781,7 @@ export const TodayView: React.FC<Props> = ({
                         <div
                           key={`pool-node-${n.nodeCode}`}
                           className="cal-pill-event"
-                          style={{ cursor: "grab" }}
+                          style={{ cursor: "grab", userSelect: "none", WebkitUserSelect: "none" }}
                           onPointerDown={(ev) => startNodeTop3Drag(ev, n, () => onInspectNode(n.nodeCode))}
                           title="拖拽至上方 Top-3 槽位钉选 · 点击查看详情"
                         >
@@ -1899,6 +2024,15 @@ export const TodayView: React.FC<Props> = ({
                 <span style={{ fontSize: 11.5, color: "var(--c-text-secondary)" }}>
                   ({visibleStreamNodes.length} 项)
                 </span>
+                <button
+                  type="button"
+                  className={mergeParallel ? "pill-btn is-active" : "pill-btn"}
+                  style={{ fontSize: 10.5, padding: "2px 8px" }}
+                  onClick={() => setMergeParallel((v) => !v)}
+                  title="合并展示同客户并行案的相同任务"
+                >
+                  合并并行案
+                </button>
               </div>
               <div style={{ position: "relative", minWidth: 200 }}>
                 <Search size={13} style={{ position: "absolute", left: 9, top: "50%", transform: "translateY(-50%)", color: "var(--c-text-secondary)" }} />
@@ -1921,7 +2055,9 @@ export const TodayView: React.FC<Props> = ({
                 <div style={{ fontSize: 12, fontWeight: 700, color: "var(--c-danger)" }}>
                   {horizon === "today" ? "今日到期与逾期事项" : "逾期与 3 日内事项"} ({urgent3dGroup.length})
                 </div>
-                {urgent3dGroup.map(renderNodeRow)}
+                {mergeParallel
+                  ? groupParallelNodes(urgent3dGroup, matterByCode).map(renderParallelGroupRow)
+                  : urgent3dGroup.map(renderNodeRow)}
               </div>
             )}
 
@@ -1930,7 +2066,9 @@ export const TodayView: React.FC<Props> = ({
                 <div style={{ fontSize: 12, fontWeight: 700, color: "var(--c-primary)" }}>
                   {horizon === "7d" ? "4–7 日排期事项" : "近期排期事项"} ({near14dGroup.length})
                 </div>
-                {near14dGroup.slice(0, 12).map(renderNodeRow)}
+                {mergeParallel
+                  ? groupParallelNodes(near14dGroup, matterByCode).slice(0, 12).map(renderParallelGroupRow)
+                  : near14dGroup.slice(0, 12).map(renderNodeRow)}
               </div>
             )}
 
@@ -1939,7 +2077,9 @@ export const TodayView: React.FC<Props> = ({
                 <div style={{ fontSize: 12, fontWeight: 700, color: "var(--c-waiting)" }}>
                   待客户确认与协同 ({clientFollowGroup.length})
                 </div>
-                {clientFollowGroup.slice(0, 10).map(renderNodeRow)}
+                {mergeParallel
+                  ? groupParallelNodes(clientFollowGroup, matterByCode).slice(0, 10).map(renderParallelGroupRow)
+                  : clientFollowGroup.slice(0, 10).map(renderNodeRow)}
               </div>
             )}
 
@@ -2251,6 +2391,8 @@ export const TodayView: React.FC<Props> = ({
                         gap: 6,
                         opacity: t.done && !isEditing ? 0.65 : 1,
                         cursor: !isEditing && !t.done ? "grab" : undefined,
+                        userSelect: !isEditing && !t.done ? "none" : undefined,
+                        WebkitUserSelect: !isEditing && !t.done ? "none" : undefined,
                       }}
                       title={!isEditing && !t.done ? "可拖拽至左侧 Top-3 槽位升格并钉选" : undefined}
                     >

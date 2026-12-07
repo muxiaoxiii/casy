@@ -8,6 +8,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  FileDown,
   ListOrdered,
   Minimize2,
   Maximize2,
@@ -104,10 +105,23 @@ function hasUnfulfilledWritePromise(content: string): boolean {
   if (!content) return false;
   return (
     content.includes("确认卡片") ||
+    content.includes("确认卡") ||
+    content.includes("修改卡片") ||
     content.includes("点击批准") ||
     content.includes("拟写入") ||
+    content.includes("拟修改") ||
+    content.includes("拟更新") ||
+    content.includes("拟调整") ||
+    content.includes("修改方案如下") ||
+    content.includes("变更如下") ||
+    content.includes("更新如下") ||
+    content.includes("请确认是否修改") ||
+    content.includes("是否确认修改") ||
     content.includes("批量写入") ||
     content.includes("现在写入") ||
+    content.includes("pepin_update_node") ||
+    content.includes("pepin_add_node") ||
+    content.includes("pepin_done_nodes") ||
     (content.includes("排期节点") && /\d{1,2}\/\d{1,2}|\d{4}-\d{2}-\d{2}/.test(content))
   );
 }
@@ -152,6 +166,8 @@ export const AgentDrawer: React.FC<Props> = ({
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState<string>("");
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [diagBanner, setDiagBanner] = useState<string | null>(null);
+  const [exportingDiag, setExportingDiag] = useState(false);
   const [userScrolledUp, setUserScrolledUp] = useState(false);
   const [attachedRefs, setAttachedRefs] = useState<AttachedRef[]>([]);
   const [mentionOpen, setMentionOpen] = useState(false);
@@ -161,6 +177,7 @@ export const AgentDrawer: React.FC<Props> = ({
   const [slashQuery, setSlashQuery] = useState("");
   const [slashIndex, setSlashIndex] = useState(0);
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const approvalsAnchorRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const stickToBottomRef = useRef(true);
   const activeSessionRef = useRef<string>("");
@@ -399,9 +416,13 @@ export const AgentDrawer: React.FC<Props> = ({
     unsubs.push(
       subscribeEvent<ApprovalRequestEvent>("agent:approval_request", (p) => {
         if (p.sessionId === activeSessionRef.current) {
+          stickToBottomRef.current = true;
           setApprovals((prev) =>
             prev.some((a) => a.approvalId === p.approvalId) ? prev : [...prev, p]
           );
+          window.requestAnimationFrame(() => {
+            approvalsAnchorRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+          });
         }
       })
     );
@@ -410,8 +431,12 @@ export const AgentDrawer: React.FC<Props> = ({
         if (p.sessionId === activeSessionRef.current) {
           setStreamingText("");
           setStreamingReasoning("");
-          const loaded = await api.agentLoadSession(p.sessionId);
+          const [loaded, pending] = await Promise.all([
+            api.agentLoadSession(p.sessionId),
+            api.agentListApprovals(p.sessionId).catch(() => [] as ApprovalRequestEvent[]),
+          ]);
           setMessages(loaded.messages);
+          setApprovals(pending);
         }
       })
     );
@@ -423,9 +448,13 @@ export const AgentDrawer: React.FC<Props> = ({
           setStreamingReasoning("");
           setLiveTools([]);
           setQueuedItems([]);
-          const loaded = await api.agentLoadSession(p.sessionId);
+          const [loaded, pending, list] = await Promise.all([
+            api.agentLoadSession(p.sessionId),
+            api.agentListApprovals(p.sessionId).catch(() => [] as ApprovalRequestEvent[]),
+            api.agentListSessions(),
+          ]);
           setMessages(loaded.messages);
-          const list = await api.agentListSessions();
+          setApprovals(pending);
           setSessions(list);
         }
       })
@@ -743,6 +772,20 @@ export const AgentDrawer: React.FC<Props> = ({
     void sendText(lastUserMessage, undefined, "steer");
   };
 
+  const handleExportDiagnostics = async () => {
+    if (exportingDiag) return;
+    setExportingDiag(true);
+    setErrorMsg(null);
+    try {
+      const res = await api.agentExportDiagnostics();
+      setDiagBanner(res.path);
+    } catch (e) {
+      setErrorMsg(`导出诊断包失败：${String(e)}`);
+    } finally {
+      setExportingDiag(false);
+    }
+  };
+
   if (!shouldRender) return null;
 
   return (
@@ -955,6 +998,16 @@ export const AgentDrawer: React.FC<Props> = ({
         >
           压缩
         </button>
+        <button
+          type="button"
+          className="btn-secondary"
+          style={{ padding: "4px 7px", fontSize: 11.5, display: "inline-flex", alignItems: "center", gap: 3 }}
+          onClick={() => void handleExportDiagnostics()}
+          disabled={exportingDiag}
+          title="导出 AI 会话与运行诊断包 (.zip，不含 API Key)"
+        >
+          <FileDown size={12} /> {exportingDiag ? "打包中" : "诊断"}
+        </button>
         {sessions.length > 1 && (
           confirmDeleteId === activeSessionId ? (
             <div style={{ display: "inline-flex", gap: 4 }}>
@@ -990,6 +1043,43 @@ export const AgentDrawer: React.FC<Props> = ({
           )
         )}
       </div>
+
+      {diagBanner && (
+        <div
+          style={{
+            padding: "6px 12px",
+            background: "var(--c-success-light)",
+            borderBottom: "1px solid var(--c-border-light)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            fontSize: 11.5,
+          }}
+        >
+          <span style={{ color: "var(--c-success)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            已导出诊断包：{diagBanner}
+          </span>
+          <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ fontSize: 11, padding: "2px 6px" }}
+              onClick={() => void api.openLocalPath(diagBanner, true)}
+            >
+              打开位置
+            </button>
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ padding: "2px 4px" }}
+              onClick={() => setDiagBanner(null)}
+            >
+              <X size={11} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Message Feed */}
       <div
@@ -1234,7 +1324,7 @@ export const AgentDrawer: React.FC<Props> = ({
                           style={{ fontSize: 11.5, padding: "4px 10px" }}
                           onClick={() =>
                             void sendText(
-                              "请直接根据你上面已分析整理的事项清单，立即调用 pepin_add_nodes_batch（或对应写入工具）弹出确认卡片，不要重复输出分析文字或表格。",
+                              "请直接根据以上内容立即调用对应写入工具（pepin_update_node / pepin_done_nodes / pepin_add_node / pepin_add_nodes_batch）弹出确认卡片，不要重复输出说明文字。",
                               undefined,
                               "steer"
                             )
@@ -1329,6 +1419,7 @@ export const AgentDrawer: React.FC<Props> = ({
             onInspectNode={onInspectNode}
           />
         ))}
+        <div ref={approvalsAnchorRef} />
 
         {/* Streaming Markdown */}
         {running && (

@@ -25,6 +25,7 @@ import { CustomSelect, SegmentedTabs } from "../components/ui/Primitives";
 import { buildFallbackJournalDraftPreview } from "../lib/aiPreviewFallback";
 import {
   BRIEFING_STYLES,
+  resolveBriefingStyle,
   type BriefingCategory,
   type PersonalReportKind,
 } from "../lib/briefingStyles";
@@ -49,7 +50,11 @@ import type {
 } from "../lib/types";
 import { KeepsakeBlockEditor, type KeepsakeCustomBlock } from "./reports/KeepsakeBlockEditor";
 import { DEFAULT_PRO_BLOCK_ORDER, ProReportBlockEditor } from "./reports/ProReportBlockEditor";
-import { type ReportDetailLevel, serializeKeepsakeMarkdown } from "./reports/reportHelpers";
+import {
+  type ReportDetailLevel,
+  sanitizeHumanLegalNote,
+  serializeKeepsakeMarkdown,
+} from "./reports/reportHelpers";
 import type { ReportsOpenPreset } from "./TodayView";
 
 interface Props {
@@ -85,12 +90,10 @@ const REPORT_DETAIL_META: Array<{ id: ReportDetailLevel; label: string }> = [
 const THEME_CATEGORIES: Array<{ id: "all" | "recommended" | BriefingCategory; label: string }> = [
   { id: "all", label: `全部 (${BRIEFING_STYLES.length} 款)` },
   { id: "recommended", label: "本报告推荐" },
-  { id: "collectible", label: "信笺样式" },
-  { id: "ceremonial", label: "签章样式" },
-  { id: "editorial", label: "报刊排版" },
-  { id: "document", label: "公文清单" },
-  { id: "technical", label: "简明网格" },
-  { id: "atmospheric", label: "浅色纸感" },
+  { id: "editorial", label: "报刊网格" },
+  { id: "firm", label: "律所制式" },
+  { id: "archival", label: "卷宗蓝图" },
+  { id: "craft", label: "手札专印" },
 ];
 
 export const ReportsView: React.FC<Props> = ({
@@ -543,9 +546,10 @@ export const ReportsView: React.FC<Props> = ({
     }
   };
 
-  // ── TAB 2: 4 Personal Brief Modes × 36 Collectible Themes ──
+  // ── TAB 2: 4 Personal Brief Modes × 12 Signature Editions ──
   const [anchorDate, setAnchorDate] = useState<string>(safeToday);
-  const [styleId, setStyleId] = useState<string>("magic-prophet");
+  const [styleId, setStyleId] = useViewMemory<string>("reports.keepsakeStyleId", "gazette");
+  const activeStyle = useMemo(() => resolveBriefingStyle(styleId), [styleId]);
   const [themeCategoryFilter, setThemeCategoryFilter] = useState<"all" | "recommended" | BriefingCategory>("all");
   const [briefPayload, setBriefPayload] = useState<PersonalBriefPayload | null>(null);
   const [editedBriefPayload, setEditedBriefPayload] = useState<PersonalBriefPayload | null>(null);
@@ -608,23 +612,29 @@ export const ReportsView: React.FC<Props> = ({
         })),
       };
     }
-    // detailed
+    // detailed: preserve user manual edits when keepsakeDirty, otherwise include sanitized progressNote
+    if (keepsakeDirty) return activeBriefPayload;
     return {
       ...activeBriefPayload,
       sections: activeBriefPayload.sections.map((sec) => ({
         ...sec,
         items: sec.items.map((item) => {
           const matched = nodeByCode.get(item.code);
+          const cleanProgress = matched ? sanitizeHumanLegalNote(matched.progressNote) : "";
           const extra = matched
-            ? [item.nextAction, matched.progressNote, matched.sourceRef ? `依据：${matched.sourceRef}` : ""]
+            ? [
+                sanitizeHumanLegalNote(item.nextAction),
+                cleanProgress,
+                matched.sourceRef ? `依据：${matched.sourceRef}` : "",
+              ]
                 .filter(Boolean)
                 .join(" · ")
-            : item.nextAction;
+            : sanitizeHumanLegalNote(item.nextAction);
           return { ...item, nextAction: extra };
         }),
       })),
     };
-  }, [activeBriefPayload, nodeByCode, reportDetailLevel]);
+  }, [activeBriefPayload, keepsakeDirty, nodeByCode, reportDetailLevel]);
 
   const effectiveKeepsakeHiddenBlocks = useMemo(() => {
     if (reportDetailLevel !== "summary") return keepsakeHiddenBlocks;
@@ -643,7 +653,7 @@ export const ReportsView: React.FC<Props> = ({
 
   const handlePickRandomTheme = () => {
     const pool = filteredThemes.length > 0 ? filteredThemes : BRIEFING_STYLES;
-    const candidates = pool.filter((s) => s.id !== styleId);
+    const candidates = pool.filter((s) => s.id !== activeStyle.id);
     const chosen = candidates[Math.floor(Math.random() * candidates.length)] ?? pool[0];
     if (chosen) setStyleId(chosen.id);
   };
@@ -713,13 +723,13 @@ export const ReportsView: React.FC<Props> = ({
       const html = buildStandaloneBriefingHtml(
         sheetRef.current.outerHTML,
         activeBriefPayload.headline,
-        styleId
+        activeStyle.id
       );
-      const layout = styleId === "receipt" ? "receipt" : "A4";
-      const stem = `casy-${personalKind}-${anchorDate}-${styleId}`;
+      const layout = activeStyle.id === "receipt" ? "receipt" : "A4";
+      const stem = `casy-${personalKind}-${anchorDate}-${activeStyle.id}`;
       const res = await api.exportHtmlSnapshotToPdf(stem, html, layout);
       setLastKeepsakeExport(res);
-      onTriggerSeal("工作日志 PDF 已安全保存", `${styleId} 样式 · 已写入输出目录`, "gold");
+      onTriggerSeal("工作日志 PDF 已安全保存", `${activeStyle.label} · 已写入输出目录`, "gold");
     } catch (e) {
       onTriggerSeal("导出 PDF 失败", String(e), "oxblood");
     } finally {
@@ -734,13 +744,13 @@ export const ReportsView: React.FC<Props> = ({
       const html = buildStandaloneBriefingHtml(
         sheetRef.current.outerHTML,
         activeBriefPayload.headline,
-        styleId
+        activeStyle.id
       );
-      const viewportWidth = styleId === "receipt" ? 560 : 920;
-      const stem = `casy-${personalKind}-${anchorDate}-${styleId}`;
+      const viewportWidth = activeStyle.id === "receipt" ? 560 : 920;
+      const stem = `casy-${personalKind}-${anchorDate}-${activeStyle.id}`;
       const res = await api.exportHtmlSnapshotToPng(stem, html, viewportWidth);
       setLastKeepsakeExport(res);
-      onTriggerSeal("工作日志 PNG 已安全保存", `${styleId} 样式 · 已写入输出目录`, "gold");
+      onTriggerSeal("工作日志 PNG 已安全保存", `${activeStyle.label} · 已写入输出目录`, "gold");
     } catch (e) {
       onTriggerSeal("导出 PNG 失败", String(e), "oxblood");
     } finally {
@@ -782,9 +792,9 @@ export const ReportsView: React.FC<Props> = ({
     const rawHtml = buildStandaloneBriefingHtml(
       sheetRef.current.outerHTML,
       activeBriefPayload.headline,
-      styleId
+      activeStyle.id
     );
-    const stem = `casy-${personalKind}-${anchorDate}-${styleId}`;
+    const stem = `casy-${personalKind}-${anchorDate}-${activeStyle.id}`;
     setExportingSnapshot(true);
     try {
       if (isBackendAvailable()) {
@@ -1544,11 +1554,11 @@ export const ReportsView: React.FC<Props> = ({
                     )}
                   </div>
 
-                  {/* 36 Collectible Themes Gallery */}
+                  {/* 12 Signature Editions Gallery */}
                   <div className="ui-card" style={{ padding: 12, display: "flex", flexDirection: "column", gap: 9 }}>
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                       <strong style={{ fontSize: 13 }}>
-                        样式库 ({BRIEFING_STYLES.length} 款 · 当前：{BRIEFING_STYLES.find((s) => s.id === styleId)?.label})
+                        样式库 ({BRIEFING_STYLES.length} 款 · 当前：{activeStyle.label})
                       </strong>
                       <button type="button" className="btn-ghost" style={{ fontSize: 11.5, color: "var(--c-primary)" }} onClick={handlePickRandomTheme}>
                         <Dices size={13} /> 切换样式
@@ -1571,7 +1581,7 @@ export const ReportsView: React.FC<Props> = ({
 
                     <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, maxHeight: "48vh", overflowY: "auto", paddingRight: 2 }}>
                       {filteredThemes.map((st) => {
-                        const active = styleId === st.id;
+                        const active = activeStyle.id === st.id;
                         return (
                           <button
                             key={st.id}
@@ -1614,6 +1624,9 @@ export const ReportsView: React.FC<Props> = ({
                             <div style={{ fontSize: 10, color: "var(--c-text-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                               {st.tagline}
                             </div>
+                            <div style={{ fontSize: 9.5, color: "var(--c-text-secondary)", opacity: 0.72, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {st.fontLabel}
+                            </div>
                           </button>
                         );
                       })}
@@ -1628,7 +1641,7 @@ export const ReportsView: React.FC<Props> = ({
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 <div style={{ fontSize: 12, color: "var(--c-text-secondary)" }}>
                   {activeBriefPayload
-                    ? `${activeBriefPayload.headline} · 主题：${BRIEFING_STYLES.find((s) => s.id === styleId)?.label}`
+                    ? `${activeBriefPayload.headline} · 主题：${activeStyle.label}`
                     : "加载中…"}
                 </div>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -1684,7 +1697,7 @@ export const ReportsView: React.FC<Props> = ({
                   <BriefingSheet
                     sheetRef={sheetRef}
                     payload={effectiveBriefPayload}
-                    styleId={styleId}
+                    styleId={activeStyle.id}
                     matters={matters}
                     polishedNarrative={polishedNarrative}
                     hiddenBlocks={effectiveKeepsakeHiddenBlocks}

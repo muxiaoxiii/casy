@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
+  Eraser,
   Eye,
   EyeOff,
   Pencil,
@@ -10,7 +11,17 @@ import {
   Trash2,
 } from "lucide-react";
 import { isImeComposing } from "../../lib/keyboard";
-import type { PersonalBriefPayload, PersonalBriefSection } from "../../lib/types";
+import type {
+  PersonalBriefItem,
+  PersonalBriefPayload,
+  PersonalBriefSection,
+  PersonalBriefTodoItem,
+} from "../../lib/types";
+import {
+  patchKeepsakeFocusItem,
+  resolveKeepsakeFocusItem,
+  sanitizeAllKeepsakeNotes,
+} from "./reportHelpers";
 
 export interface KeepsakeCustomBlock {
   id: string;
@@ -33,12 +44,17 @@ interface Props {
 const FIXED_BLOCKS = [
   { id: "focus", label: "01 首要焦点事项" },
   { id: "stats", label: "核心统计指标 (4格)" },
-  { id: "narrative", label: "02 工作备注与润色区" },
-  { id: "todos", label: "TD 轻量待办清单" },
+  { id: "narrative", label: "02 工作备注区" },
+  { id: "todos", label: "TD 随手待办清单" },
   { id: "colophon", label: "底部落款与编号" },
 ];
 
-export const KEEPSAKE_LEGAL_NOTE_PRESETS: Array<{ label: string; title: string; subtitle: string; body: string }> = [
+export const KEEPSAKE_LEGAL_NOTE_PRESETS: Array<{
+  label: string;
+  title: string;
+  subtitle: string;
+  body: string;
+}> = [
   {
     label: "+ 保密与对外口径声明",
     title: "保密与对外口径声明",
@@ -67,6 +83,7 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
     payload.sections[0]?.key ?? null
   );
   const hiddenSet = useMemo(() => new Set(hiddenBlocks), [hiddenBlocks]);
+  const focusResolved = useMemo(() => resolveKeepsakeFocusItem(payload), [payload]);
 
   const toggleBlock = (id: string) => {
     if (hiddenSet.has(id)) {
@@ -92,13 +109,30 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
   const updateSectionItem = (
     secIdx: number,
     itemIdx: number,
-    field: "title" | "dueDate" | "status" | "nextAction",
+    field: "title" | "dueDate" | "status" | "nextAction" | "matterCode" | "clientGroup",
     value: string
   ) => {
     const sec = payload.sections[secIdx];
     if (!sec) return;
-    const nextItems = sec.items.map((it, i) => (i === itemIdx ? { ...it, [field]: value } : it));
-    updateSection(secIdx, { items: nextItems });
+    const targetCode = sec.items[itemIdx]?.code;
+    const nextSections = payload.sections.map((s, sI) => ({
+      ...s,
+      items: s.items.map((it, iI) => {
+        const hitExact = sI === secIdx && iI === itemIdx;
+        const hitSameCode = Boolean(targetCode) && it.code === targetCode;
+        return hitExact || hitSameCode ? { ...it, [field]: value } : it;
+      }),
+    }));
+    const syncList = (list: PersonalBriefItem[]) =>
+      list.map((it) =>
+        Boolean(targetCode) && it.code === targetCode ? { ...it, [field]: value } : it
+      );
+    onChangePayload({
+      ...payload,
+      sections: nextSections,
+      tomorrowPreview: syncList(payload.tomorrowPreview),
+      completedToday: syncList(payload.completedToday),
+    });
   };
 
   const removeSectionItem = (secIdx: number, itemIdx: number) => {
@@ -118,7 +152,7 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
           matterCode: "MEMO",
           clientGroup: "个人备忘",
           matterTitle: "",
-          title: "临时补充重点事项",
+          title: "补充重点事项",
           status: "进行中",
           nodeKind: "自定事项",
           dateCertainty: "临时备忘",
@@ -131,14 +165,28 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
     });
   };
 
+  const updateTodoList = (
+    bucket: "todosDoneToday" | "todosOpen",
+    todoIdx: number,
+    patch: Partial<PersonalBriefTodoItem>
+  ) => {
+    const next = payload[bucket].map((t, i) => (i === todoIdx ? { ...t, ...patch } : t));
+    onChangePayload({ ...payload, [bucket]: next });
+  };
+
+  const removeTodoItem = (bucket: "todosDoneToday" | "todosOpen", todoIdx: number) => {
+    const next = payload[bucket].filter((_, i) => i !== todoIdx);
+    onChangePayload({ ...payload, [bucket]: next });
+  };
+
   const addCustomBlock = (preset?: { title: string; subtitle?: string; body: string }) => {
     onChangeCustomBlocks([
       ...customBlocks,
       {
         id: `kb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
-        title: preset?.title ?? "今日特别提醒与备忘",
+        title: preset?.title ?? "补充说明与备忘",
         subtitle: preset?.subtitle ?? "CUSTOM NOTE",
-        body: preset?.body ?? "输入需要保留在工作日志中的补充说明或项目备忘…",
+        body: preset?.body ?? "输入需要保留在工作日志中的补充说明…",
       },
     ]);
   };
@@ -155,20 +203,40 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
         paddingRight: 2,
       }}
     >
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexShrink: 0 }}>
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "center",
+          gap: 6,
+          flexWrap: "wrap",
+          flexShrink: 0,
+        }}
+      >
         <span style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>
-          实时同步右侧工作日志预览与导出
+          实时同步右侧预览与导出
         </span>
-        {isDirty && (
+        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
           <button
             type="button"
-            className="btn-ghost"
-            style={{ fontSize: 11, padding: "2px 6px", color: "var(--c-danger)" }}
-            onClick={onReset}
+            className="btn-secondary"
+            style={{ fontSize: 11, padding: "2px 7px" }}
+            title="一键清理各条备注中的哈希码、内部同步状态等冗余技术字段"
+            onClick={() => onChangePayload(sanitizeAllKeepsakeNotes(payload))}
           >
-            <RotateCcw size={11} /> 还原原文
+            <Eraser size={11} /> 净化技术日志备注
           </button>
-        )}
+          {isDirty && (
+            <button
+              type="button"
+              className="btn-ghost"
+              style={{ fontSize: 11, padding: "2px 6px", color: "var(--c-danger)" }}
+              onClick={onReset}
+            >
+              <RotateCcw size={11} /> 还原原文
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Headline & Quote */}
@@ -211,7 +279,7 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
           className="input-token"
           style={{ fontSize: 11.5 }}
           value={payload.reflectionQuote}
-          placeholder="底部落款备注"
+          placeholder="底部落款备注（可留空）"
           onKeyDown={(e) => {
             if (isImeComposing(e)) return;
             if (e.key === "Escape") (e.currentTarget as HTMLInputElement).blur();
@@ -219,6 +287,84 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
           onChange={(e) => onChangePayload({ ...payload, reflectionQuote: e.target.value })}
         />
       </div>
+
+      {/* Dedicated 01 Primary Focus Editor */}
+      {!hiddenSet.has("focus") && focusResolved && (
+        <div
+          style={{
+            flexShrink: 0,
+            border: "1px solid var(--c-border-light)",
+            borderRadius: 8,
+            padding: 8,
+            background: "var(--c-bg-page)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 5,
+          }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <strong style={{ fontSize: 12 }}>01 首要焦点事项微调</strong>
+            {focusResolved.item.nextAction && (
+              <button
+                type="button"
+                className="btn-ghost"
+                style={{ fontSize: 10.5, padding: "1px 5px", color: "var(--c-text-secondary)" }}
+                onClick={() => onChangePayload(patchKeepsakeFocusItem(payload, { nextAction: "" }))}
+              >
+                清空备注
+              </button>
+            )}
+          </div>
+          <input
+            className="input-token"
+            style={{ fontSize: 11.5, fontWeight: 600 }}
+            value={focusResolved.item.title}
+            placeholder="焦点事项标题"
+            onChange={(e) =>
+              onChangePayload(patchKeepsakeFocusItem(payload, { title: e.target.value }))
+            }
+          />
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 0.8fr 0.85fr", gap: 4 }}>
+            <input
+              className="input-token"
+              style={{ fontSize: 11 }}
+              value={focusResolved.item.clientGroup}
+              placeholder="客户组"
+              onChange={(e) =>
+                onChangePayload(patchKeepsakeFocusItem(payload, { clientGroup: e.target.value }))
+              }
+            />
+            <input
+              className="input-token font-mono-code"
+              style={{ fontSize: 11 }}
+              value={focusResolved.item.matterCode}
+              placeholder="案号"
+              onChange={(e) =>
+                onChangePayload(patchKeepsakeFocusItem(payload, { matterCode: e.target.value }))
+              }
+            />
+            <input
+              className="input-token font-mono-code"
+              style={{ fontSize: 11 }}
+              value={focusResolved.item.dueDate}
+              placeholder="日期"
+              onChange={(e) =>
+                onChangePayload(patchKeepsakeFocusItem(payload, { dueDate: e.target.value }))
+              }
+            />
+          </div>
+          <textarea
+            className="input-token"
+            rows={3}
+            style={{ fontSize: 11.5, resize: "vertical", lineHeight: 1.45 }}
+            value={focusResolved.item.nextAction}
+            placeholder="焦点详情备注（支持多行编辑，留空则仅显示状态与期限）"
+            onChange={(e) =>
+              onChangePayload(patchKeepsakeFocusItem(payload, { nextAction: e.target.value }))
+            }
+          />
+        </div>
+      )}
 
       {/* Built-in Blocks Toggles */}
       <div
@@ -242,7 +388,13 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
                 key={fb.id}
                 type="button"
                 className={visible ? "pill-btn is-active" : "pill-btn"}
-                style={{ fontSize: 11, padding: "3px 7px", display: "inline-flex", alignItems: "center", gap: 4 }}
+                style={{
+                  fontSize: 11,
+                  padding: "3px 7px",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 4,
+                }}
                 onClick={() => toggleBlock(fb.id)}
               >
                 {visible ? <Eye size={11} /> : <EyeOff size={11} />} {fb.label}
@@ -298,9 +450,9 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Draggable / Ordered Content Sections */}
+      {/* Draggable / Ordered Content Sections with Full Item + Remark Editing */}
       <div style={{ flexShrink: 0, display: "flex", flexDirection: "column", gap: 6 }}>
-        <strong style={{ fontSize: 12 }}>内容分栏顺序、显隐与逐条微调</strong>
+        <strong style={{ fontSize: 12 }}>内容分栏顺序、显隐与逐条备注微调</strong>
         {payload.sections.map((sec, secIdx) => {
           const secBlockId = `section:${sec.key}`;
           const visible = !hiddenSet.has(secBlockId);
@@ -370,7 +522,7 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
               </div>
 
               {isOpen && (
-                <div style={{ display: "flex", flexDirection: "column", gap: 5, paddingLeft: 18 }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, paddingLeft: 14 }}>
                   {sec.items.map((item, itemIdx) => (
                     <div
                       key={`${item.code}-${itemIdx}`}
@@ -386,7 +538,7 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
                       <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
                         <input
                           className="input-token"
-                          style={{ flex: 1, fontSize: 11.5 }}
+                          style={{ flex: 1, fontSize: 11.5, fontWeight: 600 }}
                           value={item.title}
                           onChange={(e) =>
                             updateSectionItem(secIdx, itemIdx, "title", e.target.value)
@@ -406,6 +558,24 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
                         <input
                           className="input-token font-mono-code"
                           style={{ fontSize: 11 }}
+                          value={item.matterCode}
+                          placeholder="案号"
+                          onChange={(e) =>
+                            updateSectionItem(secIdx, itemIdx, "matterCode", e.target.value)
+                          }
+                        />
+                        <input
+                          className="input-token"
+                          style={{ fontSize: 11 }}
+                          value={item.clientGroup}
+                          placeholder="客户组"
+                          onChange={(e) =>
+                            updateSectionItem(secIdx, itemIdx, "clientGroup", e.target.value)
+                          }
+                        />
+                        <input
+                          className="input-token font-mono-code"
+                          style={{ fontSize: 11 }}
                           value={item.dueDate}
                           placeholder="日期"
                           onChange={(e) =>
@@ -422,12 +592,51 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
                           }
                         />
                       </div>
+                      <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                          }}
+                        >
+                          <span style={{ fontSize: 10, color: "var(--c-text-secondary)" }}>
+                            备注 / 进展摘要
+                          </span>
+                          {item.nextAction && (
+                            <button
+                              type="button"
+                              className="btn-ghost"
+                              style={{ fontSize: 10, padding: "0 4px" }}
+                              onClick={() =>
+                                updateSectionItem(secIdx, itemIdx, "nextAction", "")
+                              }
+                            >
+                              清空
+                            </button>
+                          )}
+                        </div>
+                        <textarea
+                          className="input-token"
+                          rows={2}
+                          style={{ fontSize: 11, resize: "vertical", lineHeight: 1.4 }}
+                          value={item.nextAction}
+                          placeholder="备注 / 进展摘要（可自由编辑或留空）"
+                          onChange={(e) =>
+                            updateSectionItem(secIdx, itemIdx, "nextAction", e.target.value)
+                          }
+                        />
+                      </div>
                     </div>
                   ))}
                   <button
                     type="button"
                     className="btn-ghost"
-                    style={{ fontSize: 11, justifyContent: "flex-start", color: "var(--c-primary)" }}
+                    style={{
+                      fontSize: 11,
+                      justifyContent: "flex-start",
+                      color: "var(--c-primary)",
+                    }}
                     onClick={() => addCustomSectionItem(secIdx)}
                   >
                     <Plus size={11} /> 新增一条事项
@@ -438,6 +647,62 @@ export const KeepsakeBlockEditor: React.FC<Props> = ({
           );
         })}
       </div>
+
+      {/* Inline Quick Todos Editor */}
+      {!hiddenSet.has("todos") &&
+        (payload.todosDoneToday.length > 0 || payload.todosOpen.length > 0) && (
+          <div
+            style={{
+              flexShrink: 0,
+              border: "1px solid var(--c-border-light)",
+              borderRadius: 8,
+              padding: 8,
+              background: "var(--c-bg-page)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 5,
+            }}
+          >
+            <strong style={{ fontSize: 12 }}>TD 随手待办明细微调</strong>
+            {(
+              [
+                { bucket: "todosDoneToday" as const, tag: "已勾" },
+                { bucket: "todosOpen" as const, tag: "未完" },
+              ] as const
+            ).map(({ bucket, tag }) =>
+              payload[bucket].map((td, idx) => (
+                <div
+                  key={`${bucket}-${td.id}-${idx}`}
+                  style={{ display: "grid", gridTemplateColumns: "auto 1fr 86px auto", gap: 4, alignItems: "center" }}
+                >
+                  <span style={{ fontSize: 10, color: "var(--c-text-secondary)" }}>[{tag}]</span>
+                  <input
+                    className="input-token"
+                    style={{ fontSize: 11, padding: "3px 6px" }}
+                    value={td.title}
+                    onChange={(e) => updateTodoList(bucket, idx, { title: e.target.value })}
+                  />
+                  <input
+                    className="input-token font-mono-code"
+                    style={{ fontSize: 10.5, padding: "3px 5px" }}
+                    value={td.dueDate || ""}
+                    placeholder="日期"
+                    onChange={(e) => updateTodoList(bucket, idx, { dueDate: e.target.value })}
+                  />
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    style={{ padding: 3, color: "var(--c-danger)" }}
+                    onClick={() => removeTodoItem(bucket, idx)}
+                    title="移除该待办"
+                  >
+                    <Trash2 size={11} />
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        )}
 
       {/* Custom Keepsake Blocks */}
       <div style={{ flexShrink: 0, display: "flex", flexDirection: "column", gap: 6 }}>

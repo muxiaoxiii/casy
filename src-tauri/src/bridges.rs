@@ -1,16 +1,21 @@
-use crate::config::AppConfig;
+use crate::config::{
+    AppConfig, FederationConfigStatus, FederationLoginInput, FederationServiceProbe,
+    FederationTestResult,
+};
 use crate::db::{
     delete_nodes_local, is_wbs_l1, is_wbs_l2, list_matters, list_nodes, open_conn, today_date,
 };
 use anyhow::{anyhow, Result};
 use chrono::Local;
-use reqwest::Client;
+use reqwest::{Client, Method, Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
 use tokio::process::Command;
 use zip::write::FileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -21,15 +26,453 @@ pub struct EcosystemHealth {
     pub sqlite_ok: bool,
     pub maiia_ok: bool,
     pub myna_ok: bool,
+    #[serde(default)]
+    pub maiia_route: String,
+    #[serde(default)]
+    pub myna_route: String,
     pub mimo_configured: bool,
     pub feishu_configured: bool,
 }
 
-fn http_client(timeout_secs: u64) -> Result<Client> {
+const ROUTE_CACHE_TTL: Duration = Duration::from_secs(45);
+const REDIRECT_CACHE_TTL: Duration = Duration::from_secs(300);
+
+fn route_cache() -> &'static RwLock<HashMap<String, (String, Instant)>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, (String, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn redirect_origin_cache() -> &'static RwLock<HashMap<String, (String, Instant)>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, (String, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+const BRIDGE_READY_TTL: Duration = Duration::from_secs(90);
+
+fn bridge_ready_cache() -> &'static RwLock<Option<(String, bool, bool, Instant)>> {
+    static CACHE: OnceLock<RwLock<Option<(String, bool, bool, Instant)>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(None))
+}
+
+pub fn invalidate_bridge_ready_cache() {
+    if let Ok(mut g) = bridge_ready_cache().write() {
+        *g = None;
+    }
+}
+
+/// Fast bounded check (< 950ms cold, 0ms warm for 90s) determining whether Maiia & Myna bridges
+/// are configured, online, and authenticated before exposing them as active Agent tools.
+pub async fn check_external_bridges_ready(config: &AppConfig) -> (bool, bool) {
+    if config.sandbox_mode {
+        return (false, false);
+    }
+    let cache_key = format!(
+        "{}|{}|{}|{}|{}",
+        config.federation_mode,
+        config.local_maiia_url,
+        config.remote_maiia_url,
+        config.local_myna_url,
+        !config.federation_token.trim().is_empty() || !config.myna_api_token.trim().is_empty()
+    );
+    if let Ok(g) = bridge_ready_cache().read() {
+        if let Some((ref k, maiia_ok, myna_ok, at)) = *g {
+            if k == &cache_key && at.elapsed() < BRIDGE_READY_TTL {
+                return (maiia_ok, myna_ok);
+            }
+        }
+    }
+    let res = tokio::time::timeout(Duration::from_millis(950), async {
+        tokio::join!(probe_maiia(config), probe_myna(config))
+    })
+    .await;
+    let (maiia_ok, myna_ok) = match res {
+        Ok((m1, m2)) => (m1.ok, m2.ok),
+        Err(_) => (false, false),
+    };
+    if let Ok(mut g) = bridge_ready_cache().write() {
+        *g = Some((cache_key, maiia_ok, myna_ok, Instant::now()));
+    }
+    (maiia_ok, myna_ok)
+}
+
+fn get_cached_route(key: &str) -> Option<String> {
+    let guard = route_cache().read().ok()?;
+    let (route, at) = guard.get(key)?;
+    if at.elapsed() < ROUTE_CACHE_TTL {
+        Some(route.clone())
+    } else {
+        None
+    }
+}
+
+fn set_cached_route(key: &str, route: &str) {
+    if let Ok(mut guard) = route_cache().write() {
+        guard.insert(key.to_string(), (route.to_string(), Instant::now()));
+    }
+}
+
+fn clear_cached_route(key: &str) {
+    if let Ok(mut guard) = route_cache().write() {
+        guard.remove(key);
+    }
+}
+
+fn get_cached_redirect_origin(base_url: &str) -> Option<String> {
+    let key = base_url.trim_end_matches('/');
+    let guard = redirect_origin_cache().read().ok()?;
+    let (origin, at) = guard.get(key)?;
+    if at.elapsed() < REDIRECT_CACHE_TTL {
+        Some(origin.clone())
+    } else {
+        None
+    }
+}
+
+fn set_cached_redirect_origin(base_url: &str, origin: &str) {
+    let key = base_url.trim_end_matches('/');
+    if let Ok(mut guard) = redirect_origin_cache().write() {
+        guard.insert(key.to_string(), (origin.to_string(), Instant::now()));
+    }
+}
+
+fn clear_cached_redirect_origin(base_url: &str) {
+    let key = base_url.trim_end_matches('/');
+    if let Ok(mut guard) = redirect_origin_cache().write() {
+        guard.remove(key);
+    }
+}
+
+fn url_origin(u: &Url) -> String {
+    let host = u.host_str().unwrap_or_default();
+    let formatted_host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    match u.port() {
+        Some(p) => format!("{}://{formatted_host}:{p}", u.scheme()),
+        None => format!("{}://{formatted_host}", u.scheme()),
+    }
+}
+
+fn no_redirect_client(connect_timeout_ms: u64, total_timeout_secs: u64) -> Result<Client> {
     Ok(Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(timeout_secs))
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_millis(connect_timeout_ms))
+        .timeout(Duration::from_secs(total_timeout_secs))
         .build()?)
+}
+
+pub async fn send_with_auth_and_302(
+    base_url: &str,
+    method: Method,
+    path: &str,
+    query: &[(String, String)],
+    json_body: Option<&Value>,
+    token: &str,
+    maiia_tenant: Option<&str>,
+    connect_timeout_ms: u64,
+    total_timeout_secs: u64,
+) -> Result<(String, Response)> {
+    let client = no_redirect_client(connect_timeout_ms, total_timeout_secs)?;
+    let clean_base = base_url.trim().trim_end_matches('/');
+    let effective_base = get_cached_redirect_origin(clean_base).unwrap_or_else(|| clean_base.to_string());
+    let mut target_url = Url::parse(&format!("{effective_base}{path}"))?;
+    if !query.is_empty() {
+        target_url.query_pairs_mut().extend_pairs(query.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    }
+
+    for _ in 0..4 {
+        let mut req = client.request(method.clone(), target_url.clone());
+        let clean_tok = token.trim();
+        if !clean_tok.is_empty() {
+            req = req
+                .bearer_auth(clean_tok)
+                .header("X-Casy-Token", clean_tok);
+        }
+        if let Some(tenant) = maiia_tenant.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header("X-Maiia-Tenant", tenant);
+        }
+        if let Some(body) = json_body {
+            req = req.json(body);
+        }
+
+        let resp = req.send().await?;
+        if matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) else {
+                return Ok((url_origin(&target_url), resp));
+            };
+            let next_url = target_url.join(loc.trim())?;
+            let next_origin = url_origin(&next_url);
+            set_cached_redirect_origin(clean_base, &next_origin);
+            target_url = next_url;
+            continue;
+        }
+        return Ok((url_origin(&target_url), resp));
+    }
+
+    Err(anyhow!("重定向次数过多: {clean_base}{path}"))
+}
+
+fn build_service_candidates(config: &AppConfig, service: &str) -> (String, Vec<(&'static str, String, u64)>) {
+    let (local_url, remote_url) = if service == "maiia" {
+        (config.local_maiia_url.trim().trim_end_matches('/').to_string(), config.remote_maiia_url.trim().trim_end_matches('/').to_string())
+    } else {
+        (config.local_myna_url.trim().trim_end_matches('/').to_string(), config.remote_myna_url.trim().trim_end_matches('/').to_string())
+    };
+    let cache_key = format!("{service}|{local_url}|{remote_url}");
+    let mut candidates: Vec<(&'static str, String, u64)> = Vec::new();
+    match config.federation_mode.as_str() {
+        "local" => {
+            if !local_url.is_empty() {
+                candidates.push(("local", local_url, 1500));
+            }
+        }
+        "remote" => {
+            if !remote_url.is_empty() {
+                candidates.push(("remote", remote_url, 5500));
+            }
+        }
+        _ => {
+            let prefer_remote = get_cached_route(&cache_key).as_deref() == Some("remote") && !remote_url.is_empty();
+            if prefer_remote {
+                candidates.push(("remote", remote_url.clone(), 5500));
+                if !local_url.is_empty() && local_url != remote_url {
+                    candidates.push(("local", local_url, 900));
+                }
+            } else {
+                if !local_url.is_empty() {
+                    candidates.push(("local", local_url.clone(), 900));
+                }
+                if !remote_url.is_empty() && remote_url != local_url {
+                    candidates.push(("remote", remote_url, 5500));
+                }
+            }
+        }
+    }
+    (cache_key, candidates)
+}
+
+async fn request_federated_service(
+    config: &AppConfig,
+    service: &str,
+    method: Method,
+    path: &str,
+    query: &[(String, String)],
+    json_body: Option<&Value>,
+    total_timeout_secs: u64,
+) -> Result<(String, String, Response)> {
+    let (cache_key, candidates) = build_service_candidates(config, service);
+    if candidates.is_empty() {
+        return Err(anyhow!("未配置 {service} 服务地址"));
+    }
+
+    let token = if service == "myna" {
+        if !config.myna_api_token.trim().is_empty() {
+            config.myna_api_token.as_str()
+        } else {
+            config.federation_token.as_str()
+        }
+    } else if !config.federation_token.trim().is_empty() {
+        config.federation_token.as_str()
+    } else {
+        config.myna_api_token.as_str()
+    };
+    let maiia_tenant = if service == "maiia" {
+        Some(config.maiia_tenant.as_str())
+    } else {
+        None
+    };
+
+    let mut last_err: Option<anyhow::Error> = None;
+    for (route_name, base_url, connect_ms) in candidates {
+        match send_with_auth_and_302(
+            &base_url,
+            method.clone(),
+            path,
+            query,
+            json_body,
+            token,
+            maiia_tenant,
+            connect_ms,
+            total_timeout_secs,
+        )
+        .await
+        {
+            Ok((resolved_origin, resp)) => {
+                set_cached_route(&cache_key, route_name);
+                return Ok((route_name.to_string(), resolved_origin, resp));
+            }
+            Err(err) => {
+                clear_cached_redirect_origin(&base_url);
+                clear_cached_route(&cache_key);
+                last_err = Some(err);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow!("{service} 服务暂不可达")))
+}
+
+async fn probe_maiia(config: &AppConfig) -> FederationServiceProbe {
+    let started = Instant::now();
+    let q = vec![
+        ("limit".to_string(), "1".to_string()),
+        ("only_unacked".to_string(), "0".to_string()),
+        ("tenant".to_string(), config.maiia_tenant.clone()),
+    ];
+    match request_federated_service(config, "maiia", Method::GET, "/api/v1/casy/digest", &q, None, 5).await {
+        Ok((route, resolved_url, resp)) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let status_code = resp.status().as_u16();
+            let ok = resp.status().is_success();
+            let body: Value = resp.json().await.unwrap_or(Value::Null);
+            let principal = body["tenant"].as_str().unwrap_or("").to_string();
+            let error = if ok {
+                None
+            } else {
+                Some(format!("HTTP {status_code}: 请检查统一 Token 或登录凭证"))
+            };
+            FederationServiceProbe {
+                ok,
+                route,
+                resolved_url,
+                latency_ms,
+                status_code,
+                principal,
+                error,
+            }
+        }
+        Err(e) => FederationServiceProbe {
+            ok: false,
+            route: "offline".into(),
+            resolved_url: String::new(),
+            latency_ms: started.elapsed().as_millis() as u64,
+            status_code: 0,
+            principal: String::new(),
+            error: Some(format!("连接失败: {e}")),
+        },
+    }
+}
+
+async fn probe_myna(config: &AppConfig) -> FederationServiceProbe {
+    let started = Instant::now();
+    match request_federated_service(config, "myna", Method::GET, "/api/auth/verify", &[], None, 5).await {
+        Ok((route, resolved_url, resp)) => {
+            if resp.status() == StatusCode::NOT_FOUND {
+                if let Ok((r2, u2, resp2)) = request_federated_service(config, "myna", Method::GET, "/api/healthz", &[], None, 5).await {
+                    let latency_ms = started.elapsed().as_millis() as u64;
+                    let code = resp2.status().as_u16();
+                    let ok = resp2.status().is_success();
+                    return FederationServiceProbe {
+                        ok,
+                        route: r2,
+                        resolved_url: u2,
+                        latency_ms,
+                        status_code: code,
+                        principal: String::new(),
+                        error: if ok { None } else { Some(format!("HTTP {code}")) },
+                    };
+                }
+            }
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let status_code = resp.status().as_u16();
+            let ok = resp.status().is_success();
+            let body: Value = resp.json().await.unwrap_or(Value::Null);
+            let principal = body["principal"].as_str().unwrap_or("").to_string();
+            let error = if ok {
+                None
+            } else {
+                let detail = body["detail"].as_str().or_else(|| body["error"].as_str()).unwrap_or("请检查统一 Token 或登录状态");
+                Some(format!("HTTP {status_code}: {detail}"))
+            };
+            FederationServiceProbe {
+                ok,
+                route,
+                resolved_url,
+                latency_ms,
+                status_code,
+                principal,
+                error,
+            }
+        }
+        Err(e) => FederationServiceProbe {
+            ok: false,
+            route: "offline".into(),
+            resolved_url: String::new(),
+            latency_ms: started.elapsed().as_millis() as u64,
+            status_code: 0,
+            principal: String::new(),
+            error: Some(format!("连接失败: {e}")),
+        },
+    }
+}
+
+pub async fn test_federation_connection(config: &AppConfig) -> FederationTestResult {
+    let (maiia, myna) = tokio::join!(probe_maiia(config), probe_myna(config));
+    FederationTestResult { maiia, myna }
+}
+
+pub async fn federation_login_and_save(
+    config: &AppConfig,
+    input: FederationLoginInput,
+) -> Result<FederationConfigStatus> {
+    let passcode = input.passcode.trim();
+    if passcode.is_empty() {
+        return Err(anyhow!("请输入工作区密码"));
+    }
+    let tenant = {
+        let t = input.tenant_id.trim();
+        if t.is_empty() {
+            config.maiia_tenant.clone()
+        } else {
+            t.to_string()
+        }
+    };
+    let payload = json!({
+        "tenant_id": tenant,
+        "passcode": passcode,
+    });
+
+    let mut errors: Vec<String> = Vec::new();
+    for service in ["maiia", "myna"] {
+        match request_federated_service(
+            config,
+            service,
+            Method::POST,
+            "/api/auth/login",
+            &[],
+            Some(&payload),
+            8,
+        )
+        .await
+        {
+            Ok((_route, _origin, resp)) => {
+                let status = resp.status();
+                let val: Value = resp.json().await.unwrap_or(Value::Null);
+                if status.is_success() {
+                    if let Some(tok) = val["session_token"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        let resolved_tenant = val["tenant_id"].as_str().unwrap_or(&tenant);
+                        invalidate_bridge_ready_cache();
+                        return crate::config::save_federation_login_token(config, resolved_tenant, tok);
+                    }
+                    errors.push(format!("{service} 登录未返回 session_token"));
+                } else {
+                    let msg = val["error"]
+                        .as_str()
+                        .or_else(|| val["detail"].as_str())
+                        .unwrap_or("账号或密码错误");
+                    return Err(anyhow!("{msg}"));
+                }
+            }
+            Err(e) => {
+                errors.push(format!("{service}: {e}"));
+            }
+        }
+    }
+
+    Err(anyhow!("无法连接 Maiia 或 Myna 登录服务：{}", errors.join("；")))
 }
 
 pub async fn check_health(config: &AppConfig) -> EcosystemHealth {
@@ -43,43 +486,21 @@ pub async fn check_health(config: &AppConfig) -> EcosystemHealth {
             sqlite_ok,
             maiia_ok: false,
             myna_ok: false,
+            maiia_route: "offline".into(),
+            myna_route: "offline".into(),
             mimo_configured: config.is_ai_ready(),
             feishu_configured: false,
         };
     }
 
-    let client = http_client(3).ok();
-
-    let maiia_ok = if let Some(ref c) = client {
-        c.get(format!(
-            "{}/api/v1/casy/digest?limit=1&only_unacked=0&tenant={}",
-            config.maiia_url, config.maiia_tenant
-        ))
-        .send()
-        .await
-        .map(|r| r.status().is_success())
-        .unwrap_or(false)
-    } else {
-        false
-    };
-
-    let myna_ok = if let Some(ref c) = client {
-        let mut req = c.get(format!("{}/api/healthz", config.myna_url));
-        if !config.myna_api_token.is_empty() {
-            req = req.bearer_auth(&config.myna_api_token);
-        }
-        req.send()
-            .await
-            .map(|r| r.status().is_success())
-            .unwrap_or(false)
-    } else {
-        false
-    };
+    let (maiia_probe, myna_probe) = tokio::join!(probe_maiia(config), probe_myna(config));
 
     EcosystemHealth {
         sqlite_ok,
-        maiia_ok,
-        myna_ok,
+        maiia_ok: maiia_probe.ok,
+        myna_ok: myna_probe.ok,
+        maiia_route: if maiia_probe.ok { maiia_probe.route } else { "offline".into() },
+        myna_route: if myna_probe.ok { myna_probe.route } else { "offline".into() },
         mimo_configured: config.is_ai_ready(),
         feishu_configured: crate::feishu::get_feishu_status(config).configured,
     }
@@ -97,23 +518,18 @@ pub async fn maiia_digest(
             "error": "沙盒演练模式已屏蔽外部 Maiia 邮件服务，避免读取真实往来邮件"
         }));
     }
-    let client = http_client(6)?;
-    let url = format!("{}/api/v1/casy/digest", config.maiia_url);
-    match client
-        .get(&url)
-        .query(&[
-            ("limit", limit.clamp(1, 100).to_string()),
-            ("only_unacked", if only_unacked { "1" } else { "0" }.to_string()),
-            ("tenant", config.maiia_tenant.clone()),
-        ])
-        .send()
-        .await
-    {
-        Ok(resp) => {
+    let query = vec![
+        ("limit".to_string(), limit.clamp(1, 100).to_string()),
+        ("only_unacked".to_string(), if only_unacked { "1" } else { "0" }.to_string()),
+        ("tenant".to_string(), config.maiia_tenant.clone()),
+    ];
+    match request_federated_service(config, "maiia", Method::GET, "/api/v1/casy/digest", &query, None, 8).await {
+        Ok((route, _origin, resp)) => {
             let status = resp.status();
             let mut val: Value = resp.json().await.unwrap_or_else(|_| json!({ "items": [] }));
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("online".into(), Value::Bool(status.is_success()));
+                obj.insert("route".into(), Value::String(route));
             }
             Ok(val)
         }
@@ -133,23 +549,18 @@ pub async fn maiia_search(config: &AppConfig, query: &str, limit: u32) -> Result
             "error": "沙盒演练模式已屏蔽外部 Maiia 邮件检索"
         }));
     }
-    let client = http_client(6)?;
-    let url = format!("{}/api/v1/casy/search", config.maiia_url);
-    match client
-        .get(&url)
-        .query(&[
-            ("q", query.to_string()),
-            ("limit", limit.clamp(1, 100).to_string()),
-            ("tenant", config.maiia_tenant.clone()),
-        ])
-        .send()
-        .await
-    {
-        Ok(resp) => {
+    let params = vec![
+        ("q".to_string(), query.to_string()),
+        ("limit".to_string(), limit.clamp(1, 100).to_string()),
+        ("tenant".to_string(), config.maiia_tenant.clone()),
+    ];
+    match request_federated_service(config, "maiia", Method::GET, "/api/v1/casy/search", &params, None, 8).await {
+        Ok((route, _origin, resp)) => {
             let status = resp.status();
             let mut val: Value = resp.json().await.unwrap_or_else(|_| json!({ "items": [] }));
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("online".into(), Value::Bool(status.is_success()));
+                obj.insert("route".into(), Value::String(route));
             }
             Ok(val)
         }
@@ -168,22 +579,17 @@ pub async fn maiia_read_email(config: &AppConfig, folder_path: &str) -> Result<V
             "error": "沙盒演练模式已屏蔽外部邮件正文读取"
         }));
     }
-    let client = http_client(6)?;
-    let url = format!("{}/api/v1/casy/email", config.maiia_url);
-    match client
-        .get(&url)
-        .query(&[
-            ("folder_path", folder_path.to_string()),
-            ("tenant", config.maiia_tenant.clone()),
-        ])
-        .send()
-        .await
-    {
-        Ok(resp) => {
+    let params = vec![
+        ("folder_path".to_string(), folder_path.to_string()),
+        ("tenant".to_string(), config.maiia_tenant.clone()),
+    ];
+    match request_federated_service(config, "maiia", Method::GET, "/api/v1/casy/email", &params, None, 8).await {
+        Ok((route, _origin, resp)) => {
             let status = resp.status();
             let mut val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("online".into(), Value::Bool(status.is_success()));
+                obj.insert("route".into(), Value::String(route));
             }
             Ok(val)
         }
@@ -202,26 +608,27 @@ pub async fn myna_search(config: &AppConfig, query: &str, limit: u32) -> Result<
             "error": "沙盒演练模式下仅检索沙盒内卷宗库，不访问外部 Myna 服务"
         }));
     }
-    let client = http_client(8)?;
-    let url = format!("{}/api/search/query", config.myna_url);
-    let mut req = client.post(&url).json(&json!({
+    let body = json!({
         "query": query,
         "scope": "auto",
         "search_mode": "hybrid",
         "folder_prefix": "",
         "include_subfolders": true,
         "limit": limit.clamp(1, 50)
-    }));
-    if !config.myna_api_token.is_empty() {
-        req = req.bearer_auth(&config.myna_api_token);
-    }
-    match req.send().await {
-        Ok(resp) => {
+    });
+    match request_federated_service(config, "myna", Method::POST, "/api/search/query", &[], Some(&body), 10).await {
+        Ok((route, resolved_origin, resp)) => {
             let status = resp.status();
             let mut val: Value = resp.json().await.unwrap_or_else(|_| json!({ "hits": [] }));
+            let web_url = if route == "remote" {
+                resolved_origin
+            } else {
+                config.myna_web_url.clone()
+            };
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("online".into(), Value::Bool(status.is_success()));
-                obj.insert("webUrl".into(), Value::String(config.myna_web_url.clone()));
+                obj.insert("route".into(), Value::String(route));
+                obj.insert("webUrl".into(), Value::String(web_url));
             }
             Ok(val)
         }
@@ -729,5 +1136,69 @@ mod tests {
         let mut zip = zip::ZipArchive::new(f).unwrap();
         assert!(zip.by_name("xl/worksheets/sheet1.xml").is_ok());
         assert!(zip.by_name("xl/worksheets/sheet2.xml").is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_302_redirect_preserves_post_body_and_auth_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        let target_srv = tokio::spawn(async move {
+            let (mut sock, _) = target_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let body = json!({
+                "ok": true,
+                "saw_post": req_text.starts_with("POST /api/search/query"),
+                "saw_bearer": req_text.to_ascii_lowercase().contains("authorization: bearer fed-token-999"),
+                "saw_casy": req_text.to_ascii_lowercase().contains("x-casy-token: fed-token-999"),
+                "saw_query": req_text.contains("\"query\":\"patent\""),
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let redir_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redir_port = redir_listener.local_addr().unwrap().port();
+        let redir_srv = tokio::spawn(async move {
+            let (mut sock, _) = redir_listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 2048];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/api/search/query\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let payload = json!({"query": "patent"});
+        let (resolved_origin, resp) = send_with_auth_and_302(
+            &format!("http://127.0.0.1:{redir_port}"),
+            Method::POST,
+            "/api/search/query",
+            &[],
+            Some(&payload),
+            "fed-token-999",
+            None,
+            1500,
+            5,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resolved_origin, format!("http://127.0.0.1:{target_port}"));
+        let val: Value = resp.json().await.unwrap();
+        assert_eq!(val["saw_post"], Value::Bool(true));
+        assert_eq!(val["saw_bearer"], Value::Bool(true));
+        assert_eq!(val["saw_casy"], Value::Bool(true));
+        assert_eq!(val["saw_query"], Value::Bool(true));
+
+        let _ = tokio::join!(target_srv, redir_srv);
     }
 }
