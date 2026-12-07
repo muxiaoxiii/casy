@@ -63,6 +63,7 @@ import {
   CASY_THEMES,
   type AiConfigStatus,
   type AiTestResult,
+  type AppUpdateStatus,
   type DeadlineResult,
   type DossierRoot,
   type FederationConfigStatus,
@@ -74,6 +75,8 @@ import {
   type SandboxStatus,
   type StatutoryRuleMeta,
   type ThemeId,
+  type UpdateProgressEvent,
+  type UpdaterConfig,
   type WebDavConfigStatus,
   type WebDavTestResult,
 } from "../lib/types";
@@ -180,7 +183,8 @@ export type SettingsTab =
   | "pocket"
   | "playbooks"
   | "dadaduck"
-  | "deadlines_mail";
+  | "deadlines_mail"
+  | "update";
 
 interface Props {
   open: boolean;
@@ -198,6 +202,12 @@ interface Props {
   onOpenDuckProfiles: () => void;
   onPreviewDuckEgg: () => void;
   onTriggerSeal: (title: string, subtitle?: string, tone?: "oxblood" | "gold") => void;
+  updateStatus?: AppUpdateStatus | null;
+  updateProgress?: UpdateProgressEvent | null;
+  updateInstalling?: boolean;
+  onCheckUpdate?: () => Promise<AppUpdateStatus | null>;
+  onInstallUpdate?: () => Promise<void> | void;
+  onUpdateStatusChange?: (next: AppUpdateStatus | null) => void;
 }
 
 export const SettingsModal: React.FC<Props> = ({
@@ -216,6 +226,12 @@ export const SettingsModal: React.FC<Props> = ({
   onOpenDuckProfiles,
   onPreviewDuckEgg,
   onTriggerSeal,
+  updateStatus,
+  updateProgress,
+  updateInstalling,
+  onCheckUpdate,
+  onInstallUpdate,
+  onUpdateStatusChange,
 }) => {
   const [tab, setTab] = useState<SettingsTab>(initialTab ?? "appearance");
   const [soundOn, setSoundOn] = useState(() => isSoundEnabled());
@@ -305,6 +321,19 @@ export const SettingsModal: React.FC<Props> = ({
   const [duckEditingCaseValue, setDuckEditingCaseValue] = useState("");
   const [duckExpandedDocs, setDuckExpandedDocs] = useState<Record<string, boolean>>({});
   const [duckConfirmDeleteKey, setDuckConfirmDeleteKey] = useState<string | null>(null);
+
+  // App Auto-Updater state
+  const [localUpdateStatus, setLocalUpdateStatus] = useState<AppUpdateStatus | null>(updateStatus ?? null);
+  const [updaterCfg, setUpdaterCfg] = useState<UpdaterConfig | null>(null);
+  const [upMirrorDraft, setUpMirrorDraft] = useState("");
+  const [upAutoCheck, setUpAutoCheck] = useState(true);
+  const [upChecking, setUpChecking] = useState(false);
+  const [upSaving, setUpSaving] = useState(false);
+  const [upError, setUpError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (updateStatus !== undefined) setLocalUpdateStatus(updateStatus);
+  }, [updateStatus]);
 
   useOverlayEscape(open && !duckEditingCaseId, onClose);
 
@@ -440,6 +469,15 @@ export const SettingsModal: React.FC<Props> = ({
       })
       .catch(() => {});
     api.listDeadlineRules().then(setDeadlineRules).catch(() => {});
+    setUpError(null);
+    api
+      .appGetUpdateConfig()
+      .then((ucfg) => {
+        setUpdaterCfg(ucfg);
+        setUpMirrorDraft(ucfg.mirrorPrefix || "");
+        setUpAutoCheck(ucfg.autoCheck);
+      })
+      .catch(() => {});
     refreshDadaDuckState();
   }, [open, initialTab]);
 
@@ -870,9 +908,22 @@ export const SettingsModal: React.FC<Props> = ({
             <strong className="font-serif-sc" style={{ fontSize: 16 }}>
               Casy 偏好设置与规则中心
             </strong>
-            <span className="dl-chip font-mono-code" style={{ fontSize: 10.5 }} title={APP_IDENTIFIER}>
+            <button
+              type="button"
+              className="dl-chip font-mono-code"
+              style={{
+                fontSize: 10.5,
+                cursor: "pointer",
+                border: localUpdateStatus?.hasUpdate
+                  ? "1px solid var(--c-primary)"
+                  : "1px solid var(--c-border-light)",
+              }}
+              title={`${APP_IDENTIFIER} · 点击查看版本与自动更新`}
+              onClick={() => setTab("update")}
+            >
               v{APP_VERSION}
-            </span>
+              {localUpdateStatus?.hasUpdate ? ` → v${localUpdateStatus.latestVersion}` : ""}
+            </button>
             <span className="kbd-cap">⌘,</span>
           </div>
           <button type="button" className="btn-ghost" onClick={onClose}>
@@ -904,6 +955,7 @@ export const SettingsModal: React.FC<Props> = ({
                 { id: "playbooks", label: "法律程序剧本库", icon: BookOpen },
                 { id: "dadaduck", label: "12368 电子送达", icon: UserCheck },
                 { id: "deadlines_mail", label: "期限算表与邮件", icon: CalendarClock },
+                { id: "update", label: "版本与自动更新", icon: DownloadCloud },
               ] as const
             ).map((item) => {
               const Icon = item.icon;
@@ -934,7 +986,21 @@ export const SettingsModal: React.FC<Props> = ({
                   }}
                 >
                   <Icon size={14} />
-                  <span>{item.label}</span>
+                  <span style={{ flex: 1 }}>{item.label}</span>
+                  {item.id === "update" && localUpdateStatus?.hasUpdate && (
+                    <span
+                      style={{
+                        fontSize: 9.5,
+                        padding: "1px 5px",
+                        borderRadius: 99,
+                        background: "var(--c-primary)",
+                        color: "var(--c-on-solid)",
+                        fontWeight: 700,
+                      }}
+                    >
+                      新
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -3457,6 +3523,323 @@ export const SettingsModal: React.FC<Props> = ({
                       )}
                     </div>
                   )}
+                </div>
+              </div>
+            )}
+
+            {/* Version & Auto-Update */}
+            {tab === "update" && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                  <div>
+                    <h3 style={{ margin: 0, fontSize: 15 }}>版本与自动更新</h3>
+                    <div style={{ fontSize: 12, color: "var(--c-text-secondary)", marginTop: 2 }}>
+                      从 GitHub Releases 自动检测、校验 SHA-256 并原子替换本机应用，无需再跨设备手动传包。
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    style={{ fontSize: 12 }}
+                    disabled={upChecking || updateInstalling}
+                    onClick={async () => {
+                      setUpChecking(true);
+                      setUpError(null);
+                      try {
+                        const res = onCheckUpdate
+                          ? await onCheckUpdate()
+                          : await api.appCheckUpdate();
+                        if (res) {
+                          setLocalUpdateStatus(res);
+                          onUpdateStatusChange?.(res);
+                        }
+                      } catch (e) {
+                        setUpError(String(e));
+                      } finally {
+                        setUpChecking(false);
+                      }
+                    }}
+                  >
+                    <RefreshCw size={13} className={upChecking ? "icon-spin" : undefined} />
+                    {upChecking ? "检查中…" : "立即检查更新"}
+                  </button>
+                </div>
+
+                {upError && (
+                  <div
+                    style={{
+                      padding: "8px 12px",
+                      borderRadius: 8,
+                      border: "1px solid var(--c-danger)",
+                      background: "var(--c-danger-light)",
+                      color: "var(--c-danger)",
+                      fontSize: 12,
+                    }}
+                  >
+                    {upError}
+                  </div>
+                )}
+
+                <div
+                  className="ui-panel-subtle"
+                  style={{ padding: "12px 14px", display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10, fontSize: 12 }}
+                >
+                  <div>
+                    <div style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>当前版本</div>
+                    <strong className="font-mono-code" style={{ fontSize: 14 }}>
+                      v{localUpdateStatus?.currentVersion || APP_VERSION}
+                    </strong>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>目标应用位置</div>
+                    <div className="font-mono-code" style={{ fontSize: 11.5, wordBreak: "break-all" }}>
+                      {localUpdateStatus?.targetPath || "开发运行模式"}
+                    </div>
+                  </div>
+                  <div>
+                    <div style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>上次检查</div>
+                    <div className="font-mono-code" style={{ fontSize: 11.5 }}>
+                      {localUpdateStatus?.lastCheckedAt || updaterCfg?.lastCheckedAt || "尚未检查"}
+                    </div>
+                  </div>
+                </div>
+
+                {localUpdateStatus?.hasUpdate ? (
+                  <div
+                    style={{
+                      padding: 14,
+                      borderRadius: 10,
+                      border: "1.5px solid var(--c-primary)",
+                      background: "color-mix(in srgb, var(--c-primary) 5%, var(--c-bg-card))",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 10,
+                    }}
+                  >
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <strong style={{ fontSize: 14, color: "var(--c-primary)" }}>
+                          发现新版本：v{localUpdateStatus.latestVersion}
+                        </strong>
+                        {localUpdateStatus.assetSha256 && (
+                          <span className="dl-chip" style={{ fontSize: 10.5 }}>
+                            SHA-256 校验已就绪
+                          </span>
+                        )}
+                      </div>
+                      <span className="font-mono-code" style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>
+                        {localUpdateStatus.assetName}
+                        {localUpdateStatus.assetSize > 0
+                          ? ` · ${(localUpdateStatus.assetSize / 1_048_576).toFixed(1)} MB`
+                          : ""}
+                      </span>
+                    </div>
+
+                    {localUpdateStatus.releaseNotes && (
+                      <pre
+                        style={{
+                          margin: 0,
+                          padding: "8px 10px",
+                          borderRadius: 7,
+                          background: "var(--c-bg-page)",
+                          border: "1px solid var(--c-border-light)",
+                          fontSize: 12,
+                          lineHeight: 1.55,
+                          maxHeight: 150,
+                          overflowY: "auto",
+                          whiteSpace: "pre-wrap",
+                          fontFamily: "inherit",
+                        }}
+                      >
+                        {localUpdateStatus.releaseNotes}
+                      </pre>
+                    )}
+
+                    {updateInstalling && updateProgress && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5 }}>
+                          <span>{updateProgress.message}</span>
+                          <span className="font-mono-code">{updateProgress.percent}%</span>
+                        </div>
+                        <div style={{ height: 6, borderRadius: 99, background: "var(--c-border-light)", overflow: "hidden" }}>
+                          <div
+                            style={{
+                              height: "100%",
+                              width: `${Math.max(4, Math.min(100, updateProgress.percent))}%`,
+                              background: "var(--c-primary)",
+                              transition: "width 120ms ease-out",
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      {localUpdateStatus.canAutoInstall && (
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          style={{ fontSize: 12 }}
+                          disabled={updateInstalling}
+                          onClick={async () => {
+                            setUpError(null);
+                            if (onInstallUpdate) {
+                              await onInstallUpdate();
+                            } else {
+                              try {
+                                const res = await api.appInstallUpdate(true);
+                                if (!res.willRelaunch) {
+                                  onTriggerSeal(`已更新至 v${res.installedVersion}`, res.message, "gold");
+                                }
+                              } catch (e) {
+                                setUpError(String(e));
+                              }
+                            }
+                          }}
+                        >
+                          <DownloadCloud size={13} />
+                          {updateInstalling ? "正在下载与安装…" : "一键下载更新并重启"}
+                        </button>
+                      )}
+                      {localUpdateStatus.releaseUrl && (
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ fontSize: 12 }}
+                          onClick={() =>
+                            void api
+                              .openLocalPath(localUpdateStatus.releaseUrl, false)
+                              .catch((e) => setUpError(String(e)))
+                          }
+                        >
+                          <ExternalLink size={13} /> 打开发布页下载
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn-ghost"
+                        style={{ fontSize: 12, marginLeft: "auto" }}
+                        disabled={updateInstalling || upSaving}
+                        onClick={async () => {
+                          setUpSaving(true);
+                          try {
+                            const saved = await api.appSaveUpdateConfig({
+                              skippedVersion: localUpdateStatus.latestVersion,
+                            });
+                            setUpdaterCfg(saved);
+                            const next = { ...localUpdateStatus, skippedVersion: saved.skippedVersion };
+                            setLocalUpdateStatus(next);
+                            onUpdateStatusChange?.(next);
+                          } finally {
+                            setUpSaving(false);
+                          }
+                        }}
+                      >
+                        忽略 v{localUpdateStatus.latestVersion}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div
+                    className="ui-panel-subtle"
+                    style={{ padding: "12px 14px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}
+                  >
+                    <span style={{ fontSize: 12.5 }}>
+                      <CheckCircle2 size={14} style={{ color: "var(--c-success)", verticalAlign: "middle", marginRight: 6 }} />
+                      {localUpdateStatus
+                        ? `当前 v${localUpdateStatus.currentVersion} 已是最新正式版本（最新标签 v${localUpdateStatus.latestVersion}）。`
+                        : "点击右上角「立即检查更新」可向 GitHub Releases 查询最新版本。"}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      style={{ fontSize: 11.5 }}
+                      onClick={() =>
+                        void api
+                          .openLocalPath("https://github.com/muxiaoxiii/casy/releases", false)
+                          .catch((e) => setUpError(String(e)))
+                      }
+                    >
+                      <ExternalLink size={12} /> Releases
+                    </button>
+                  </div>
+                )}
+
+                <div
+                  style={{
+                    padding: 12,
+                    borderRadius: 10,
+                    border: "1px solid var(--c-border-light)",
+                    background: "var(--c-bg-page)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 10,
+                  }}
+                >
+                  <strong style={{ fontSize: 13 }}>更新策略与网络选项</strong>
+                  <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      checked={upAutoCheck}
+                      onChange={async (e) => {
+                        const checked = e.target.checked;
+                        setUpAutoCheck(checked);
+                        try {
+                          const saved = await api.appSaveUpdateConfig({ autoCheck: checked });
+                          setUpdaterCfg(saved);
+                        } catch (err) {
+                          setUpError(String(err));
+                        }
+                      }}
+                    />
+                    启动后及后台定时自动检查新版本（检测到仅徽标提示，点击后才下载安装）
+                  </label>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <label style={{ fontSize: 11.5, fontWeight: 600, color: "var(--c-text-secondary)" }}>
+                      GitHub 下载加速前缀（可选）
+                    </label>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <input
+                        className="input-token font-mono-code"
+                        style={{ flex: 1, fontSize: 12 }}
+                        placeholder="留空则直连 github.com；例如 https://ghfast.top/"
+                        value={upMirrorDraft}
+                        onKeyDown={(e) => {
+                          if (isImeComposing(e)) return;
+                          if (e.key === "Escape") (e.currentTarget as HTMLInputElement).blur();
+                        }}
+                        onChange={(e) => setUpMirrorDraft(e.target.value)}
+                      />
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ fontSize: 12 }}
+                        disabled={upSaving}
+                        onClick={async () => {
+                          setUpSaving(true);
+                          setUpError(null);
+                          try {
+                            const saved = await api.appSaveUpdateConfig({
+                              mirrorPrefix: upMirrorDraft,
+                              autoCheck: upAutoCheck,
+                            });
+                            setUpdaterCfg(saved);
+                            setUpMirrorDraft(saved.mirrorPrefix);
+                            onTriggerSeal("更新设置已保存", saved.mirrorPrefix || "直连 GitHub", "gold");
+                          } catch (err) {
+                            setUpError(String(err));
+                          } finally {
+                            setUpSaving(false);
+                          }
+                        }}
+                      >
+                        保存设置
+                      </button>
+                    </div>
+                    <span style={{ fontSize: 11, color: "var(--c-text-secondary)" }}>
+                      若填写镜像前缀遇到超时或校验异常，下载器会自动回退至直连 GitHub 官方源。
+                    </span>
+                  </div>
                 </div>
               </div>
             )}

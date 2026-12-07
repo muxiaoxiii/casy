@@ -14,6 +14,7 @@ pub mod procedures;
 pub mod recommender;
 pub mod reports;
 pub mod sandbox;
+pub mod updater;
 pub mod webdav_sync;
 pub mod workbench_db;
 
@@ -263,6 +264,10 @@ pub fn run() {
             commands::dossier_audit_cloud_sync,
             commands::dossier_list_sync_changes,
             commands::dossier_ack_sync_changes,
+            commands::app_get_update_config,
+            commands::app_save_update_config,
+            commands::app_check_update,
+            commands::app_install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Casy Next");

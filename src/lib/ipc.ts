@@ -21,6 +21,8 @@ import type {
   AdoptRecommendationResult,
   AiConfigStatus,
   AiTestResult,
+  AppUpdateInstallResult,
+  AppUpdateStatus,
   ApprovalRequestEvent,
   BatchUpdateDossierInput,
   CalendarDayMark,
@@ -102,6 +104,7 @@ import type {
   SaveAiConfigInput,
   SaveFederationConfigInput,
   SaveFeishuConfigInput,
+  SaveUpdaterConfigInput,
   StageSummaryAiInput,
   StageSummaryAiPreview,
   StatutoryRuleMeta,
@@ -113,6 +116,7 @@ import type {
   UniversalSubmitResult,
   UpdateCollectionItemInput,
   UpdateEventInput,
+  UpdaterConfig,
   UpsertContactInput,
   UpsertOrganizerRuleInput,
   UpsertSyncTargetInput,
@@ -922,6 +926,14 @@ export const api = {
     invoke<FederationTestResult>("federation_test_connection", { input }),
   federationLogin: (input: FederationLoginInput) =>
     invoke<FederationConfigStatus>("federation_login", { input }),
+
+  // In-App Auto-Updater
+  appGetUpdateConfig: () => invoke<UpdaterConfig>("app_get_update_config"),
+  appSaveUpdateConfig: (input: SaveUpdaterConfigInput) =>
+    invoke<UpdaterConfig>("app_save_update_config", { input }),
+  appCheckUpdate: () => invoke<AppUpdateStatus>("app_check_update"),
+  appInstallUpdate: (autoRelaunch = true) =>
+    invoke<AppUpdateInstallResult>("app_install_update", { autoRelaunch }),
 };
 
 export function toAssetUrl(fullPath: string): string {

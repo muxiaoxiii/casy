@@ -9,7 +9,14 @@ import {
   Settings,
   Sun,
 } from "lucide-react";
-import { CASY_THEMES, type EcosystemHealth, type ThemeId, type ViewId } from "../lib/types";
+import {
+  CASY_THEMES,
+  type AppUpdateStatus,
+  type EcosystemHealth,
+  type ThemeId,
+  type UpdateProgressEvent,
+  type ViewId,
+} from "../lib/types";
 import { APP_VERSION } from "../lib/version";
 import { BrandSeal } from "./BrandSeal";
 
@@ -25,6 +32,11 @@ interface Props {
   onOpenSandbox?: () => void;
   urgentCount?: number;
   dossierCount?: number;
+  updateStatus?: AppUpdateStatus | null;
+  updateProgress?: UpdateProgressEvent | null;
+  updateInstalling?: boolean;
+  onInstallUpdate?: () => void;
+  onOpenUpdateSettings?: () => void;
   onOpenSettings: () => void;
 }
 
@@ -53,8 +65,17 @@ export const Sidebar: React.FC<Props> = ({
   onOpenSandbox,
   urgentCount,
   dossierCount,
+  updateStatus,
+  updateProgress,
+  updateInstalling,
+  onInstallUpdate,
+  onOpenUpdateSettings,
   onOpenSettings,
 }) => {
+  const showUpdateBanner = Boolean(
+    updateInstalling ||
+      (updateStatus?.hasUpdate && updateStatus.latestVersion !== updateStatus.skippedVersion)
+  );
   return (
     <aside
       className="paper-grain-surface"
@@ -148,6 +169,63 @@ export const Sidebar: React.FC<Props> = ({
             <span>沙盒演练模式</span>
             <span style={{ fontSize: 10, opacity: 0.85 }}>已隔离</span>
           </button>
+        )}
+
+        {showUpdateBanner && !collapsed && (
+          <div
+            style={{
+              margin: "8px 10px 0",
+              padding: "7px 9px",
+              borderRadius: 8,
+              border: "1px solid color-mix(in srgb, var(--c-primary) 42%, transparent)",
+              background: "color-mix(in srgb, var(--c-primary) 8%, var(--c-bg-card))",
+              display: "flex",
+              flexDirection: "column",
+              gap: 6,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+              <span style={{ fontSize: 11.5, fontWeight: 700, color: "var(--c-primary)" }}>
+                {updateInstalling ? "正在更新 Casy…" : `发现新版本 v${updateStatus?.latestVersion}`}
+              </span>
+              {!updateInstalling && (
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  style={{ fontSize: 10.5, padding: "1px 4px", color: "var(--c-text-secondary)" }}
+                  onClick={onOpenUpdateSettings}
+                >
+                  详情
+                </button>
+              )}
+            </div>
+            {updateInstalling && updateProgress ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <div style={{ fontSize: 10.5, color: "var(--c-text-secondary)", overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {updateProgress.message}
+                </div>
+                <div style={{ height: 4, borderRadius: 99, background: "var(--c-border-light)", overflow: "hidden" }}>
+                  <div
+                    style={{
+                      height: "100%",
+                      width: `${Math.max(4, Math.min(100, updateProgress.percent))}%`,
+                      background: "var(--c-primary)",
+                      transition: "width 120ms ease-out",
+                    }}
+                  />
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="btn-primary"
+                style={{ fontSize: 11, padding: "4px 8px", width: "100%", justifyContent: "center" }}
+                onClick={updateStatus?.canAutoInstall && onInstallUpdate ? onInstallUpdate : onOpenUpdateSettings}
+              >
+                {updateStatus?.canAutoInstall ? "一键更新并重启" : "查看更新说明"}
+              </button>
+            )}
+          </div>
         )}
 
       {/* Navigation */}
@@ -324,11 +402,24 @@ export const Sidebar: React.FC<Props> = ({
             <button
               type="button"
               className="btn-ghost"
-              style={{ padding: 6 }}
-              onClick={onOpenSettings}
-              title="偏好与规则 (⌘,)"
+              style={{ padding: 6, position: "relative" }}
+              onClick={showUpdateBanner && onOpenUpdateSettings ? onOpenUpdateSettings : onOpenSettings}
+              title={showUpdateBanner ? `发现新版本 v${updateStatus?.latestVersion} (点击查看)` : "偏好与规则 (⌘,)"}
             >
               <Settings size={15} />
+              {showUpdateBanner && (
+                <span
+                  style={{
+                    position: "absolute",
+                    top: 4,
+                    right: 4,
+                    width: 6,
+                    height: 6,
+                    borderRadius: "50%",
+                    background: "var(--c-primary)",
+                  }}
+                />
+              )}
             </button>
             <button
               type="button"

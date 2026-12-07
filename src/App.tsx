@@ -22,12 +22,13 @@ import { Sidebar } from "./components/Sidebar";
 import type { TaskCreatePreset } from "./components/TaskCreateModal";
 import { WaxSealToast, type WaxSealNotification } from "./components/WaxSealToast";
 import { isInternalDragActive } from "./lib/dragState";
-import { api, isTauriRuntime, localTodayYmd } from "./lib/ipc";
+import { api, isTauriRuntime, localTodayYmd, subscribeEvent } from "./lib/ipc";
 import { hasOpenOverlay, isImeComposing, useOverlayEscape } from "./lib/keyboard";
 import { playCheckChime, playDuckDeliveryChime, playWaxSealStamp } from "./lib/sound";
 import { useViewMemory } from "./lib/viewMemory";
 import {
   CASY_THEMES,
+  type AppUpdateStatus,
   type DashboardData,
   type DossierEntry,
   type DossierSummary,
@@ -43,6 +44,7 @@ import {
   type SandboxStatus,
   type ThemeId,
   type TodayRhythm,
+  type UpdateProgressEvent,
   type ViewId,
 } from "./lib/types";
 import type { SettingsTab } from "./components/SettingsModal";
@@ -174,6 +176,9 @@ export const App: React.FC = () => {
   const [feishuDirty, setFeishuDirty] = useState(false);
   const [sandboxStatus, setSandboxStatus] = useState<SandboxStatus | null>(null);
   const [seedingDemo, setSeedingDemo] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgressEvent | null>(null);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
 
   useOverlayEscape(feishuMenuOpen, () => setFeishuMenuOpen(false));
   useOverlayEscape(createMenuOpen, () => setCreateMenuOpen(false));
@@ -404,6 +409,66 @@ export const App: React.FC = () => {
     refreshWorkbench();
     void refreshFeishuAndHealth();
   }, [refreshWorkbench, refreshFeishuAndHealth]);
+
+  const checkAppUpdate = useCallback(async (force = false): Promise<AppUpdateStatus | null> => {
+    try {
+      if (!force) {
+        const cfg = await api.appGetUpdateConfig().catch(() => null);
+        if (cfg && !cfg.autoCheck) return null;
+      }
+      const res = await api.appCheckUpdate();
+      setUpdateStatus(res);
+      return res;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const handleInstallUpdate = useCallback(async () => {
+    if (updateInstalling) return;
+    setUpdateInstalling(true);
+    setUpdateProgress({
+      stage: "checking",
+      downloadedBytes: 0,
+      totalBytes: 0,
+      percent: 2,
+      message: "正在检查更新包与签名…",
+    });
+    try {
+      const res = await api.appInstallUpdate(true);
+      if (!res.willRelaunch) {
+        setUpdateInstalling(false);
+        setUpdateStatus((prev) => (prev ? { ...prev, hasUpdate: false } : prev));
+        triggerSeal(`已更新至 v${res.installedVersion}`, res.message, "gold");
+      }
+    } catch (e) {
+      setUpdateInstalling(false);
+      triggerSeal("自动更新失败", String(e), "oxblood");
+    }
+  }, [updateInstalling, triggerSeal]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let unsub: (() => void) | undefined;
+    void subscribeEvent<UpdateProgressEvent>("app:update-progress", (ev) => {
+      if (!cancelled) setUpdateProgress(ev);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unsub = fn;
+    });
+    const initTimer = window.setTimeout(() => {
+      void checkAppUpdate(false);
+    }, 3500);
+    const interval = window.setInterval(() => {
+      void checkAppUpdate(false);
+    }, 4 * 60 * 60 * 1000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initTimer);
+      window.clearInterval(interval);
+      if (unsub) unsub();
+    };
+  }, [checkAppUpdate]);
 
   const openFeishuSettings = useCallback(() => {
     setFeishuMenuOpen(false);
@@ -879,6 +944,14 @@ export const App: React.FC = () => {
         }}
         urgentCount={dashboard?.kpis.near14dCount}
         dossierCount={dossierSummary?.totalCount ?? dossierEntries.length}
+        updateStatus={updateStatus}
+        updateProgress={updateProgress}
+        updateInstalling={updateInstalling}
+        onInstallUpdate={() => void handleInstallUpdate()}
+        onOpenUpdateSettings={() => {
+          setSettingsInitialTab("update");
+          setSettingsOpen(true);
+        }}
         onOpenSettings={() => {
           setSettingsInitialTab("appearance");
           setSettingsOpen(true);
@@ -1385,6 +1458,12 @@ export const App: React.FC = () => {
           onOpenDuckProfiles={() => setDuckProfilesOpen(true)}
           onPreviewDuckEgg={handlePreviewDuckEgg}
           onTriggerSeal={triggerSeal}
+          updateStatus={updateStatus}
+          updateProgress={updateProgress}
+          updateInstalling={updateInstalling}
+          onCheckUpdate={() => checkAppUpdate(true)}
+          onInstallUpdate={handleInstallUpdate}
+          onUpdateStatusChange={setUpdateStatus}
         />
       </Suspense>
 

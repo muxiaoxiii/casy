@@ -1,6 +1,6 @@
 [package]
 name = "casy-next"
-version = "2.2.0"
+version = "2.2.1"
 description = "Casy — AI 原生法律工作台 (Rust + Tauri 2)"
 authors = ["Casy Team"]
 edition = "2021"

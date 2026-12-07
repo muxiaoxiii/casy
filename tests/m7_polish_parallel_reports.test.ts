@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import test from "node:test";
 import { BRIEFING_STYLES, resolveBriefingStyle } from "../src/lib/briefingStyles.ts";
 import { findSameClientActiveMatters, findSiblingMatters } from "../src/lib/nodeSemantics.ts";
@@ -304,4 +306,26 @@ test("resolveKeepsakeFocusItem and patchKeepsakeFocusItem edit Section 01 and sy
   const patched = patchKeepsakeFocusItem(payload, { nextAction: "精简后的律师审定备注" });
   assert.equal(patched.sections[0].items[0].nextAction, "精简后的律师审定备注");
   assert.equal(patched.tomorrowPreview[0].nextAction, "精简后的律师审定备注");
+});
+
+test("in-app auto-updater commands and UI controls are wired across App, Sidebar, and SettingsModal", () => {
+  const root = path.resolve(import.meta.dirname, "..");
+  const appSrc = fs.readFileSync(path.join(root, "src/App.tsx"), "utf8");
+  const sidebarSrc = fs.readFileSync(path.join(root, "src/components/Sidebar.tsx"), "utf8");
+  const settingsSrc = fs.readFileSync(path.join(root, "src/components/SettingsModal.tsx"), "utf8");
+  const ipcSrc = fs.readFileSync(path.join(root, "src/lib/ipc.ts"), "utf8");
+
+  for (const cmd of [
+    "app_get_update_config",
+    "app_save_update_config",
+    "app_check_update",
+    "app_install_update",
+  ]) {
+    assert.ok(ipcSrc.includes(cmd), `ipc.ts should invoke ${cmd}`);
+  }
+  assert.ok(appSrc.includes("app:update-progress"), "App.tsx should subscribe to update progress");
+  assert.ok(appSrc.includes("appInstallUpdate"), "App.tsx should trigger appInstallUpdate");
+  assert.ok(sidebarSrc.includes("发现新版本"), "Sidebar.tsx should render update banner badge");
+  assert.ok(settingsSrc.includes("版本与自动更新"), "SettingsModal.tsx should expose update tab");
+  assert.ok(settingsSrc.includes("appCheckUpdate"), "SettingsModal.tsx should allow manual check");
 });

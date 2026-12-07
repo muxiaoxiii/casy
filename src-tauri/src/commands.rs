@@ -43,6 +43,10 @@ use crate::webdav_sync::{
     WebDavSyncResult, WebDavTestResult,
 };
 use crate::sandbox::{self, SandboxSeedResult, SandboxStatus};
+use crate::updater::{
+    self, AppUpdateInstallResult, AppUpdateStatus, SaveUpdaterConfigInput, UpdateProgressEvent,
+    UpdaterConfig,
+};
 use crate::workbench_db::{
     self, FocusSession, JournalNote, NodeDependency, NodeDossierLinkItem, QuickTodo,
     RecordFocusInput, TodayRhythm, WorkspaceSavedView,
@@ -50,7 +54,7 @@ use crate::workbench_db::{
 use chrono::NaiveDate;
 use serde_json::Value;
 use std::sync::{Arc, RwLock};
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 
 pub struct AppState {
     pub config: RwLock<AppConfig>,
@@ -2242,4 +2246,76 @@ pub fn dossier_ack_sync_changes(
 ) -> Result<usize, String> {
     let cfg = state.config_snapshot();
     webdav_sync::ack_sync_changes(&cfg, ids, root_id).map_err(err_str)
+}
+
+#[tauri::command]
+pub fn app_get_update_config(state: State<'_, AppState>) -> Result<UpdaterConfig, String> {
+    let cfg = state.config_snapshot();
+    Ok(updater::load_updater_config(&cfg))
+}
+
+#[tauri::command]
+pub fn app_save_update_config(
+    state: State<'_, AppState>,
+    input: SaveUpdaterConfigInput,
+) -> Result<UpdaterConfig, String> {
+    let cfg = state.config_snapshot();
+    updater::save_updater_config(&cfg, input).map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn app_check_update(state: State<'_, AppState>) -> Result<AppUpdateStatus, String> {
+    let cfg = state.config_snapshot();
+    updater::check_for_update(&cfg).await.map_err(err_str)
+}
+
+#[tauri::command]
+pub async fn app_install_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    auto_relaunch: Option<bool>,
+) -> Result<AppUpdateInstallResult, String> {
+    let cfg = state.config_snapshot();
+    let app_emit = app.clone();
+    let (mut result, supports_relaunch) = updater::install_update(&cfg, move |ev| {
+        let _ = app_emit.emit("app:update-progress", &ev);
+    })
+    .await
+    .map_err(|e| {
+        let _ = app.emit(
+            "app:update-progress",
+            UpdateProgressEvent {
+                stage: "error".into(),
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                percent: 0,
+                message: e.to_string(),
+            },
+        );
+        err_str(e)
+    })?;
+    let will_relaunch = supports_relaunch && auto_relaunch.unwrap_or(true);
+    result.will_relaunch = will_relaunch;
+    if will_relaunch {
+        let target_path = result.target_path.clone();
+        let mode = updater::detect_install_target().install_mode;
+        let _ = app.emit(
+            "app:update-progress",
+            UpdateProgressEvent {
+                stage: "relaunching".into(),
+                downloaded_bytes: 0,
+                total_bytes: 0,
+                percent: 100,
+                message: "正在重启应用以加载新版本…".into(),
+            },
+        );
+        let app_exit = app.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+            updater::spawn_detached_relaunch(&mode, &target_path);
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            app_exit.exit(0);
+        });
+    }
+    Ok(result)
 }

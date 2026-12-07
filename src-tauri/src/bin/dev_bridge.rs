@@ -28,6 +28,7 @@ use casy_next_lib::recommender::{
 };
 use casy_next_lib::reports::{self, ProfessionalReportRequest};
 use casy_next_lib::sandbox;
+use casy_next_lib::updater::{self, SaveUpdaterConfigInput};
 use casy_next_lib::webdav_sync::{self, SaveWebDavConfigInput};
 use casy_next_lib::workbench_db::{self, RecordFocusInput};
 use chrono::NaiveDate;
@@ -1816,6 +1817,17 @@ async fn dispatch_rpc(cmd: &str, args: Value, ctx: &Arc<BridgeContext>) -> Resul
             let ids: Option<Vec<i64>> = opt_typed(&args, "ids", "ids")?;
             let root_id = opt_i64(&args, "rootId", "root_id");
             to_json(webdav_sync::ack_sync_changes(&cfg, ids, root_id).map_err(err_str)?)
+        }
+        "app_get_update_config" => to_json(updater::load_updater_config(&cfg)),
+        "app_save_update_config" => {
+            let input: SaveUpdaterConfigInput = req_typed(&args, "input", "input")?;
+            to_json(updater::save_updater_config(&cfg, input).map_err(err_str)?)
+        }
+        "app_check_update" => to_json(updater::check_for_update(&cfg).await.map_err(err_str)?),
+        "app_install_update" => {
+            let (mut res, _) = updater::install_update(&cfg, |_| {}).await.map_err(err_str)?;
+            res.will_relaunch = false;
+            to_json(res)
         }
         _ => Err(format!("dev_bridge 未实现的命令: {cmd}")),
     }

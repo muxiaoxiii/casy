@@ -1055,8 +1055,11 @@ pub async fn run_pepin_export_filtered(
 }
 
 pub async fn open_path_in_macos(path: &str, reveal_in_finder: bool) -> Result<()> {
-    let p = Path::new(path);
-    if !p.exists() {
+    let trimmed = path.trim();
+    let is_web_url = !reveal_in_finder
+        && (trimmed.starts_with("https://") || trimmed.starts_with("http://"));
+    let p = Path::new(trimmed);
+    if !is_web_url && !p.exists() {
         return Err(anyhow!("路径不存在: {path}"));
     }
     #[cfg(target_os = "macos")]
@@ -1065,16 +1068,16 @@ pub async fn open_path_in_macos(path: &str, reveal_in_finder: bool) -> Result<()
         if reveal_in_finder {
             c.arg("-R");
         }
-        c.arg(path);
+        c.arg(trimmed);
         c
     };
     #[cfg(target_os = "windows")]
     let mut cmd = {
         let mut c = Command::new("explorer");
         if reveal_in_finder {
-            c.arg(format!("/select,{path}"));
+            c.arg(format!("/select,{trimmed}"));
         } else {
-            c.arg(path);
+            c.arg(trimmed);
         }
         c
     };

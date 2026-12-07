@@ -1908,3 +1908,54 @@ export interface DadaDuckIngestResult {
   caseNumber?: string | null;
   courtName?: string | null;
 }
+
+// ─── In-App Auto-Updater Types ───
+export interface UpdaterConfig {
+  autoCheck: boolean;
+  githubRepo: string;
+  mirrorPrefix: string;
+  skippedVersion: string;
+  lastCheckedAt: string;
+}
+
+export interface SaveUpdaterConfigInput {
+  autoCheck?: boolean;
+  mirrorPrefix?: string;
+  skippedVersion?: string;
+}
+
+export interface AppUpdateStatus {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  canAutoInstall: boolean;
+  installMode: "macos_app_bundle" | "windows_nsis" | "linux_appimage" | "manual_download" | string;
+  targetPath: string;
+  releaseName: string;
+  releaseNotes: string;
+  releaseUrl: string;
+  publishedAt: string;
+  assetName: string;
+  assetUrl: string;
+  assetSize: number;
+  assetSha256: string;
+  autoCheck: boolean;
+  mirrorPrefix: string;
+  skippedVersion: string;
+  lastCheckedAt: string;
+}
+
+export interface UpdateProgressEvent {
+  stage: "checking" | "downloading" | "verifying" | "installing" | "relaunching" | "done" | "error" | string;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  message: string;
+}
+
+export interface AppUpdateInstallResult {
+  installedVersion: string;
+  targetPath: string;
+  willRelaunch: boolean;
+  message: string;
+}

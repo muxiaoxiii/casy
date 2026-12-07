@@ -61,7 +61,7 @@ jobs:
         with:
           tagName: v__VERSION__
           releaseName: "Casy v__VERSION__"
-          releaseBody: "See the attached installers/archives to install Casy v__VERSION__."
+          releaseBody: "Casy v__VERSION__ 已发布（已支持应用内自动检查、SHA-256 完整性校验与一键升级重启）。"
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
